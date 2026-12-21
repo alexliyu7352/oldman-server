@@ -8,18 +8,18 @@
 
 ## 性能
 
-与原版 Sanic 25.12.1 在同一台机器、同样的服务端 CPU 上配对对照，两边都用 uvloop（AMD Ryzen 7 3800X，Linux 5.15，CPython 3.14，2026-10-27）：
+与原版 Sanic 25.12.1 在同一台机器、同样的服务端 CPU 上配对对照，两边都用 uvloop（AMD Ryzen 7 3800X，Linux 5.15，CPython 3.14，2026-12-21）：
 
 | 场景 | 本项目 RPS | 原版 Sanic RPS | 倍数 |
 |---|---:|---:|---:|
-| 单进程（3 核），小 JSON | 159,028 | 76,469 | 2.07 |
-| 单进程（3 核），回显 1 KiB 请求体 | 132,466 | 65,534 | 2.01 |
-| 单进程（3 核），handler 等 1 ms 计时器 | 117,421 | 84,784 | 1.39 |
-| 4 个 worker（4 核），小 JSON | 251,376 | 100,814 | 2.50 |
-| 4 个 worker（4 核），回显 1 KiB 请求体 | 223,347 | 86,306 | 2.59 |
-| 4 个 worker（4 核），handler 等 1 ms 计时器 | 186,170 | 104,483 | 1.76 |
+| 单进程（3 核），小 JSON | 160,096 | 78,156 | 2.05 |
+| 单进程（3 核），回显 1 KiB 请求体 | 133,323 | 67,016 | 1.99 |
+| 单进程（3 核），handler 等 1 ms 计时器 | 118,328 | 85,244 | 1.39 |
+| 4 个 worker（4 核），小 JSON | 250,809 | 100,686 | 2.49 |
+| 4 个 worker（4 核），回显 1 KiB 请求体 | 224,168 | 86,610 | 2.59 |
+| 4 个 worker（4 核），handler 等 1 ms 计时器 | 188,573 | 105,785 | 1.78 |
 
-与其他 Python 框架（web-frameworks-benchmark 的应用与路由，wrk，按服务端 2 个 CPU 满载时的每请求 CPU）：本项目 13.7 µs，在框架里排第一，wred 14.3、oxapy 15.8、原版 Sanic 29.4、FastAPI 69.3；不经框架的裸函数 9.05 µs，也排第一（weft-wsgi 10.05、fastpysgi 10.13）。
+与其他 Python 框架（web-frameworks-benchmark 的应用与路由，wrk，按服务端 2 个 CPU 满载时的每请求 CPU）：本项目 13.6 µs，在框架里排第一，wred 14.1、oxapy 15.9、原版 Sanic 29.2、FastAPI 67.9；不经框架的裸函数 9.12 µs，也排第一（weft-wsgi 9.94、fastpysgi 10.14）。
 
 每请求 CPU、延迟、io_uring、静态文件、各阶段的变化与复现方法见[性能对照](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md)。
 

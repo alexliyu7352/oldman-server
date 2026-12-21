@@ -8,18 +8,18 @@ On Linux the native host serves by default: native shards do the network I/O, HT
 
 ## Performance
 
-Paired against stock Sanic 25.12.1 on the same machine and the same server CPUs, both on uvloop (AMD Ryzen 7 3800X, Linux 5.15, CPython 3.14, 2026-10-27):
+Paired against stock Sanic 25.12.1 on the same machine and the same server CPUs, both on uvloop (AMD Ryzen 7 3800X, Linux 5.15, CPython 3.14, 2026-12-21):
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |
 |---|---:|---:|---:|
-| Single process (3 cores), small JSON | 159,028 | 76,469 | 2.07 |
-| Single process (3 cores), echo a 1 KiB body | 132,466 | 65,534 | 2.01 |
-| Single process (3 cores), handler waits a 1 ms timer | 117,421 | 84,784 | 1.39 |
-| 4 workers (4 cores), small JSON | 251,376 | 100,814 | 2.50 |
-| 4 workers (4 cores), echo a 1 KiB body | 223,347 | 86,306 | 2.59 |
-| 4 workers (4 cores), handler waits a 1 ms timer | 186,170 | 104,483 | 1.76 |
+| Single process (3 cores), small JSON | 160,096 | 78,156 | 2.05 |
+| Single process (3 cores), echo a 1 KiB body | 133,323 | 67,016 | 1.99 |
+| Single process (3 cores), handler waits a 1 ms timer | 118,328 | 85,244 | 1.39 |
+| 4 workers (4 cores), small JSON | 250,809 | 100,686 | 2.49 |
+| 4 workers (4 cores), echo a 1 KiB body | 224,168 | 86,610 | 2.59 |
+| 4 workers (4 cores), handler waits a 1 ms timer | 188,573 | 105,785 | 1.78 |
 
-Against other Python frameworks (the apps and routes of web-frameworks-benchmark, driven by wrk, ranked by CPU per request with the server's 2 CPUs saturated): oldman-server takes 13.7 µs, first among the frameworks, ahead of wred 14.3, oxapy 15.8, stock Sanic 29.4 and FastAPI 69.3. A bare function served without the framework takes 9.05 µs, also first (weft-wsgi 10.05, fastpysgi 10.13).
+Against other Python frameworks (the apps and routes of web-frameworks-benchmark, driven by wrk, ranked by CPU per request with the server's 2 CPUs saturated): oldman-server takes 13.6 µs, first among the frameworks, ahead of wred 14.1, oxapy 15.9, stock Sanic 29.2 and FastAPI 67.9. A bare function served without the framework takes 9.12 µs, also first (weft-wsgi 9.94, fastpysgi 10.14).
 
 CPU per request, latency, io_uring, static files, the changes by stage and how to reproduce them are in [Benchmarks](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/benchmarks.md).
 

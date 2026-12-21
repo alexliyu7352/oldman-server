@@ -6,16 +6,16 @@ A full comparison of oldman-server with stock Sanic 25.12.1 on the same machine 
 
 ## At a glance
 
-The first six rows (paired comparison) are from 2026-10-27, code `956ef97`. The five wrk rows are from 2026-10-25, code `7efd8fe`; the two static-file rows were measured again after `378f09e` (large files are now written to the connection directly by the native host). They have not been measured again since.
+The first six rows (paired comparison) are from 2026-12-21, code `f8a9c38` (the 0.1.0 release differs from it only in the CI configuration). The five wrk rows are from 2026-10-25, code `7efd8fe`; the two static-file rows were measured again after `378f09e` (large files are now written to the connection directly by the native host). They have not been measured again since.
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |
 |---|---:|---:|---:|
-| Single process (3 cores), small JSON | 159,028 | 76,469 | 2.07 |
-| Single process (3 cores), echo a 1 KiB request body | 132,466 | 65,534 | 2.01 |
-| Single process (3 cores), handler waits a 1 ms timer | 117,421 | 84,784 | 1.39 |
-| 4 workers (4 cores), small JSON | 251,376 | 100,814 | 2.50 |
-| 4 workers (4 cores), echo a 1 KiB request body | 223,347 | 86,306 | 2.59 |
-| 4 workers (4 cores), handler waits a 1 ms timer | 186,170 | 104,483 | 1.76 |
+| Single process (3 cores), small JSON | 160,096 | 78,156 | 2.05 |
+| Single process (3 cores), echo a 1 KiB request body | 133,323 | 67,016 | 1.99 |
+| Single process (3 cores), handler waits a 1 ms timer | 118,328 | 85,244 | 1.39 |
+| 4 workers (4 cores), small JSON | 250,809 | 100,686 | 2.49 |
+| 4 workers (4 cores), echo a 1 KiB request body | 224,168 | 86,610 | 2.59 |
+| 4 workers (4 cores), handler waits a 1 ms timer | 188,573 | 105,785 | 1.78 |
 | wrk, empty text route, 256 connections | 214,974 | 129,263 | 1.66 |
 | wrk, handler spends 25 µs of CPU | 89,876 | 69,958 | 1.28 |
 | wrk, a new connection per request, 256 concurrent | 43,877 | 25,040 | 1.75 |
@@ -32,13 +32,15 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 
 `b91b272`–`956ef97` on 2026-10-27: in same-thread mode, when the shard calls a bare function it no longer goes through two layers of Python methods; the checks, running in a copy of the context, the bookkeeping and unpacking the answer all happen in that one native call. The connection loop first writes the buffered response with one non-blocking send and hands only what is left to Asio (epoll only: an io_uring write is already submitted in the same system call as the ring's other operations, so a separate send costs more). When it starts serving, the native host raises Python's garbage-collection first-generation threshold to 10000 (`NATIVE_GC_THRESHOLD`, see [Single process](#single-process-3-cores) below). The three single-process ratios are 2.07 / 2.01 / 1.39, and the 1 ms timer p99 dropped from 8.97 to 5.31 ms; with the server on 2 fully loaded CPUs, the bare function went from 10.06 to 9.05 µs per request.
 
+`956ef97`–`f8a9c38`, up to the 0.1.0 release: CORS applied by the server, HEAD and OPTIONS answered by the router for every route, the worker manager restarting a worker whose event loop stops answering, the router included in this package, and fixes. None of it made requests measurably slower: the three single-process ratios are 2.05 / 1.99 / 1.39 and 2.49 / 2.59 / 1.78 with 4 workers, within the variation between two runs of the same code.
+
 ## Environment
 
 - Machine: AMD Ryzen 7 3800X (8 cores, 16 threads), 32 GB of memory, Ubuntu 20.04.6, Linux 5.15.
 - CPython 3.14.7 (regular GIL build); both sides run on uvloop 0.22.1 (the comparison driver checks every window).
 - oldman-server 0.1.0, the native host on the default epoll, with io_uring measured as well. Stock Sanic 25.12.1 (the archive in `upstream/sanic.json`, checked file by file before comparing).
 - `json()` uses each side's default: orjson 3.13.0 for oldman-server, ujson 6.0.0 for stock Sanic.
-- Server, client and driver are each pinned to different physical cores. The machine was idle while measuring: in the paired comparison (2026-10-27) other processes used 0 of the server cores in every window, and at most 0.13 cores in the wrk runs (2026-10-25).
+- Server, client and driver are each pinned to different physical cores. The machine was idle while measuring: in the paired comparison (2026-12-21) other processes used 0 of the server cores in every window but one (0.08 cores), and at most 0.13 cores in the wrk runs (2026-10-25). Another program had taken CPU during the first run of the two epoll sets, so both were measured again right after the others; the tables show the second run.
 
 ## Method
 
@@ -67,33 +69,33 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 
 ## Paired comparison
 
-2026-10-27, code `956ef97`.
+2026-12-21, code `f8a9c38`.
 
 ### Single process (3 cores)
 
 | Workload | Backend | oldman-server RPS | Stock RPS | Ratio (lowest–highest of 4 pairs) | CPU per request µs (oldman-server / stock) | p50 ms (oldman-server / stock) | p99 ms (oldman-server / stock) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Small JSON | epoll | 159,028 | 76,469 | 2.07 (2.06–2.08) | 16.5 / 39.2 | 0.80 / 1.51 | 0.97 / 3.44 |
-| Echo | epoll | 132,466 | 65,534 | 2.01 (2.00–2.02) | 19.0 / 45.8 | 0.96 / 1.78 | 1.22 / 3.96 |
-| 1 ms timer | epoll | 117,421 | 84,784 | 1.39 (1.38–1.39) | 21.3 / 35.3 | 4.34 / 5.63 | 5.31 / 8.76 |
-| Small JSON | io_uring | 154,626 | 76,391 | 2.02 (2.00–2.03) | 16.1 / 39.2 | 0.80 / 1.52 | 1.13 / 3.48 |
-| Echo | io_uring | 132,528 | 65,903 | 2.00 (1.99–2.02) | 18.6 / 45.5 | 0.95 / 1.83 | 1.32 / 3.89 |
-| 1 ms timer | io_uring | 117,890 | 84,241 | 1.39 (1.37–1.40) | 21.1 / 35.6 | 4.32 / 5.96 | 5.26 / 9.62 |
+| Small JSON | epoll | 160,096 | 78,156 | 2.05 (2.04–2.06) | 16.4 / 38.3 | 0.80 / 1.50 | 0.91 / 3.17 |
+| Echo | epoll | 133,323 | 67,016 | 1.99 (1.97–2.01) | 18.8 / 44.7 | 0.95 / 1.75 | 1.11 / 3.87 |
+| 1 ms timer | epoll | 118,328 | 85,244 | 1.39 (1.37–1.40) | 21.1 / 35.2 | 4.32 / 6.45 | 5.17 / 7.94 |
+| Small JSON | io_uring | 155,146 | 77,218 | 2.01 (2.00–2.02) | 16.0 / 38.8 | 0.80 / 1.51 | 1.12 / 3.37 |
+| Echo | io_uring | 131,761 | 67,104 | 1.95 (1.88–2.00) | 18.6 / 44.7 | 0.95 / 1.73 | 1.32 / 3.99 |
+| 1 ms timer | io_uring | 118,238 | 84,494 | 1.39 (1.39–1.40) | 21.1 / 35.5 | 4.32 / 5.83 | 5.26 / 9.25 |
 
-Throughput leads stock Sanic in every pair. The 1 ms timer p99 is lower than stock Sanic's in every pair (5.2–5.4 ms across oldman-server's four runs, 8.0–9.9 ms for stock Sanic, the same on both backends). At `16fd826` this cell swung widely between pairs and on epoll was even higher than stock Sanic's (8.97 vs 8.32 ms, 7.9–11.0 ms across oldman-server's four runs). The cause was Python's garbage collection: the objects of 512 in-flight requests are still alive at every young-generation collection; with the default threshold (2000) a collection ran about every 7 ms and promoted them, so a full collection was triggered about every 0.75 seconds, each taking 7–8 ms and reclaiming nothing, while all in-flight requests waited. Now the native host raises the first-generation threshold to 10000 when it starts serving (`NATIVE_GC_THRESHOLD`, see [Configuration](configuration.md#native-host-settings)); full collections no longer occur, and the main thread's time per request also dropped by about 8%. Single-process throughput is set by the Python main thread (it is always close to one full core), roughly 1e6 ÷ the main thread's µs per request.
+Throughput leads stock Sanic in every pair. The 1 ms timer p99 is lower than stock Sanic's in every pair (5.1–5.3 ms across oldman-server's runs on both backends, 7.6–9.6 ms for stock Sanic). At `16fd826` this cell swung widely between pairs and on epoll was even higher than stock Sanic's (8.97 vs 8.32 ms, 7.9–11.0 ms across oldman-server's four runs). The cause was Python's garbage collection: the objects of 512 in-flight requests are still alive at every young-generation collection; with the default threshold (2000) a collection ran about every 7 ms and promoted them, so a full collection was triggered about every 0.75 seconds, each taking 7–8 ms and reclaiming nothing, while all in-flight requests waited. Now the native host raises the first-generation threshold to 10000 when it starts serving (`NATIVE_GC_THRESHOLD`, see [Configuration](configuration.md#native-host-settings)); full collections no longer occur, and the main thread's time per request also dropped by about 8%. Single-process throughput is set by the Python main thread (it is always close to one full core), roughly 1e6 ÷ the main thread's µs per request.
 
 ### Multiple workers (4 cores)
 
 | Workload | Backend | oldman-server RPS | Stock RPS | Ratio (lowest–highest of 4 pairs) | CPU per request µs (oldman-server / stock) | p50 ms (oldman-server / stock) | p99 ms (oldman-server / stock) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Small JSON | epoll | 251,376 | 100,814 | 2.50 (2.49–2.52) | 15.9 / 39.7 | 1.01 / 2.39 | 1.12 / 5.38 |
-| Echo | epoll | 223,347 | 86,306 | 2.59 (2.57–2.61) | 17.9 / 46.3 | 1.14 / 2.76 | 1.26 / 6.01 |
-| 1 ms timer | epoll | 186,170 | 104,483 | 1.76 (1.70–1.80) | 21.4 / 38.2 | 5.44 / 10.83 | 7.44 / 12.97 |
-| Small JSON | io_uring | 261,959 | 100,934 | 2.60 (2.58–2.62) | 15.2 / 39.6 | 0.97 / 2.33 | 1.10 / 5.01 |
-| Echo | io_uring | 229,672 | 86,023 | 2.67 (2.66–2.69) | 17.4 / 46.4 | 1.11 / 2.67 | 1.28 / 6.45 |
-| 1 ms timer | io_uring | 187,502 | 104,689 | 1.79 (1.79–1.79) | 21.3 / 38.1 | 5.40 / 10.69 | 7.05 / 12.98 |
+| Small JSON | epoll | 250,809 | 100,686 | 2.49 (2.49–2.50) | 15.9 / 39.7 | 1.02 / 2.35 | 1.11 / 4.78 |
+| Echo | epoll | 224,168 | 86,610 | 2.59 (2.56–2.61) | 17.8 / 46.2 | 1.14 / 2.74 | 1.21 / 5.93 |
+| 1 ms timer | epoll | 188,573 | 105,785 | 1.78 (1.76–1.80) | 21.2 / 37.8 | 5.38 / 10.66 | 6.87 / 12.67 |
+| Small JSON | io_uring | 260,028 | 100,289 | 2.56 (2.41–2.62) | 15.4 / 39.8 | 0.97 / 2.39 | 1.16 / 4.82 |
+| Echo | io_uring | 231,264 | 86,639 | 2.67 (2.64–2.68) | 17.3 / 46.1 | 1.10 / 2.74 | 1.22 / 5.66 |
+| 1 ms timer | io_uring | 187,466 | 105,398 | 1.78 (1.77–1.80) | 21.3 / 37.9 | 5.39 / 10.82 | 7.06 / 12.40 |
 
-Every pair leads stock Sanic. All 4 server cores are fully used (small JSON 15.9 µs × 251k ≈ 4 cores); the client uses 2.3–2.5 cores, below its limit. On Linux 5.15, io_uring and epoll each win some (in this round epoll was higher for single-process small JSON, io_uring for small JSON and echo with 4 workers, the rest close), so epoll remains the default.
+Every pair leads stock Sanic. All 4 server cores are fully used (small JSON 15.9 µs × 251k ≈ 4 cores); the client uses 2.1–2.6 cores, below its limit. On Linux 5.15, io_uring and epoll each win some (in this round epoll was higher for single-process small JSON, io_uring for small JSON and echo with 4 workers, the rest close), so epoll remains the default.
 
 ## wrk reference
 
@@ -147,7 +149,7 @@ Before `378f09e`, `file()` (which `app.static` also uses) read the whole file in
 
 ## Other Python frameworks (wrk)
 
-2026-10-27, oldman-server code `956ef97`. The Python applications of [web-frameworks-benchmark](https://web-frameworks-benchmark.netlify.app/) (commit `eb2f909` of the-benchmarker/web-frameworks; the site also uses CPython 3.14) run as written and configured there, on the same machine and the same server CPUs as oldman-server:
+2026-12-21, oldman-server code `f8a9c38`. The Python applications of [web-frameworks-benchmark](https://web-frameworks-benchmark.netlify.app/) (commit `eb2f909` of the-benchmarker/web-frameworks; the site also uses CPython 3.14) run as written and configured there, on the same machine and the same server CPUs as oldman-server:
 
 - The three routes are the same as on the site: `GET /` empty response, `GET /user/0` answering `0`, `POST /user` empty response. After each service starts, the responses of the three routes are checked first; for oldman-server, that it runs on uvloop is checked as well.
 - One set with the server on 2 CPUs and one with 4 CPUs. Each service's number of workers or processes equals the number of server CPUs (`PYTHON_CPU_COUNT` is set for those that go by the CPU count); oldman-server runs same-thread workers, one per CPU.
@@ -165,27 +167,27 @@ Every service fully uses the server's 2 CPUs (the client uses at most 2.6 cores)
 
 | Service | Server | CPU per request µs | RPS, 64 connections | RPS, 256 connections |
 |---|---|---:|---:|---:|
-| oldman-server bare function | native host, same-thread process | 9.1 | 220,543 | 219,136 |
-| weft-wsgi | weft (Rust) | 10.1 | 197,795 | 197,653 |
-| fastpysgi-wsgi | fastpysgi (C) | 10.1 | 196,730 | 195,818 |
-| weft-asgi | weft (Rust) | 12.7 | 154,517 | 157,706 |
+| oldman-server bare function | native host, same-thread process | 9.1 | 219,452 | 217,097 |
+| weft-wsgi | weft (Rust) | 9.9 | 200,715 | 199,592 |
+| fastpysgi-wsgi | fastpysgi (C) | 10.1 | 196,634 | 195,659 |
+| weft-asgi | weft (Rust) | 12.6 | 155,919 | 158,821 |
 
 **Frameworks**
 
 | Service | Server | CPU per request µs | RPS, 64 connections | RPS, 256 connections |
 |---|---|---:|---:|---:|
-| oldman-server | native host, same-thread workers | 13.7 | 143,704 | 147,356 |
-| wred | weft (Rust) | 14.3 | 138,037 | 141,441 |
-| oxapy | oxapy (Rust), synchronous handlers | 15.8 | 124,114 | 124,550 |
-| asgineer | uvicorn | 25.0 | 78,064 | 81,212 |
-| lihil | uvicorn | 26.6 | 74,038 | 76,643 |
-| BlackSheep | uvicorn | 27.9 | 70,227 | 72,612 |
-| Stock Sanic | Sanic | 29.4 | 67,752 | 67,657 |
-| Starlette | uvicorn | 32.6 | 60,730 | 61,581 |
-| Emmett | Granian (Rust) | 35.9 | 61,632 | 52,439 |
-| Litestar | uvicorn | 50.9 | 39,005 | 39,411 |
-| Robyn | Robyn (Rust) | 54.3 | 36,647 | 36,525 |
-| FastAPI | uvicorn | 69.3 | 28,746 | 29,019 |
+| oldman-server | native host, same-thread workers | 13.6 | 144,165 | 148,818 |
+| wred | weft (Rust) | 14.1 | 139,286 | 143,453 |
+| oxapy | oxapy (Rust), synchronous handlers | 15.9 | 122,507 | 126,906 |
+| asgineer | uvicorn | 24.8 | 78,783 | 81,938 |
+| lihil | uvicorn | 26.4 | 74,935 | 77,172 |
+| BlackSheep | uvicorn | 27.6 | 71,142 | 73,490 |
+| Stock Sanic | Sanic | 29.2 | 67,967 | 68,211 |
+| Emmett | Granian (Rust) | 30.7 | 69,107 | 60,883 |
+| Starlette | uvicorn | 32.4 | 61,054 | 62,037 |
+| Litestar | uvicorn | 50.3 | 39,481 | 39,984 |
+| Robyn | Robyn (Rust) | 54.2 | 36,767 | 36,747 |
+| FastAPI | uvicorn | 67.9 | 29,333 | 29,643 |
 
 ### Server on 4 CPUs
 
@@ -195,34 +197,34 @@ In cells marked * wrk's 3 cores are saturated (the client uses 2.9–3.0 cores) 
 
 | Service | Server | CPU per request µs | RPS, 64 connections | RPS, 256 connections |
 |---|---|---:|---:|---:|
-| oldman-server bare function | native host, same-thread process | 10.9 | 313,580* | 314,501* |
-| weft-wsgi | weft (Rust) | 11.1 | 319,003* | 320,171* |
-| fastpysgi-wsgi | fastpysgi (C) | 11.8 | 315,732* | 314,585* |
-| weft-asgi | weft (Rust) | 13.4 | 282,546 | 309,023* |
+| oldman-server bare function | native host, same-thread process | 10.7 | 316,835* | 316,771* |
+| weft-wsgi | weft (Rust) | 11.0 | 323,519* | 322,213* |
+| fastpysgi-wsgi | fastpysgi (C) | 11.7 | 319,103* | 317,139* |
+| weft-asgi | weft (Rust) | 13.4 | 283,548 | 310,307* |
 
 **Frameworks**
 
 | Service | Server | CPU per request µs | RPS, 64 connections | RPS, 256 connections |
 |---|---|---:|---:|---:|
-| oxapy | oxapy (Rust), synchronous handlers | 14.5 | 222,822 | 267,294 |
-| oldman-server | native host, same-thread workers | 14.5 | 262,354 | 285,686 |
-| wred | weft (Rust) | 15.1 | 250,295 | 275,270 |
-| asgineer | uvicorn | 26.8 | 141,445 | 155,921 |
-| lihil | uvicorn | 28.6 | 132,737 | 147,416 |
-| BlackSheep | uvicorn | 30.4 | 124,361 | 137,918 |
-| Emmett | Granian (Rust) | 31.1 | 113,007 | 143,263 |
-| Stock Sanic | Sanic | 31.2 | 123,800 | 131,300 |
-| Starlette | uvicorn | 35.0 | 109,269 | 118,350 |
-| Robyn | Robyn (Rust) | 48.4 | 75,229 | 89,167 |
-| Litestar | uvicorn | 53.7 | 72,430 | 76,074 |
-| FastAPI | uvicorn | 72.8 | 53,806 | 55,904 |
+| oxapy | oxapy (Rust), synchronous handlers | 14.4 | 220,500 | 266,825 |
+| oldman-server | native host, same-thread workers | 14.5 | 262,675 | 287,269 |
+| wred | weft (Rust) | 14.9 | 254,165 | 279,145 |
+| asgineer | uvicorn | 26.5 | 143,954 | 156,977 |
+| lihil | uvicorn | 28.2 | 135,619 | 148,325 |
+| BlackSheep | uvicorn | 29.9 | 126,803 | 140,025 |
+| Stock Sanic | Sanic | 30.7 | 126,455 | 132,867 |
+| Emmett | Granian (Rust) | 30.7 | 112,947 | 146,546 |
+| Starlette | uvicorn | 34.5 | 111,418 | 119,681 |
+| Robyn | Robyn (Rust) | 48.4 | 74,495 | 90,228 |
+| Litestar | uvicorn | 52.9 | 73,617 | 77,080 |
+| FastAPI | uvicorn | 71.4 | 55,120 | 56,906 |
 
-oxapy does not fully use the server's 4 CPUs (3.1–3.8 cores), so its CPU per request is lower while its RPS is below oldman-server's and wred's.
+oxapy does not fully use the server's 4 CPUs (3.2–3.7 cores), so its CPU per request is lower while its RPS is below oldman-server's and wred's.
 
 ### Ranking
 
-- Without a framework: with the server fully loaded (2 CPUs) oldman-server ranks first at 9.05 µs, against weft-wsgi 10.05 and fastpysgi 10.13, about 10% less (at `16fd826` it was 10.06 vs 10.02, a tie). The roughly 1 µs saved comes from the shard completing the bare function's call and bookkeeping itself in same-thread mode, and from the connection loop writing the response with one send first. On 4 CPUs all three are limited by wrk (about 310–320k RPS), and oldman-server's CPU per request is still the lowest.
-- Frameworks: with the server fully loaded (2 CPUs) oldman-server ranks first at 13.7 µs, against wred 14.3 and oxapy 15.8. Its lead over wred, about 4%, is mostly in `GET /user/0` (13.9 vs 15.0 µs); `GET /` and `POST /user` are about 0.3 µs less. On 4 CPUs it ties with oxapy for first by CPU per request (14.54 vs 14.51 µs, oxapy not fully using the 4 CPUs), wred 15.14, and oldman-server has the highest RPS at both connection counts. oxapy's routing and request handling are in Rust, with only synchronous handlers on the Python side; wred is an ASGI micro-framework of about 120 lines (running on weft) that finds the handler by looking up the path in a dict, and the handler returns (body, headers, status) directly, with no middleware, signals, exception handling or request lifecycle; weft drives the ASGI coroutines itself and creates no asyncio Task per request. oldman-server keeps these framework features and one Task per request (contextvars, cancellation and timeouts all rely on it); at full load its CPU per request is 0.47 times stock Sanic's (29.4 µs).
+- Without a framework: with the server fully loaded (2 CPUs) oldman-server ranks first at 9.12 µs, against weft-wsgi 9.94 and fastpysgi 10.14, about 8–10% less (at `16fd826` it was 10.06 vs 10.02, a tie). The roughly 1 µs saved comes from the shard completing the bare function's call and bookkeeping itself in same-thread mode, and from the connection loop writing the response with one send first. On 4 CPUs all three are limited by wrk (about 317–324k RPS), and oldman-server's CPU per request is still the lowest.
+- Frameworks: with the server fully loaded (2 CPUs) oldman-server ranks first at 13.6 µs, against wred 14.1 and oxapy 15.9. Its lead over wred, about 3.5%, is mostly in `GET /user/0` (13.82 vs 14.85 µs); `GET /` and `POST /user` are 0.2–0.3 µs less. On 4 CPUs its CPU per request is about the same as oxapy's (14.49 vs 14.37 µs, oxapy not fully using the 4 CPUs), wred 14.93, and oldman-server has the highest RPS at both connection counts. oxapy's routing and request handling are in Rust, with only synchronous handlers on the Python side; wred is an ASGI micro-framework of about 120 lines (running on weft) that finds the handler by looking up the path in a dict, and the handler returns (body, headers, status) directly, with no middleware, signals, exception handling or request lifecycle; weft drives the ASGI coroutines itself and creates no asyncio Task per request. oldman-server keeps these framework features and one Task per request (contextvars, cancellation and timeouts all rely on it); at full load its CPU per request is 0.47 times stock Sanic's (29.2 µs).
 - perf on oldman-server's framework route at `6fcf554` (2 CPUs fully loaded): the kernel's network send and receive take about 39%, Python about 35% (spread over the framework's fast path, creating and scheduling the per-request Task, and the request and response objects, with no single hot spot), the native host about 14%, libc about 6%. The kernel part is about 6 µs per request, roughly the same for everyone.
 
 ## With oldman's five extensions
@@ -262,7 +264,8 @@ Absolute RPS on different dates is affected by desktop load (the same code can d
 | 2026-10-26 | Fewer memory allocations, bare functions called directly, a C extension type for the request object | 1.60 / 1.57 / 1.14 | 2.11 / 2.17 / 1.60 |
 | 2026-10-26 | Less engine bookkeeping, shared parsing of request targets, inlined response finishing | 1.84 / 1.69 / 1.21 | 2.28 / 2.33 / 1.66 |
 | 2026-10-26 | The framework coroutine ends the request itself; building and finishing a request each take one native host call | 2.05 / 2.00 / 1.25 | 2.51 / 2.59 / 1.73 |
-| 2026-10-27 | Bare function calls completed natively, the response written with one send first (epoll), a higher garbage-collection first-generation threshold while serving (this page) | 2.07 / 2.01 / 1.39 | 2.50 / 2.59 / 1.76 |
+| 2026-10-27 | Bare function calls completed natively, the response written with one send first (epoll), a higher garbage-collection first-generation threshold while serving | 2.07 / 2.01 / 1.39 | 2.50 / 2.59 / 1.76 |
+| 2026-12-21 | The 0.1.0 release: CORS in the server, automatic HEAD and OPTIONS, worker health checks, the router included in the package, fixes (this page) | 2.05 / 1.99 / 1.39 | 2.49 / 2.59 / 1.78 |
 
 The starting-point row measured only small JSON (30.5k vs 65.7k RPS). The 1 ms timer has been part of the comparison only since 2026-10-21. Before 2026-10-24 the 4-core column is always 2 workers × (1 + 1).
 
