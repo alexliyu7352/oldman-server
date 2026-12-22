@@ -10,6 +10,7 @@ import contextvars
 from dataclasses import dataclass
 import logging
 import os
+import resource
 import threading
 import time
 import inspect
@@ -982,6 +983,9 @@ class Engine:
                     entry[0].cancel()
                     self._reap_unstarted_application(parent)
                 return
+            if route == "application_notice":
+                self._log_limit(parameter, size)
+                return
             return  # no other event reaches Python
         if self._closed or handler is None:
             if self._application_inbound:
@@ -992,6 +996,25 @@ class Engine:
             self._serve_now(request_id, shard, request, handler)
             return
         self._start_application(request_id, shard, request, handler)
+
+    def _log_limit(self, limit, count):
+        """The host ran into a limit, `count` times since it last said so (it
+        does at most once a minute for each limit)."""
+        server = self.config.server
+        if limit == "descriptors":
+            message = ("New connections wait to be accepted: the process has nearly used up its "
+                       "file descriptors (limit %d, RLIMIT_NOFILE). They are accepted as others "
+                       "close; raise the limit (ulimit -n, LimitNOFILE in systemd) for more")
+            args = (resource.getrlimit(resource.RLIMIT_NOFILE)[0],)
+        elif limit == "memory":
+            message = ("Refusing requests with 503: those in flight take up the memory that "
+                       "NATIVE_MAX_MEMORY allows (%d bytes). Refused since the last such warning: %d")
+            args = (server.max_bytes, count)
+        else:
+            message = ("Refusing requests with 503: as many are in flight as NATIVE_MAX_REQUESTS "
+                       "allows (%d). Refused since the last such warning: %d")
+            args = (server.max_requests, count)
+        logging.getLogger("oldman_server.error").warning(message, *args)
 
     def _start_application(self, request_id, shard, request, handler, eager=True):
         """A Task running _serve_application for the request (or the handler

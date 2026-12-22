@@ -1307,9 +1307,9 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
     RESPONSE_TIMEOUT (until the response starts; at most 24 h), REQUEST_TIMEOUT,
     KEEP_ALIVE and KEEP_ALIVE_TIMEOUT map to the native host.
     Native-only settings: NATIVE_SHARDS / NATIVE_SHARD_CPUS, NATIVE_MAX_REQUESTS
-    (in flight, default 4096), NATIVE_MAX_RESPONSE_SIZE (default and limit
-    128 MiB), NATIVE_MAX_MEMORY (bytes reserved for in-flight request bodies)
-    and NATIVE_REACTOR_BACKEND (engine.Config.reactor_backend).
+    (in flight; no limit by default), NATIVE_MAX_RESPONSE_SIZE (default and
+    limit 128 MiB), NATIVE_MAX_MEMORY (bytes reserved for in-flight request
+    bodies) and NATIVE_REACTOR_BACKEND (engine.Config.reactor_backend).
     """
     config = app.config
     shards = _shard_cpus(config)
@@ -1330,7 +1330,7 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
             listener["worker_unix_path"] = str(worker_unix or worker_sock.getsockname())
     server = ServerConfig(
         **listener, **(accept or {}), application_dispatch_all=True,
-        max_requests=int(config.get("NATIVE_MAX_REQUESTS") or 4096), max_bytes=memory,
+        max_requests=int(config.get("NATIVE_MAX_REQUESTS") or 1 << 62), max_bytes=memory,
         max_body_bytes=max_body,
         # The asyncio server pauses reading at REQUEST_BUFFER_SIZE.
         body_window_bytes=max(1, min(int(config.REQUEST_BUFFER_SIZE), 1 << 30)),

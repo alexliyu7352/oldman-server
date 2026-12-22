@@ -767,7 +767,12 @@ def test_many_short_header_fields_within_the_size_limit():
     assert run("http1_many_fields", scenario) == [200]
 
 
-def test_accepting_resumes_after_running_out_of_descriptors():
+def limit_warnings(caplog):
+    return [record.getMessage() for record in caplog.records
+            if record.name == "oldman_server.error" and record.levelname == "WARNING"]
+
+
+def test_accepting_resumes_after_running_out_of_descriptors(caplog):
     # One accept that failed (EMFILE: the process at its descriptor limit)
     # ended the listener's accept loop, so the process never accepted again,
     # though descriptors were free soon after. It pauses and goes on, as
@@ -822,6 +827,236 @@ def test_accepting_resumes_after_running_out_of_descriptors():
 
     import os
     assert uvloop.run(main()) == "200"
+    warnings = limit_warnings(caplog)
+    assert len(warnings) == 1 and "file descriptors" in warnings[0]
+
+
+# Opens connections and sends a request on each, by the lines on its stdin:
+# "open N": N more connections; "read S": the number answered within S
+# seconds of all still unanswered; "close N": closes the N oldest answered.
+DESCRIPTOR_CLIENT = """
+import select, socket, sys, time
+port = int(sys.stdin.readline())
+waiting, answered = [], []
+for line in sys.stdin:
+    what, value = line.split()
+    if what == "open":
+        for _ in range(int(value)):
+            s = socket.create_connection(("127.0.0.1", port), timeout=5)
+            s.sendall(b"GET /small HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+            waiting.append(s)
+    elif what == "read":
+        until = time.monotonic() + float(value)
+        while waiting and (left := until - time.monotonic()) > 0:
+            for s in select.select(waiting, [], [], left)[0]:
+                assert s.recv(65536).startswith(b"HTTP/1.1 200 ")
+                waiting.remove(s)
+                answered.append(s)
+    elif what == "close":
+        for s in answered[:int(value)]:
+            s.close()
+        del answered[:int(value)]
+    print(len(answered), len(waiting), flush=True)
+"""
+
+
+def nearly_out_of_descriptors(backend, caplog):
+    """The server stops accepting while a tenth of the descriptor limit is
+    free, and new connections wait in the listen queue until others close."""
+    import ctypes
+    import multiprocessing
+    import resource
+    import socket
+    import subprocess
+    import sys
+    from oldman_server.native import accept
+
+    async def main():
+        app = make_app("http1_descriptors")
+        cfg = config(application_dispatch_all=True)
+        # A shared listening socket, as a worker process has, to see its turns.
+        table = accept.counts(multiprocessing.get_context("spawn"))
+        listener = socket.create_server(("127.0.0.1", 0), backlog=512)
+        cfg = dataclasses.replace(cfg, reactor_backend=backend, server=dataclasses.replace(
+            cfg.server, http_port=0, listen_fd=listener.fileno(), listen_shared=True,
+            accept_counts=ctypes.addressof(table), accept_slots=accept.SLOTS, accept_slot=0))
+
+        def in_use():
+            return len(os.listdir("/proc/self/fd")) - 1  # not the listing's own
+
+        child = await asyncio.create_subprocess_exec(sys.executable, "-c", DESCRIPTOR_CLIENT,
+                                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+        async def tell(line):
+            child.stdin.write(line.encode() + b"\n")
+            await child.stdin.drain()
+            return [int(n) for n in (await asyncio.wait_for(child.stdout.readline(), 20)).split()]
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        limit = in_use() + 160
+        ceiling = limit - limit // 10
+        resource.setrlimit(resource.RLIMIT_NOFILE, (limit, hard))
+        try:
+            async with serve()(app, cfg):
+                child.stdin.write(f"{listener.getsockname()[1]}\n".encode())
+                await tell("open 100")
+                assert await tell("read 5") == [100, 0]
+                assert table[1]  # the heartbeat: this process takes turns
+                assert limit_warnings(caplog) == []
+
+                await tell("open 100")
+                answered, waiting = await tell("read 1")
+                # One connection at the ceiling tells that it was reached.
+                assert in_use() in (ceiling, ceiling + 1)
+                assert answered + waiting == 200 and waiting >= 40
+                assert table[1] == 0  # its siblings do not wait for its turn
+                warnings = limit_warnings(caplog)
+                assert len(warnings) == 1 and f"limit {limit}, RLIMIT_NOFILE" in warnings[0]
+
+                # The application's share stays free however often that happens.
+                for _ in range(20):
+                    await tell("close 1")
+                    await asyncio.sleep(0.03)
+                    assert in_use() <= ceiling + 1
+                files = [open(__file__) for _ in range(limit // 10 - 2)]
+                for file in files:
+                    file.close()
+
+                await tell("close 80")
+                assert (await tell("read 5"))[1] == 0  # those that waited are served
+                await asyncio.sleep(0.1)
+                assert table[1]
+                assert len(limit_warnings(caplog)) == 1
+
+                # A stop does not wait for the pause to end.
+                await tell("open 80")
+                assert (await tell("read 0.5"))[1] > 0
+                stopping = asyncio.get_running_loop().time()
+            assert asyncio.get_running_loop().time() - stopping < 5
+            child.stdin.close()
+            await child.wait()
+        finally:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+            if child.returncode is None:
+                child.kill()
+                await child.wait()
+            listener.close()
+
+    uvloop.run(main())
+
+
+def test_accepting_stops_before_the_descriptors_run_out(caplog):
+    nearly_out_of_descriptors(on_backend("epoll"), caplog)
+
+
+def test_accepting_stops_before_the_descriptors_run_out_on_io_uring(caplog):
+    nearly_out_of_descriptors(on_backend("io_uring"), caplog)
+
+
+def test_an_application_holding_the_descriptors_does_not_end_accepting():
+    # The application itself has more open than the server leaves free: no
+    # connection's close would change that, so the server goes on accepting.
+    import resource
+
+    async def scenario(reader, writer):
+        writer.write(b"GET /small HTTP/1.1\r\nHost: x\r\n\r\n")
+        return (await asyncio.wait_for(read_response(reader), 5))[0]
+
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (400, hard))
+    held = []
+
+    def holding_app(name):
+        app = make_app(name)
+
+        @app.after_server_start
+        async def hold(app):
+            held.extend(open(__file__) for _ in range(380 - len(os.listdir("/proc/self/fd"))))
+        return app
+
+    try:
+        assert run("http1_held_descriptors", *[scenario] * 3, app_factory=holding_app) == [200] * 3
+        assert len(held) > 300
+    finally:
+        for file in held:
+            file.close()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+def waiting_app(name):
+    app = make_app(name)
+
+    @app.get("/wait")
+    async def wait(request):
+        await asyncio.sleep(0.5)
+        return text("waited")
+    return app
+
+
+async def wait_at_once(port, count):
+    """The statuses of `count` requests for /wait in flight at once."""
+    async def one():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        try:
+            writer.write(b"GET /wait HTTP/1.1\r\nHost: x\r\n\r\n")
+            return (await read_response(reader))[0]
+        finally:
+            writer.close()
+    return await asyncio.gather(*(one() for _ in range(count)))
+
+
+@pytest.mark.parametrize("setting, expected", [("default", 1 << 62), (None, 1 << 62), (0, 1 << 62), (7, 7)])
+def test_the_request_limit_setting(setting, expected):
+    from oldman_server.native.host import native_config
+
+    app = make_app(f"http1_limit_{setting}")
+    if setting != "default":
+        app.config.NATIVE_MAX_REQUESTS = setting
+    assert native_config(app).server.max_requests == expected
+
+
+def test_requests_in_flight_have_no_limit_by_default(caplog):
+    from oldman_server.native.host import native_config
+    from test_http import free_port
+
+    async def main():
+        app = make_app("http1_no_limit")
+        arrived, all_arrived = [], asyncio.Event()
+
+        @app.get("/wait")
+        async def wait(request):  # answers once all 300 are in flight
+            arrived.append(request)
+            if len(arrived) == 300:
+                all_arrived.set()
+            await all_arrived.wait()
+            return text("waited")
+
+        port = free_port()
+        # On the CPUs of the other tests here, which may run in this process.
+        cfg = dataclasses.replace(config(), server=native_config(app, port=port).server)
+        async with serve()(app, cfg):
+            return await asyncio.wait_for(wait_at_once(port, 300), 20)
+
+    assert uvloop.run(main()) == [200] * 300
+    assert limit_warnings(caplog) == []
+
+
+def test_requests_beyond_a_limit_are_refused_with_a_warning(caplog):
+    # Six at once where two fit (one per shard, or two on the only one): by
+    # the number in flight, then by the memory they reserve (8 KiB each).
+    for name, bounds, reason in (
+            ("http1_refused", dict(max_requests=2), "NATIVE_MAX_REQUESTS allows (2)"),
+            ("http1_refused_memory", dict(max_bytes=16384), "NATIVE_MAX_MEMORY allows (16384 bytes)")):
+        async def scenario(reader, writer):
+            _, port = writer.get_extra_info("peername")
+            return await wait_at_once(port, 6)
+
+        caplog.clear()
+        # The scenario's own connection is idle: it takes no place.
+        statuses, = run(name, scenario, app_factory=waiting_app, **bounds)
+        assert sorted(statuses) == [200] * 2 + [503] * 4
+        warnings = limit_warnings(caplog)  # once, not for each
+        assert len(warnings) == 1 and "503" in warnings[0] and reason in warnings[0]
 
 
 def lost_app(name):

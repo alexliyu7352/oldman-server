@@ -2,6 +2,7 @@
 #include "http1.hh"
 #include <asio.hpp>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -22,7 +23,9 @@
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/eventfd.h>
 #include <sys/ioctl.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -297,6 +300,26 @@ struct Shared {
     std::pmr::map<uint64_t,RequestEvent> pending_application_nodes{&nodes};
     std::atomic<bool> running{false};
     std::atomic<uint64_t> decision_return_batches{0}, decision_return_items{0}, decision_return_posts{0};
+    // The limits the server runs into, which Python logs ("application_notice"
+    // events named so): at most once a minute each, whatever shard it was.
+    enum Limit : unsigned { requests, memory, descriptors };
+    static constexpr const char* limit_names[] = {"requests", "memory", "descriptors"};
+    static constexpr uint64_t notice_interval_ms = 60'000;
+    struct Notice {
+        std::atomic<uint64_t> last_ms{0}, count{0};
+    };
+    std::array<Notice, 3> notices;
+    // Counts one time at a limit: how many there were since the last notice
+    // when one is due now, 0 otherwise.
+    uint64_t notice_due(Limit limit) {
+        auto& notice = notices[limit];
+        ++notice.count;
+        const auto now = monotonic_ms();
+        auto last = notice.last_ms.load();
+        if ((last && now < last + notice_interval_ms) || !notice.last_ms.compare_exchange_strong(last, now))
+            return 0;
+        return notice.count.exchange(0);
+    }
     Shared(ServerConfig c, unsigned n, std::function<void()> wake, bool same)
         : config(std::move(c)), shard_count(n), notify(std::move(wake)), same_thread(same) {
         // Before any shard runs: the status lines take their phrases from it.
@@ -623,18 +646,72 @@ class Service {
     AcceptSlot* own_slot = nullptr;
     uint64_t own_pid = 0;
     std::optional<asio::steady_timer> accept_heartbeat;
-    // The pauses of the accept loops after a failed accept (stop() ends them).
+    // The accept loop of the shared listen_fd pauses: this process is out of
+    // the turns meanwhile (no heartbeat, so its siblings do not wait for it).
+    bool turn_withdrawn = false;
+    // The pauses of the accept loops (stop() ends them).
     std::set<asio::steady_timer*> accept_pauses;
-    // After a failed accept: wait before accepting again, longer while the
-    // failures go on (from 10 ms to 1 s; asyncio waits 1 s after EMFILE).
-    // False when the server stops meanwhile.
-    asio::awaitable<bool> pause_accepting(unsigned failures) {
-        const auto pause = std::chrono::milliseconds(10 << std::min(failures, 6u));
-        asio::steady_timer timer(io, std::min(pause, std::chrono::milliseconds(1000)));
+    // Accepts nothing for a while. False when the server stops meanwhile.
+    asio::awaitable<bool> pause_accepting(std::chrono::milliseconds pause) {
+        asio::steady_timer timer(io, pause);
         accept_pauses.insert(&timer);
         auto [ec] = co_await timer.async_wait(use_tuple);
         accept_pauses.erase(&timer);
         co_return !ec && accepts();
+    }
+    // Accepting stops before the process is out of descriptors: a tenth of
+    // its limit (the soft RLIMIT_NOFILE) is left to the application, for its
+    // files and connections, and new connections wait in the listen queue
+    // until others close. The kernel gives the lowest free number, so the
+    // number of a connection just accepted tells how many are in use, without
+    // a system call: descriptors_low is set by one at descriptor_ceiling or
+    // above. From then on the lowest free number is looked up before each
+    // accept: finding out only from the next connection above the ceiling
+    // would take one more of the application's share at every pause.
+    int descriptor_ceiling = std::numeric_limits<int>::max();
+    uint64_t descriptors_left = 0;  // the application's share
+    bool descriptors_low = false;
+    void read_descriptor_limit() {
+        rlimit limit{};
+        descriptor_ceiling = std::numeric_limits<int>::max();
+        descriptors_left = 0;
+        if (::getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur > rlim_t(descriptor_ceiling)) return;
+        descriptors_left = limit.rlim_cur / 10;
+        descriptor_ceiling = int(limit.rlim_cur - descriptors_left);
+    }
+    // Whether the next connection's descriptor is one of the application's
+    // share. The server gets as many connections as that share anyway: when
+    // the application itself uses most of the limit, waiting for connections
+    // to close would not free any.
+    bool out_of_descriptors() {
+        const int lowest = ::eventfd(0, EFD_CLOEXEC);
+        if (lowest >= 0) ::close(lowest);
+        if (lowest >= 0 && lowest < descriptor_ceiling) return false;
+        read_descriptor_limit();  // it may have changed since
+        if (lowest >= 0 && lowest < descriptor_ceiling) return false;
+        uint64_t open = 0;
+        for (const auto& shard_counts : shared.counts) open += shard_counts->connections_assigned;
+        return open >= descriptors_left;
+    }
+    // Waits until a connection may be accepted. False when the server stops
+    // meanwhile. shared_turns: the loop is that of the shared listen_fd.
+    asio::awaitable<bool> wait_for_descriptors(bool shared_turns) {
+        if (!out_of_descriptors()) co_return true;
+        if (shared_turns) withdraw_turn();
+        do {
+            notify_limit(Shared::descriptors);
+            if (!co_await pause_accepting(std::chrono::milliseconds(10))) co_return false;
+        } while (out_of_descriptors());
+        if (shared_turns) resume_turn();
+        co_return true;
+    }
+    // Has Python log that a limit was reached, when it is time to.
+    void notify_limit(Shared::Limit limit) {
+        const auto count = shared.notice_due(limit);
+        if (!count) return;
+        RequestEvent event{(++next_id << 16) | shard, shard, {}, "application_notice", count};
+        event.parameter = Shared::limit_names[limit];
+        shared.publish(std::move(event), true);
     }
     Gate app_connections;
     std::map<uint64_t, std::unique_ptr<AppConnection>> app_peers;
@@ -872,8 +949,17 @@ class Service {
             accept_heartbeat->expires_after(std::chrono::milliseconds(50));
             auto [ec] = co_await accept_heartbeat->async_wait(use_tuple);
             if (ec || !accepts()) break;
-            if (owns_slot()) own_slot->heartbeat_ms.store(monotonic_ms(), std::memory_order_release);
+            if (!turn_withdrawn && owns_slot())
+                own_slot->heartbeat_ms.store(monotonic_ms(), std::memory_order_release);
         }
+    }
+    void withdraw_turn() {
+        turn_withdrawn = true;
+        if (own_slot && owns_slot()) own_slot->heartbeat_ms.store(0, std::memory_order_release);
+    }
+    void resume_turn() {
+        turn_withdrawn = false;
+        if (own_slot && owns_slot()) own_slot->heartbeat_ms.store(monotonic_ms(), std::memory_order_release);
     }
     // Shard 0 of a worker process that shares listen_fd with others: accepts
     // on its own duplicate (cancelling an accept leaves the shared socket
@@ -892,6 +978,7 @@ class Service {
         try {
             unsigned failures = 0;
             while (accepts()) {
+                if (descriptors_low && !co_await wait_for_descriptors(true)) break;
                 if (own_slot) {
                     auto pause = std::chrono::microseconds(50);
                     const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
@@ -921,8 +1008,10 @@ class Service {
     asio::awaitable<void> accept_own(Listener& listener) {
         try {
             unsigned failures = 0;
-            while (accepts())
+            while (accepts()) {
+                if (descriptors_low && !co_await wait_for_descriptors(false)) break;
                 if (!co_await accept_one(listener, false, failures)) break;
+            }
         } catch (...) { if (accepts()) ++counts.errors; }
     }
     // One accept: false when accepting ends. counted: the connection counts
@@ -953,10 +1042,22 @@ class Service {
             // ENETDOWN, EHOSTUNREACH, ..., EPERM from a firewall): this
             // connection failed, the next may not.
             ++counts.errors;
-            co_return co_await pause_accepting(failures++);
+            if (error == EMFILE) {
+                read_descriptor_limit();  // lowered since, or the application used its share
+                descriptors_low = true;
+                notify_limit(Shared::descriptors);
+            }
+            // Longer while the failures go on (from 10 ms to 0.64 s; asyncio
+            // waits 1 s after EMFILE).
+            const auto pause = std::chrono::milliseconds(10 << std::min(failures++, 6u));
+            if (counted) withdraw_turn();
+            if (!co_await pause_accepting(pause)) co_return false;
+            if (counted) resume_turn();
+            co_return true;
         }
         failures = 0;
         if (!accepts()) co_return false;
+        if (socket.native_handle() >= descriptor_ceiling) descriptors_low = true;
         send_at_once(socket, remote);
         if (counted && own_slot) count_connection(1);
         owner.hand_off(target, std::move(socket), remote, listener.unix_path, counted);
@@ -978,13 +1079,16 @@ class Service {
     // open before the drain returns, and serves them as any other (a request
     // already sent on one is answered). At most what a queue holds
     // (net.core.somaxconn, 4096 by default): connections still arriving do
-    // not keep the stop going.
+    // not keep the stop going. The application keeps its share of the
+    // descriptors: the requests in progress still need it.
     void take_queued(Listener& listener) {
         for (int taken = 0; taken < 4096; ++taken) {
+            if (descriptors_low && out_of_descriptors()) return;
             Endpoint remote;
             asio::error_code ec;
             Socket socket = listener.acceptor.accept(io, remote, ec);
             if (ec) return;  // none left, or a failure: accepting ends with the drain anyway
+            if (socket.native_handle() >= descriptor_ceiling) descriptors_low = true;
             send_at_once(socket, remote);
             ++counts.connections_assigned;  // as hand_off counts it
             adopt(std::move(socket), remote, *listener.unix_path, false);
@@ -1509,7 +1613,12 @@ public:
             ++counts.responses;
         };
         // A request Python already has (inline_pending) is answered by it, admitted or not.
-        if (!lease && !inline_pending) { reject(error_status ? error_status : 503); co_return; }
+        if (!lease && !inline_pending) {
+            if (!error_status && !closing)
+                notify_limit(counts.active_requests >= counts.limit_count ? Shared::requests : Shared::memory);
+            reject(error_status ? error_status : 503);
+            co_return;
+        }
         std::optional<Decision> answer;
         // The target a cached decision is kept for (response_cache).
         std::string cache_target;
@@ -1539,6 +1648,7 @@ public:
         } catch (const QueueFull&) {
             // Overloaded: Python has max_requests new requests to take first.
             ++counts.rejected;
+            if (!error_status) notify_limit(Shared::requests);
             reject(error_status ? error_status : 503);
             co_return;
         } catch (...) {
@@ -2029,6 +2139,7 @@ public:
         rdhup_fd.emplace(io, rdhup_set);
         watch_peers();
         if (!shared.config.application_dispatch_all) return;
+        if (shard == 0) read_descriptor_limit();
         const auto pid = std::to_string(::getpid());
         if (shared.config.probe_headers == "all") {
             probe_lines = "X-Probe-Pid: " + pid + "\r\nX-Probe-Shard: " + std::to_string(shard) +
