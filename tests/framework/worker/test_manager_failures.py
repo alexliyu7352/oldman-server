@@ -101,7 +101,8 @@ def gone(pid: int, timeout=10) -> bool:
     while time.monotonic() < deadline:
         try:
             status = Path(f"/proc/{pid}/status").read_text().splitlines()
-        except FileNotFoundError:
+        except (FileNotFoundError, ProcessLookupError):
+            # ProcessLookupError (ESRCH): reaped between the open and the read.
             return True
         if any(line.split()[:2] == ["State:", "Z"] for line in status):
             return True
