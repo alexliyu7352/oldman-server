@@ -515,6 +515,7 @@ struct NetworkServer::Impl : std::enable_shared_from_this<NetworkServer::Impl> {
     void on_all_async(const std::function<asio::awaitable<void>(unsigned)>& fn);
     unsigned least_loaded_shard() const;
     void hand_off(unsigned shard, Socket socket, Endpoint remote, const std::string* unix_path, bool counted);
+    void close_idle();
 };
 
 namespace {
@@ -566,6 +567,7 @@ class Service {
         // a peer that stops reading has the connection shut, failing the write.
         WheelEntry write_timer;
         bool idle = false;  // waiting for a request, nothing of it received
+        uint64_t idle_since_ms = 0;  // while idle
         bool body_arriving = false;  // forward_body reads the connection
         // The Origin of the request being answered (with CORS on only): the
         // policy of each of its responses is applied for it.
@@ -693,15 +695,20 @@ class Service {
         for (const auto& shard_counts : shared.counts) open += shard_counts->connections_assigned;
         return open >= descriptors_left;
     }
-    // Waits until a connection may be accepted. False when the server stops
-    // meanwhile. shared_turns: the loop is that of the shared listen_fd.
-    asio::awaitable<bool> wait_for_descriptors(bool shared_turns) {
+    // Waits until a connection of the listener's may be accepted. False when
+    // the server stops meanwhile. While one waits to be, connections that only
+    // wait for a next request make room for it. (On the shared listen_fd,
+    // `shared_turns`, one seen just once may be another worker's to take.)
+    asio::awaitable<bool> wait_for_descriptors(Listener& listener, bool shared_turns) {
         if (!out_of_descriptors()) co_return true;
         if (shared_turns) withdraw_turn();
-        do {
+        for (;;) {
             notify_limit(Shared::descriptors);
+            const bool waiting = connection_waiting(listener);
             if (!co_await pause_accepting(std::chrono::milliseconds(10))) co_return false;
-        } while (out_of_descriptors());
+            if (!out_of_descriptors()) break;
+            if (waiting && connection_waiting(listener)) owner.close_idle();
+        }
         if (shared_turns) resume_turn();
         co_return true;
     }
@@ -935,9 +942,9 @@ class Service {
         }
         return true;
     }
-    // A connection is waiting on the shared socket.
-    bool connection_waiting() const {
-        pollfd ready{shared.config.listen_fd, POLLIN, 0};
+    // A connection is waiting to be accepted.
+    static bool connection_waiting(Listener& listener) {
+        pollfd ready{listener.acceptor.native_handle(), POLLIN, 0};
         return ::poll(&ready, 1, 0) > 0 && (ready.revents & POLLIN);
     }
     void stop_heartbeat() {
@@ -978,7 +985,7 @@ class Service {
         try {
             unsigned failures = 0;
             while (accepts()) {
-                if (descriptors_low && !co_await wait_for_descriptors(true)) break;
+                if (descriptors_low && !co_await wait_for_descriptors(listener, true)) break;
                 if (own_slot) {
                     auto pause = std::chrono::microseconds(50);
                     const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
@@ -987,7 +994,7 @@ class Service {
                         timer.expires_after(pause);
                         co_await timer.async_wait(use_tuple);
                         pause = std::min(pause * 2, std::chrono::microseconds(1000));
-                        if (std::chrono::steady_clock::now() >= give_up && connection_waiting()) break;
+                        if (std::chrono::steady_clock::now() >= give_up && connection_waiting(listener)) break;
                     }
                 }
                 if (!accepts()) break;
@@ -1009,7 +1016,7 @@ class Service {
         try {
             unsigned failures = 0;
             while (accepts()) {
-                if (descriptors_low && !co_await wait_for_descriptors(false)) break;
+                if (descriptors_low && !co_await wait_for_descriptors(listener, false)) break;
                 if (!co_await accept_one(listener, false, failures)) break;
             }
         } catch (...) { if (accepts()) ++counts.errors; }
@@ -1189,6 +1196,7 @@ public:
                 else wheel.arm_at(deadline, request_started + timeout);
             }
             connection.idle = idle && reading == Reading::next;
+            if (connection.idle) connection.idle_since_ms = timeout ? deadline.due_ms - timeout : monotonic_ms();
             std::exception_ptr failure;
             bool more = false;
             try {
@@ -2279,6 +2287,33 @@ public:
         for (auto& [id, peer] : app_peers)
             if (peer->idle && !peer->input_pending()) peer->shut_input();
     }
+    // The process is nearly out of descriptors while connections wait to be
+    // accepted: closes the connections of this shard that have been idle the
+    // longest, as KEEP_ALIVE_TIMEOUT would later. Not one idle for less than a
+    // second: its client is in the middle of its requests. A 32nd of the
+    // shard's connections at a time, and 32 over all shards at least, so that
+    // looking through them all pays; when fewer were idle long enough, not
+    // again for a second.
+    static constexpr uint64_t idle_enough_ms = 1000;
+    uint64_t next_close_idle_ms = 0;
+    void close_idle() {
+        const auto now = monotonic_ms();
+        if (!accepts() || now < next_close_idle_ms) return;
+        std::vector<AppConnection*> idle;
+        for (auto& [id, peer] : app_peers)
+            if (peer->idle && !peer->shut_here && peer->idle_since_ms + idle_enough_ms <= now)
+                idle.push_back(peer.get());
+        const size_t count = std::max(app_peers.size() / 32, 32 / shared.counts.size() + 1);
+        if (idle.size() > count) {
+            std::nth_element(idle.begin(), idle.begin() + std::ptrdiff_t(count), idle.end(),
+                             [](auto* a, auto* b) { return a->idle_since_ms < b->idle_since_ms; });
+            idle.resize(count);
+        } else {
+            next_close_idle_ms = now + idle_enough_ms;
+        }
+        for (auto* connection : idle)
+            if (!connection->input_pending()) connection->shut_input();
+    }
     asio::awaitable<void> stop() {
         closing = true;
         stop_accepting();
@@ -2363,6 +2398,14 @@ void NetworkServer::Impl::hand_off(unsigned shard, Socket socket, Endpoint remot
         if (auto& service = impl->services[shard]) service->adopt(std::move(socket), remote, *unix_path, counted);
         else --impl->shared.counts[shard]->connections_assigned;
     });
+}
+
+// Service::close_idle on every shard; called on shard 0's thread.
+void NetworkServer::Impl::close_idle() {
+    for (unsigned shard = 0; shard < contexts.size(); ++shard)
+        asio::post(*contexts[shard], [impl = shared_from_this(), shard] {
+            if (auto& service = impl->services[shard]) service->close_idle();
+        });
 }
 
 NetworkServer::NetworkServer(ServerConfig c, std::vector<asio::io_context*> shards, std::function<void()> wake,

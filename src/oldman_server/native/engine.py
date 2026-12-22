@@ -1008,7 +1008,8 @@ class Engine:
         if limit == "descriptors":
             message = ("New connections wait to be accepted: the process has nearly used up its "
                        "file descriptors (limit %d, RLIMIT_NOFILE). They are accepted as others "
-                       "close; raise the limit (ulimit -n, LimitNOFILE in systemd) for more")
+                       "close, idle ones being closed for them; raise the limit (ulimit -n, "
+                       "LimitNOFILE in systemd) for more")
             args = (resource.getrlimit(resource.RLIMIT_NOFILE)[0],)
         elif limit == "memory":
             message = ("Refusing requests with 503: those in flight take up the memory that "

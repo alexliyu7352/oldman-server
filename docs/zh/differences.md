@@ -22,7 +22,7 @@ oldman-server 的框架层源自 Sanic 25.12.1（MIT），接口大体沿用 San
 - 请求头的值去掉两端的空白（RFC 9110 的可选空白；原版只去掉开头，`X-A: v␠␠` 原版得到 `"v  "`），两种服务器相同；迭代 `request.headers` 得到的名字都是小写（原版的解析器本来如此，原生主机现在也一样）。
 - 状态行的原因短语与错误页的说明按 RFC 9110（`oldman_server.helpers.STATUS_CODES`，如 413 Content Too Large、414 URI Too Long、416 Range Not Satisfiable、422 Unprocessable Content，并有 421、425），两种服务器用同一张表（原生主机在启动时取得它）；表里没有的状态码短语为空（原版写 `UNKNOWN`）。异常的默认消息随之变化（如 `PayloadTooLarge` 为 “Content Too Large”）。
 - 监听 socket 的 backlog 默认 2048（`oldman_server.constants.DEFAULT_BACKLOG`，与 Gunicorn、Uvicorn 相同），原版 Sanic 为 100：nginx 等代理同时打开上百条上游连接时，unix socket 的 `connect()` 超出 backlog 即失败，nginx 回 502；仍可用 `run(backlog=...)` 指定，内核以 `net.core.somaxconn` 为上限。
-- 进程的文件描述符用到软上限的九成时，原生主机停止接受新连接，其余一成留给应用；新连接在内核的监听队列里等待，其他连接关闭后继续接受，日志里记一条警告（见[配置](configuration.md#文件描述符)）。原版 Sanic 一直接受到描述符用完，应用此时也打不开文件和新连接。
+- 进程的文件描述符用到软上限的九成时，原生主机停止接受新连接，其余一成留给应用；新连接在内核的监听队列里等待，其他连接关闭后继续接受，空闲超过 1 秒的 keep-alive 连接会为它们提前关闭，日志里记一条警告（见[配置](configuration.md#文件描述符)）。原版 Sanic 一直接受到描述符用完，应用此时也打不开文件和新连接。
 - JSON 默认用 orjson（`json()`、`request.json`、JSON 错误页与 JSON 日志），不再用 ujson：
   - 输出为紧凑的 UTF-8（非 ASCII 字符不再转成 `\uXXXX`）；datetime、UUID、dataclass、enum 可直接编码；非 str 的键照旧转成字符串。
   - 超过 64 位的整数会抛 `TypeError`；`NaN`、`Infinity` 输出为 `null`（原版输出不合法的 `NaN`）；`Decimal`（数据库驱动的 DECIMAL 列）与原版的 ujson 一样编码成 JSON 数字（经 `float`，精度与 double 相同；要保留精确的十进制值就用 `json(..., default=str)`）；不认识的对象不再调用 `__json__` 或 `toDict()`，它们与含孤立代理项的字符串会抛 `TypeError`，要编码它们就用 `json(..., default=...)`。

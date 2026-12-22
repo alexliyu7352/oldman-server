@@ -36,7 +36,7 @@ Each has a default in `DEFAULT_CONFIG`, so `app.config.NATIVE_*` can always be r
 
 ## File descriptors
 
-Every connection takes one file descriptor. The native host leaves a tenth of the process's soft limit (`RLIMIT_NOFILE`, that is `ulimit -n`) to the application, for opening files and for connections to databases and the like. When the other nine tenths are in use, it stops accepting connections and logs a warning (at most one a minute). New connections wait in the kernel's listen queue and are accepted as others close. The queue's length is set by `run(backlog=...)`, 2048 by default, capped by `net.core.somaxconn`.
+Every connection takes one file descriptor. The native host leaves a tenth of the process's soft limit (`RLIMIT_NOFILE`, that is `ulimit -n`) to the application, for opening files and for connections to databases and the like. When the other nine tenths are in use, it stops accepting connections and logs a warning (at most one a minute). New connections wait in the kernel's listen queue and are accepted as others close. While any are waiting, the native host closes keep-alive connections that have been idle for more than a second, the longest idle first; requests in progress, streamed responses and WebSockets are not affected. The queue's length is set by `run(backlog=...)`, 2048 by default, capped by `net.core.somaxconn`.
 
 The limit applies to each process. With multiple workers, a worker that is nearly out of descriptors takes no part in accepting for the time being, and the other workers accept the new connections. A service with many connections should raise the limit: `ulimit -n` in a shell, `LimitNOFILE=` in a systemd service.
 

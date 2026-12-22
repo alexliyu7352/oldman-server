@@ -832,37 +832,57 @@ def test_accepting_resumes_after_running_out_of_descriptors(caplog):
 
 
 # Opens connections and sends a request on each, by the lines on its stdin:
-# "open N": N more connections; "read S": the number answered within S
-# seconds of all still unanswered; "close N": closes the N oldest answered.
+# "open N": N more connections; "hold N": N more whose request the server
+# holds; "read S": reads for S seconds, or until all but the held requests
+# are answered; "held S": the same for those; "close N": closes the N oldest
+# answered. It answers with the numbers of connections answered, waiting, held
+# and answered but closed by the server since.
 DESCRIPTOR_CLIENT = """
 import select, socket, sys, time
 port = int(sys.stdin.readline())
-waiting, answered = [], []
+waiting, holding, answered, closed = [], [], [], []
+def read(pending, seconds):
+    until = time.monotonic() + seconds
+    while pending and (left := until - time.monotonic()) > 0:
+        for s in select.select(pending + answered, [], [], left)[0]:
+            data = s.recv(65536)
+            if s in pending:
+                assert data.startswith(b"HTTP/1.1 200 "), data
+                pending.remove(s)
+                answered.append(s)
+            else:
+                assert data == b""
+                answered.remove(s)
+                closed.append(s)
 for line in sys.stdin:
     what, value = line.split()
-    if what == "open":
+    if what in ("open", "hold"):
         for _ in range(int(value)):
             s = socket.create_connection(("127.0.0.1", port), timeout=5)
-            s.sendall(b"GET /small HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
-            waiting.append(s)
+            path = b"/small" if what == "open" else b"/hold"
+            s.sendall(b"GET " + path + b" HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+            (waiting if what == "open" else holding).append(s)
     elif what == "read":
-        until = time.monotonic() + float(value)
-        while waiting and (left := until - time.monotonic()) > 0:
-            for s in select.select(waiting, [], [], left)[0]:
-                assert s.recv(65536).startswith(b"HTTP/1.1 200 ")
-                waiting.remove(s)
-                answered.append(s)
+        read(waiting, float(value))
+    elif what == "held":
+        read(holding, float(value))
     elif what == "close":
         for s in answered[:int(value)]:
             s.close()
         del answered[:int(value)]
-    print(len(answered), len(waiting), flush=True)
+    for s in select.select(answered, [], [], 0)[0]:
+        assert s.recv(1) == b""
+        answered.remove(s)
+        closed.append(s)
+    print(len(answered), len(waiting), len(holding), len(closed), flush=True)
 """
 
 
 def nearly_out_of_descriptors(backend, caplog):
     """The server stops accepting while a tenth of the descriptor limit is
-    free, and new connections wait in the listen queue until others close."""
+    free. New connections wait in the listen queue until others close, and
+    the server closes those that only wait for a next request, but none with
+    a request in progress, and none when no connection waits."""
     import ctypes
     import multiprocessing
     import resource
@@ -873,13 +893,22 @@ def nearly_out_of_descriptors(backend, caplog):
 
     async def main():
         app = make_app("http1_descriptors")
+        holding, release = [], asyncio.Event()
+
+        @app.get("/hold")
+        async def hold(request):
+            holding.append(request)
+            await release.wait()
+            return text("held")
+
         cfg = config(application_dispatch_all=True)
         # A shared listening socket, as a worker process has, to see its turns.
         table = accept.counts(multiprocessing.get_context("spawn"))
         listener = socket.create_server(("127.0.0.1", 0), backlog=512)
         cfg = dataclasses.replace(cfg, reactor_backend=backend, server=dataclasses.replace(
-            cfg.server, http_port=0, listen_fd=listener.fileno(), listen_shared=True,
-            accept_counts=ctypes.addressof(table), accept_slots=accept.SLOTS, accept_slot=0))
+            cfg.server, http_port=0, listen_fd=listener.fileno(), listen_shared=True, max_requests=1000,
+            decision_timeout_ms=60000, accept_counts=ctypes.addressof(table), accept_slots=accept.SLOTS,
+            accept_slot=0))
 
         def in_use():
             return len(os.listdir("/proc/self/fd")) - 1  # not the listing's own
@@ -892,6 +921,13 @@ def nearly_out_of_descriptors(backend, caplog):
             await child.stdin.drain()
             return [int(n) for n in (await asyncio.wait_for(child.stdout.readline(), 20)).split()]
 
+        async def hold_requests(count):
+            before = len(holding)
+            await tell(f"hold {count}")
+            async with asyncio.timeout(5):
+                while len(holding) < before + count:
+                    await asyncio.sleep(0.01)
+
         soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
         limit = in_use() + 160
         ceiling = limit - limit // 10
@@ -899,22 +935,21 @@ def nearly_out_of_descriptors(backend, caplog):
         try:
             async with serve()(app, cfg):
                 child.stdin.write(f"{listener.getsockname()[1]}\n".encode())
-                await tell("open 100")
-                assert await tell("read 5") == [100, 0]
+                await hold_requests(100)
                 assert table[1]  # the heartbeat: this process takes turns
                 assert limit_warnings(caplog) == []
 
                 await tell("open 100")
-                answered, waiting = await tell("read 1")
+                answered, waiting, _, closed = await tell("read 0.5")
                 # One connection at the ceiling tells that it was reached.
                 assert in_use() in (ceiling, ceiling + 1)
-                assert answered + waiting == 200 and waiting >= 40
+                assert answered + waiting == 100 and waiting >= 40 and not closed
                 assert table[1] == 0  # its siblings do not wait for its turn
                 warnings = limit_warnings(caplog)
                 assert len(warnings) == 1 and f"limit {limit}, RLIMIT_NOFILE" in warnings[0]
 
-                # The application's share stays free however often that happens.
-                for _ in range(20):
+                # The application's share stays free however often one closes.
+                for _ in range(5):
                     await tell("close 1")
                     await asyncio.sleep(0.03)
                     assert in_use() <= ceiling + 1
@@ -922,13 +957,28 @@ def nearly_out_of_descriptors(backend, caplog):
                 for file in files:
                     file.close()
 
-                await tell("close 80")
-                assert (await tell("read 5"))[1] == 0  # those that waited are served
+                # The others are served once those answered have been idle for
+                # a second, though the client closes none.
+                answered, waiting, held, closed = await tell("read 8")
+                assert (waiting, held) == (0, 100) and closed >= 30
+                assert in_use() <= ceiling + 1
+                # With none waiting, idle connections stay, at the ceiling too.
+                await tell(f"open {ceiling - in_use()}")
+                answered, waiting, _, closed = await tell("read 5")
+                assert waiting == 0 and in_use() == ceiling
+                await asyncio.sleep(1.3)
+                assert await tell("read 0") == [answered, 0, 100, closed]
+                release.set()
+                assert (await tell("held 5"))[2] == 0  # none of those was closed
+
+                await tell("close 200")
                 await asyncio.sleep(0.1)
                 assert table[1]
                 assert len(limit_warnings(caplog)) == 1
 
                 # A stop does not wait for the pause to end.
+                release.clear()
+                await hold_requests(100)
                 await tell("open 80")
                 assert (await tell("read 0.5"))[1] > 0
                 stopping = asyncio.get_running_loop().time()
