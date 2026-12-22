@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 #include <limits>
 #include <string_view>
+#include <variant>
 namespace py = pybind11;
 
 namespace {
@@ -1178,7 +1179,16 @@ PYBIND11_MODULE(_native, m) {
         return py::make_tuple(fields, files);
     });
     py::class_<probe::Runtime>(m, "Runtime")
-        .def(py::init<std::vector<int>, probe::ServerConfig, std::string, bool>(),
+        .def(py::init([](const std::vector<std::variant<int, std::vector<int>>>& shards, probe::ServerConfig server,
+                         std::string reactor_backend, bool same_thread) {
+                 std::vector<std::vector<int>> cpus;  // a shard's one CPU, or those it may use
+                 for (const auto& shard : shards) {
+                     if (auto* one = std::get_if<int>(&shard)) cpus.push_back({*one});
+                     else cpus.push_back(std::get<std::vector<int>>(shard));
+                 }
+                 return std::make_unique<probe::Runtime>(std::move(cpus), std::move(server),
+                                                         std::move(reactor_backend), same_thread);
+             }),
              py::arg("cpus"), py::arg("server") = probe::ServerConfig{}, py::arg("reactor_backend") = std::string{},
              py::arg("same_thread") = false)
         .def("drain_requests_owned", [](probe::Runtime& r, size_t count, py::object connections) {

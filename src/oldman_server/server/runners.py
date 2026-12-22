@@ -543,12 +543,12 @@ def _serve_native(
         return
     app.ack()
     heartbeat = Heartbeat.start(loop, app)
-    # A worker process: Python runs on its group's first CPU, apart from its
+    # A worker process: Python runs on its group's own CPUs, apart from its
     # shards and the other workers.
     group = worker_group(app.config)
     try:
         engine = _run_starting(
-            loop, open_engine(app, config, python_cpu=group[0] if group else None), stop
+            loop, open_engine(app, config, python_cpus=group.python if group else ()), stop
         )
     except BaseException:
         close_sockets()

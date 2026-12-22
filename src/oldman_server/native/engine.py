@@ -124,14 +124,16 @@ ApplicationRequest = _native.ApplicationRequest
 
 @dataclass(frozen=True)
 class Config:
-    shard_cpus: tuple[int, ...]
+    # An entry per shard: the CPU its thread runs on, or a tuple of those it
+    # may use (empty: any).
+    shard_cpus: tuple[int | tuple[int, ...], ...]
     completion_batch: int = 64
     server: ServerConfig | None = None
     # The shards' I/O: "epoll" (or "") or "io_uring", which falls back to
     # epoll, with a warning, where the system refuses it.
     reactor_backend: str = "epoll"
     # No shard thread: the one shard runs on this event loop's thread, which
-    # polls it (shard_cpus: that thread's one CPU, for the file threads).
+    # polls it (shard_cpus: one entry, for the file threads).
     same_thread: bool = False
 
 
@@ -337,8 +339,10 @@ class Engine:
         does around a handler: engine._application_error(request_id, error)
         for what it raised, then engine._application_finished(request_id,
         shard, answer). That saves a second coroutine per request."""
-        if (not config.shard_cpus or len(set(config.shard_cpus)) != len(config.shard_cpus)
-                or not set(config.shard_cpus) <= os.sched_getaffinity(0)):
+        own = [cpus for cpus in config.shard_cpus if type(cpus) is int]
+        shared = [cpus for cpus in config.shard_cpus if type(cpus) is not int]
+        if (not config.shard_cpus or len(set(own)) != len(own)
+                or not set(own).union(*shared) <= os.sched_getaffinity(0)):
             raise ValueError("shard_cpus must be distinct available CPUs")
         if config.same_thread and len(config.shard_cpus) != 1:
             raise ValueError("the same-thread mode takes one CPU")

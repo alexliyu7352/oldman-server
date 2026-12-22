@@ -38,7 +38,7 @@ from oldman_server.touchup.schemes.ode import RemoveDispatch
 from oldman_server.routing.exceptions import NotFound
 
 from . import _native
-from .cpus import parse_cpus, same_thread, shard_count, worker_group
+from .cpus import parse_cpus, process_group
 from .engine import (BodyError, CACHED, Config, Engine, ServerConfig, STREAM_DATA, STREAM_END,
                      STREAM_START)
 from oldman_server.request import form as _form
@@ -1264,25 +1264,6 @@ class NativeApplication:
                 engine._application_finished(request_id, shard, answer)
         return answer
 
-def _shard_cpus(config):
-    """In a server worker process, its group's shard CPUs (see cpus.py); else
-    NATIVE_SHARD_CPUS (CPU list or "1,2") or the last NATIVE_SHARDS (default
-    up to 2) CPUs of this process's affinity set, leaving the rest to Python."""
-    group = worker_group(config)
-    if same_thread(config):
-        if parse_cpus(config.get("NATIVE_SHARD_CPUS")) is not None:
-            raise ValueError("NATIVE_SHARD_CPUS places shard threads: the same-thread mode has none")
-        # The shard runs on the Python thread; its CPU pins the file threads.
-        return group[:1] if group else tuple(sorted(os.sched_getaffinity(0))[:1])
-    if group:
-        return group[1:]
-    explicit = parse_cpus(config.get("NATIVE_SHARD_CPUS"))
-    if explicit is not None:
-        return explicit
-    available = sorted(os.sched_getaffinity(0))
-    return tuple(available[-shard_count(config, len(available)):])
-
-
 def cached_routes(app):
     """{id(route): ms} of the routes whose handler native_cache marked (a
     Route compares by its path and is not hashable)."""
@@ -1312,12 +1293,14 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
     bodies) and NATIVE_REACTOR_BACKEND (engine.Config.reactor_backend).
     """
     config = app.config
-    shards = _shard_cpus(config)
+    group = process_group(config)
+    if group.same_thread and parse_cpus(config.get("NATIVE_SHARD_CPUS")) is not None:
+        raise ValueError("NATIVE_SHARD_CPUS places shard threads: the same-thread mode has none")
     # Python checks the body size as the handler reads it (Http.read); the host
     # reads no further than this after a response (as the asyncio server).
     max_body = int(min(float(config.REQUEST_MAX_SIZE), 1 << 62))
     memory = int(config.get("NATIVE_MAX_MEMORY") or
-                 max(1 << 30, len(shards) * (2 * min(max_body, 128 << 20) + (1 << 20))))
+                 max(1 << 30, len(group.shards) * (2 * min(max_body, 128 << 20) + (1 << 20))))
     if listen_sock is None:
         listener = dict(http_port=int(port), http_host=str(host))
     elif listen_sock.family == socket.AF_UNIX:
@@ -1353,7 +1336,7 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
                                      + float(config.GRACEFUL_TCP_CLOSE_TIMEOUT)),
         request_timeout_ms=_timeout_ms(config.REQUEST_TIMEOUT))
     backend = config.get("NATIVE_REACTOR_BACKEND")
-    return Config(shard_cpus=shards, server=server, same_thread=same_thread(config),
+    return Config(shard_cpus=group.shards, server=server, same_thread=group.same_thread,
                   **({} if backend is None else {"reactor_backend": str(backend)}))
 
 
@@ -1381,10 +1364,10 @@ def _tune_gc(app_config):
         gc.set_threshold(int(threshold), *older)
 
 
-async def open_engine(app, config, *, python_cpu=None):
+async def open_engine(app, config, *, python_cpus=()):
     """Start the native host for `app` after its startup and before
     listeners: lifecycle events stay with the caller. Returns the Engine.
-    With python_cpu, this thread runs there from before the server serves."""
+    With python_cpus, this thread runs there from before the server serves."""
     if config.server is None or not config.server.application_dispatch_all:
         raise ValueError("the native host requires application_dispatch_all")
     if not config.server.framework_errors:
@@ -1431,8 +1414,8 @@ async def open_engine(app, config, *, python_cpu=None):
         global _engine
         _engine = engine
         _compat.native_files = _NativeFiles(engine)
-        if python_cpu is not None:
-            os.sched_setaffinity(0, {python_cpu})
+        if python_cpus:
+            os.sched_setaffinity(0, python_cpus)
 
     # Persistent: the process can serve again (app.run, test clients) because
     # the native runtime keeps running between serves.

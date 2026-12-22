@@ -8,7 +8,7 @@ The native host serves plain HTTP/1.1 inside the current process, listening on T
 
 ## File responses
 
-The stat and reads of `file()`, `file_stream()` and `app.static()` are done by the native host's file thread (on the shard's CPU; reading the disk does not block the shard), no longer through the aiofiles thread pool.
+The stat and reads of `file()`, `file_stream()` and `app.static()` are done by the native host's file thread (on the CPUs the shards may use; reading the disk does not block a shard), no longer through the aiofiles thread pool.
 
 - The contents of `file_stream()`, and of `file()` for files of 128 KiB or more, are read by the file thread and written by the shard straight to the connection, without Python (for the resulting differences of `file()`, see [Differences from Sanic](differences.md#under-the-native-host)). `file_stream()` writes the same `chunk_size` chunks as on the asyncio server (for the fix with Range, see [Behavior fixes](differences.md#behavior-fixes)).
 - Smaller files are read into the response by `file()`, which is cheaper.
@@ -38,13 +38,34 @@ A front proxy (such as nginx) terminates TLS; this package provides neither TLS 
 
 Runs that start worker processes (`workers > 1`, `fast`, `auto_reload`, `dev`) are managed by the worker manager as on the asyncio server (restarts, scaling and `app.m` are all the same), and each worker process runs its own native host:
 
-- The main process splits the CPUs into one group per worker; the worker's Python thread is pinned to the group's first CPU and the shards use the rest (groups are taken by worker number; for the numbering see [`NATIVE_WORKER_LISTEN`](configuration.md#native-host-settings)).
-- When there are not enough CPUs to give each worker one more for a shard (`fast=True` with one worker per CPU, or `workers` more than half the CPU count), each worker takes only one CPU and its shard runs on its Python thread (same-thread mode, `NATIVE_SAME_THREAD`): twice as many processes run Python on the same cores, and the hand-off between threads is saved. On 4 cores, the same empty-text route serves about 215k RPS against 167k for 2 workers × (1 + 1); with the handler spending 25 µs of CPU itself, 90k against 62k (stock Sanic with 4 workers: 129k and 70k).
-- When there are more workers than CPU groups, the extra workers share CPU groups with the earlier ones (a warning is logged).
+- The main process allocates CPUs to each worker (see the next section); a restarted worker goes on with the same ones (by worker number; for the numbering see [`NATIVE_WORKER_LISTEN`](configuration.md#native-host-settings)).
+- When there are not enough physical cores to give each worker one more for a shard, the shard runs on the worker's Python thread (same-thread mode, `NATIVE_SAME_THREAD`): twice as many processes run Python on the same cores, and the hand-off between threads is saved. On 4 cores, the same empty-text route serves about 215k RPS against 167k for 2 workers × (1 + 1); with the handler spending 25 µs of CPU itself, 90k against 62k (stock Sanic with 4 workers: 129k and 70k).
 
 With the `fork` start method, when the parent process has already run the native host (a process starts the native runtime only once, and a forked child has its state but not its threads), the child uses the asyncio server instead and logs a warning; the default `spawn` is not affected.
 
 There is one native server per process: a second server on the same event loop in the same process (such as a second application's server) uses the asyncio server (a warning is logged), and both serve normally.
+
+## CPU allocation
+
+Requests pass between the Python thread and the shard threads. That is fastest when each has a physical core of its own and they share a last-level cache (usually the L3), so by default the CPUs are allocated by physical core:
+
+1. Each worker gets a few physical cores within one last-level cache, at most 4. The Python thread uses one of them and the shard threads share the others, one physical core per shard on average. Workers with neighbouring numbers go to different caches where possible.
+2. The number of shards is the number of those cores minus one. With very small responses, one Python thread keeps up to about 3 shards busy; the more the handler computes itself, the fewer shards are needed.
+3. Where a worker cannot get two physical cores, it uses same-thread mode, and its CPUs are not restricted.
+
+On a machine with 8 physical cores in two L3 groups:
+
+| `workers` | Each worker |
+|---|---|
+| 1, 2 | 1 Python thread + 3 shards |
+| 3, 4 | 1 Python thread + 1 shard |
+| 5 or more, or `fast=True` | same-thread mode, CPUs not restricted |
+
+- Several services on one machine take different cores and release them when they stop. When the remaining cores are not enough, the service started later is not restricted. Services in different containers cannot see each other: for several containers without a CPU quota on one machine, separate them with `--cpuset-cpus` or `NATIVE_WORKER_CPUS`.
+- Under a CPU quota (cgroups, such as a container's `--cpus`), the quota decides the number of threads and the CPUs are not restricted. They are not restricted either where the system does not describe its caches and physical cores (some virtual machines).
+- Workers added by scaling beyond the `workers` count at startup are not restricted.
+- Runs without worker processes (`single_process=True`, the default `workers=1`, `app.create_server()`) restrict the shard threads only: the Python thread belongs to the application's own program.
+- When the number asked for with `NATIVE_SHARDS` cannot get a physical core each, that many shards start and the CPUs are not restricted.
 
 ## Fast path
 

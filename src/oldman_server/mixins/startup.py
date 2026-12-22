@@ -50,7 +50,7 @@ from oldman_server.logging.setup import setup_logging
 from oldman_server.models.handler_types import ListenerType
 from oldman_server.native import native_server
 from oldman_server.native.accept import counts as accept_counts
-from oldman_server.native.cpus import fast_workers, worker_groups
+from oldman_server.native.cpus import fast_workers, worker_settings
 from oldman_server.native.listen import address as listen_address
 from oldman_server.server import Signal as ServerSignal
 from oldman_server.server import try_use_uvloop
@@ -790,7 +790,7 @@ class StartupMixin(metaclass=AppMeta):
 
     @staticmethod
     def _native_worker_config(app) -> dict[str, Any]:
-        """NATIVE_WORKER_CPUS for the worker processes: a CPU group each."""
+        """The settings that give the worker processes their CPUs."""
         if not native_server(app.config):
             return {}
         if app.config.NATIVE_WORKER_LISTEN:
@@ -799,13 +799,7 @@ class StartupMixin(metaclass=AppMeta):
             for number in range(max(1, app.state.workers)):
                 listen_address(app.config.NATIVE_WORKER_LISTEN, number)
         # No workers is the worker manager's error to report.
-        groups = worker_groups(app.config, max(1, app.state.workers))
-        if app.state.workers > len(groups):
-            logger.warning(
-                f"NATIVE_SERVER: {app.state.workers} workers share "
-                f"{len(groups)} CPU groups of {len(groups[0])} CPUs"
-            )
-        return {"NATIVE_WORKER_CPUS": groups}
+        return worker_settings(app.config, max(1, app.state.workers))
 
     @classmethod
     def _get_startup_method(cls) -> str:

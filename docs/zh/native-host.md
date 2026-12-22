@@ -8,7 +8,7 @@
 
 ## 文件响应
 
-`file()`、`file_stream()` 与 `app.static()` 的 stat 和读取由原生主机的文件线程完成（在 shard 的 CPU 上，读盘时不阻塞 shard），不再经 aiofiles 线程池。
+`file()`、`file_stream()` 与 `app.static()` 的 stat 和读取由原生主机的文件线程完成（在 shard 可用的 CPU 上，读盘时不阻塞 shard），不再经 aiofiles 线程池。
 
 - `file_stream()` 与 128 KiB 以上的 `file()` 的文件内容由文件线程读出、shard 直接写入连接，不经 Python（`file()` 因此带来的差异见[与 Sanic 的差异](differences.md#经原生主机时)）。`file_stream()` 按 `chunk_size` 分块，与 asyncio 服务器相同（带 Range 时的修正见[行为修正](differences.md#行为修正)）。
 - 更小的文件由 `file()` 读进响应，这样更省。
@@ -38,13 +38,34 @@ TLS 由前端代理（如 nginx）终止，本包不提供 TLS 与 HTTP/3（见[
 
 会启动 worker 进程的运行（`workers > 1`、`fast`、`auto_reload`、`dev`）与 asyncio 服务器一样由 worker manager 管理（重启、扩缩、`app.m` 都相同），每个 worker 进程各自运行原生主机：
 
-- 主进程把 CPU 分成每个 worker 一组，worker 的 Python 线程固定在组内第一个 CPU，shard 用其余的（按 worker 编号取组；编号见 [`NATIVE_WORKER_LISTEN`](configuration.md#原生主机的设置)）。
-- CPU 不够每个 worker 再配一个 shard CPU 时（`fast=True` 每个 CPU 一个 worker，或 `workers` 多于 CPU 数的一半），每个 worker 只占一个 CPU，shard 在它的 Python 线程上运行（同线程模式，`NATIVE_SAME_THREAD`）：同样的核上跑 Python 的进程多了一倍，也省掉线程之间的交接。4 个核上，同一个空文本路由约 21.5 万对 2 个 worker × (1 + 1) 的 16.7 万 RPS；handler 自己花 25 µs CPU 时 9.0 万对 6.2 万（原版 Sanic 4 worker 12.9 万、7.0 万）。
-- worker 数多于 CPU 组时，多出的 worker 与前面的共用 CPU 组（记一条警告）。
+- 主进程为每个 worker 分配 CPU（见下一节），重启的 worker 接着用原来的（按 worker 编号；编号见 [`NATIVE_WORKER_LISTEN`](configuration.md#原生主机的设置)）。
+- 物理核不够每个 worker 再配一个 shard 时，shard 在 worker 的 Python 线程上运行（同线程模式，`NATIVE_SAME_THREAD`）：同样的核上跑 Python 的进程多了一倍，也省掉线程之间的交接。4 个核上，同一个空文本路由约 21.5 万对 2 个 worker × (1 + 1) 的 16.7 万 RPS；handler 自己花 25 µs CPU 时 9.0 万对 6.2 万（原版 Sanic 4 worker 12.9 万、7.0 万）。
 
 用 `fork` 启动方式、且父进程已经运行过原生主机时（一个进程只启动一次原生运行时，fork 出的子进程有它的状态却没有它的线程），子进程改用 asyncio 服务器并记一条警告；默认的 `spawn` 不受影响。
 
 每个进程只有一个原生服务器：同一进程同一事件循环上的第二个服务器（如第二个应用的服务器）使用 asyncio 服务器（记一条警告），两者都正常服务。
+
+## CPU 分配
+
+请求在 Python 线程与 shard 线程之间传递。两者各有自己的物理核、又共用同一组末级缓存（通常是 L3）时最快，所以默认按物理核分配：
+
+1. 每个 worker 在一组末级缓存之内分到几个物理核，最多 4 个。Python 线程用其中一个，shard 线程共用其余的，每个 shard 平均有一个物理核。相邻编号的 worker 尽量分在不同的缓存组。
+2. shard 数是分到的物理核数减一。响应很小时，一个 Python 线程最多让约 3 个 shard 忙碌，handler 自己的计算越多，需要的 shard 越少。
+3. 分不到两个物理核时用同线程模式，不限制 CPU。
+
+一台 8 个物理核、分成两组 L3 的机器：
+
+| `workers` | 每个 worker |
+|---|---|
+| 1、2 | 1 个 Python 线程 + 3 个 shard |
+| 3、4 | 1 个 Python 线程 + 1 个 shard |
+| 5 个以上，或 `fast=True` | 同线程模式，不限制 CPU |
+
+- 同一台机器上的几个服务各自占用不同的核，停止后释放。剩下的核不够时，后启动的服务不限制 CPU。不同容器里的服务互相看不到：没有 CPU 配额的多个容器放在同一台机器上时，用 `--cpuset-cpus` 或 `NATIVE_WORKER_CPUS` 分开。
+- 有 CPU 配额（cgroup，如容器的 `--cpus`）时按配额计算线程数，不限制 CPU。系统没有提供缓存与物理核的信息时（部分虚拟机）也不限制。
+- 扩容超出启动时 `workers` 数的 worker 不限制 CPU。
+- 没有 worker 进程的运行（`single_process=True`、默认的 `workers=1`、`app.create_server()`）只限制 shard 线程，Python 线程属于应用自己的程序，不受限制。
+- `NATIVE_SHARDS` 指定的数量分不到各自的物理核时，照指定的数量启动，不限制 CPU。
 
 ## 快速路径
 

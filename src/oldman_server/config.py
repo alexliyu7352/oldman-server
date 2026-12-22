@@ -59,10 +59,10 @@ DEFAULT_CONFIG = {
     "NATIVE_MAX_REQUESTS": None,  # no limit on the requests in flight
     "NATIVE_MAX_RESPONSE_SIZE": 128 * 1024 * 1024,
     "NATIVE_REACTOR_BACKEND": "epoll",
-    "NATIVE_SAME_THREAD": None,  # chosen by the CPUs per worker (oldman_server.native.cpus)
+    "NATIVE_SAME_THREAD": None,  # chosen by the cores per worker (oldman_server.native.cpus)
     "NATIVE_SERVER": None,
     "NATIVE_SHARD_CPUS": None,
-    "NATIVE_SHARDS": None,  # up to 2
+    "NATIVE_SHARDS": None,  # up to 3, by the cores per worker (oldman_server.native.cpus)
     "NATIVE_WORKER_CPUS": None,
     "NATIVE_WORKER_LISTEN": None,  # e.g. "/run/app/{n}.sock" (oldman_server.native.listen)
     "NO_COLOR": False,

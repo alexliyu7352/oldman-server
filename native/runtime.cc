@@ -84,7 +84,9 @@ std::vector<int> thread_affinity() {
         if (CPU_ISSET(i, &set)) cpus.push_back(i);
     return cpus;
 }
+// On these CPUs only; empty: wherever its creator could run.
 void pin(const std::vector<int>& cpus) {
+    if (cpus.empty()) return;
     cpu_set_t set;
     CPU_ZERO(&set);
     for (int cpu : cpus) CPU_SET(cpu, &set);
@@ -191,8 +193,17 @@ FileResult execute_file(uint64_t id, int operation, const std::string& path, uin
     ::close(fd);
     return result;
 }
+// Where the file threads run: the CPUs of all shards.
+std::vector<int> every_cpu(const std::vector<std::vector<int>>& shards) {
+    std::vector<int> all;
+    for (const auto& cpus : shards) {
+        if (cpus.empty()) return {};
+        all.insert(all.end(), cpus.begin(), cpus.end());
+    }
+    return all;
+}
 struct Impl {
-    std::vector<int> cpus;
+    std::vector<std::vector<int>> cpus;  // each shard's
     ServerConfig server_config;
     // No shard thread: the thread that made the runtime polls the one shard's
     // io_context (Runtime::poll) when its reactor's descriptor is readable.
@@ -200,7 +211,7 @@ struct Impl {
     std::thread::id poller;  // the thread that made the runtime, in that mode
     int reactor_descriptor = -1;
     std::atomic<bool> pollable{false};
-    // One io_context per shard, each run by its own thread on its CPU.
+    // One io_context per shard, each run by its own thread on its CPUs.
     std::vector<std::unique_ptr<asio::io_context>> contexts;
     std::vector<asio::executor_work_guard<asio::io_context::executor_type>> keep_running;
     std::vector<std::thread> shard_threads;
@@ -229,7 +240,7 @@ struct Impl {
     std::condition_variable stopping;
     bool stop_requested = false;  // under mutex
 
-    Impl(std::vector<int> c, ServerConfig config, bool same)
+    Impl(std::vector<std::vector<int>> c, ServerConfig config, bool same)
         : cpus(std::move(c)), server_config(std::move(config)), same_thread(same),
           notify_fd(::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC)) {
         if (notify_fd < 0) throw std::runtime_error("eventfd creation failed");
@@ -280,7 +291,7 @@ struct Impl {
             },
             poller);
     }
-    // The shards: each pinned to its CPU and reporting its thread before it runs.
+    // The shards: each pinned to its CPUs and reporting its thread before it runs.
     void start_shards() {
         if (same_thread) return;  // no thread runs its context
         std::latch running(std::ptrdiff_t(cpus.size()));
@@ -290,7 +301,7 @@ struct Impl {
             shard_threads.emplace_back([this, i, &running, &failures] {
                 block_signals();
                 try {
-                    pin({cpus[i]});
+                    pin(cpus[i]);
                     auto info = ShardInfo{i, int(::syscall(SYS_gettid)), thread_affinity(), backend_name};
                     std::lock_guard lock(mutex);
                     shard_info[i] = std::move(info);
@@ -333,7 +344,7 @@ struct Impl {
     void run() noexcept {
         block_signals();
         try {
-            files = std::make_unique<FileThreads>(cpus, unsigned(std::max<size_t>(2, cpus.size())));
+            files = std::make_unique<FileThreads>(every_cpu(cpus), unsigned(std::max<size_t>(2, cpus.size())));
             start_shards();
             if (server_config.enabled()) {
                 auto network = make_server(server_config);
@@ -383,7 +394,7 @@ void validate_server(const ServerConfig& config) {
 class AsioRuntime final : public RuntimeBackend {
     std::unique_ptr<Impl> p;
 public:
-    AsioRuntime(std::vector<int> cpus, ServerConfig config, bool same_thread = false);
+    AsioRuntime(std::vector<std::vector<int>> cpus, ServerConfig config, bool same_thread = false);
     ~AsioRuntime() override;
     int fd() const override;
     void clear_notification() override;
@@ -403,7 +414,7 @@ public:
     std::size_t poll() override;
     int reactor_fd() const override;
 };
-AsioRuntime::AsioRuntime(std::vector<int> cpus, ServerConfig config, bool same_thread)
+AsioRuntime::AsioRuntime(std::vector<std::vector<int>> cpus, ServerConfig config, bool same_thread)
     : p(std::make_unique<Impl>(std::move(cpus), std::move(config), same_thread)) {
     p->thread = std::thread([this] { p->run(); });
 }
@@ -582,7 +593,7 @@ void AsioRuntime::close_fd() {
 // The io_uring build's entry point, which Runtime finds with dlsym: a
 // running runtime, or nullptr and why not when this system refuses io_uring.
 extern "C" __attribute__((visibility("default")))
-RuntimeBackend* oldman_native_uring_runtime(const std::vector<int>* cpus, const ServerConfig* config,
+RuntimeBackend* oldman_native_uring_runtime(const std::vector<std::vector<int>>* cpus, const ServerConfig* config,
                                              bool same_thread, std::string* why) {
     // Asio's io_uring support assumes Linux 5.10 or later.
     unsigned major = 0, minor = 0;
@@ -604,7 +615,7 @@ RuntimeBackend* oldman_native_uring_runtime(const std::vector<int>* cpus, const 
 static std::atomic<bool> ever_started{false};
 
 // The io_uring build, next to this extension; nullptr (and why) without it.
-static RuntimeBackend* load_uring(const std::vector<int>& cpus, const ServerConfig& config, bool same_thread,
+static RuntimeBackend* load_uring(const std::vector<std::vector<int>>& cpus, const ServerConfig& config, bool same_thread,
                                   std::string& why) {
     Dl_info self{};
     if (!::dladdr(reinterpret_cast<void*>(&load_uring), &self) || !self.dli_fname) {
@@ -618,7 +629,7 @@ static RuntimeBackend* load_uring(const std::vector<int>& cpus, const ServerConf
         why = ::dlerror();
         return nullptr;
     }
-    using Factory = RuntimeBackend* (*)(const std::vector<int>*, const ServerConfig*, bool, std::string*);
+    using Factory = RuntimeBackend* (*)(const std::vector<std::vector<int>>*, const ServerConfig*, bool, std::string*);
     auto factory = reinterpret_cast<Factory>(::dlsym(library, "oldman_native_uring_runtime"));
     if (!factory) {
         why = "the io_uring build has no entry point";
@@ -626,7 +637,8 @@ static RuntimeBackend* load_uring(const std::vector<int>& cpus, const ServerConf
     }
     return factory(&cpus, &config, same_thread, &why);
 }
-Runtime::Runtime(std::vector<int> cpus, ServerConfig config, std::string reactor_backend, bool same_thread) {
+Runtime::Runtime(std::vector<std::vector<int>> cpus, ServerConfig config, std::string reactor_backend,
+                 bool same_thread) {
     if (cpus.empty()) throw std::invalid_argument("CPUs required");
     if (!reactor_backend.empty() && reactor_backend != "epoll" && reactor_backend != "io_uring")
         throw std::invalid_argument("unknown reactor backend: " + reactor_backend + " (epoll or io_uring)");

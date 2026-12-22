@@ -200,11 +200,13 @@ WORKERS_APP = textwrap.dedent('''
     @app.get("/who")
     async def who(request):
         from oldman_server.native import host
+        from oldman_server.native.cpus import worker_group
         loop = type(asyncio.get_running_loop())
         return json_response({
             "worker": os.environ["OLDMAN_SERVER_WORKER_NAME"], "pid": os.getpid(),
             "python": sorted(os.sched_getaffinity(0)),
             "shards": [shard["affinity"] for shard in host._engine.shards()],
+            "planned": tuple(worker_group(app.config)),
             "loop": f"{loop.__module__}.{loop.__name__}", "location": app.serve_location,
             "server": request.conn_info.server})
 
@@ -332,31 +334,34 @@ def layout_env(same_thread):
     return {"OLDMAN_SERVER_NATIVE_SAME_THREAD": "true"} if same_thread else {}
 
 
-def expected_groups(same_thread=False):
+def check_worker_cpus(results, same_thread=False):
+    # The Python thread and each shard run where the main process planned (in
+    # the same-thread mode there is no shard thread, and no restriction).
     from oldman_server.config import Config
-    from oldman_server.native.cpus import worker_groups
+    from oldman_server.native.cpus import plan
     config = Config()
     if same_thread:
         config.NATIVE_SAME_THREAD = True
-    return worker_groups(config, 2)
-
-
-def check_worker_cpus(results, same_thread=False):
-    # Python on its group's first CPU, a shard on each other one (none in
-    # the same-thread mode, whose shard runs on the Python thread).
-    groups = expected_groups(same_thread)
+    anywhere, groups = plan(config, 2)
+    everywhere = sorted(os.sched_getaffinity(0))
+    planned = {}
     for result in results:
-        group = groups[int(result["worker"].split("-")[2]) % len(groups)]
-        assert result["python"] == [group[0]]
-        assert result["shards"] == [[cpu] for cpu in group[1:]]
+        python, shards, same = result["planned"]
+        assert result["python"] == (python or everywhere)
+        assert result["shards"] == ([] if same else [cpus or everywhere for cpus in shards])
         assert result["loop"] == "uvloop.Loop"
+        planned[result["worker"]] = json.dumps(result["planned"])
+    # A group each, unless another server on this machine holds the cores.
+    if set(planned.values()) != {json.dumps(anywhere)}:
+        assert set(planned.values()) <= {json.dumps(group) for group in groups}
+        assert len(set(planned.values())) == len(planned)
 
 
 @LAYOUTS
 def test_workers_serve_natively_on_their_own_cpus(short_dir, same_thread):
     # The workers accept on the main process's socket, as on the asyncio server, and each
-    # serves through its own native host, Python and shards on the CPU group
-    # the main process planned for it.
+    # serves through its own native host, Python and shards on the cores the
+    # main process planned for it.
     port = free_port()
     [results], listeners = run_workers(short_dir, {"PORT": str(port), **layout_env(same_thread)})
     assert {result["worker"] for result in results} == {"Oldman-Server-0-0", "Oldman-Server-1-0"}
@@ -726,7 +731,7 @@ def test_unix_socket_served_natively(short_dir):
     path = short_dir / "app.sock"
     lines, result = run(textwrap.dedent(UNIX_DRIVE) + textwrap.dedent(f'''
         app.config.NATIVE_SERVER = True
-        app.config.NATIVE_SAME_THREAD = False  # two shards, whatever the environment says
+        app.config.NATIVE_SAME_THREAD, app.config.NATIVE_SHARDS = False, 2  # whatever the environment says
         drive_unix({str(path)!r})
         app.run(unix={str(path)!r})
         print("AFTER " + json.dumps([os.path.exists({str(path)!r}), events]))
@@ -800,7 +805,7 @@ def test_tcp_run_serves_on_sanics_socket():
     port = free_port()
     lines, _ = run(f'''
         app.config.NATIVE_SERVER = True
-        app.config.NATIVE_SAME_THREAD = False  # two shards, whatever the environment says
+        app.config.NATIVE_SAME_THREAD, app.config.NATIVE_SHARDS = False, 2  # whatever the environment says
 
         @app.get("/shard")
         async def shard(request):

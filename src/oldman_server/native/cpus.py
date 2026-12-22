@@ -1,24 +1,44 @@
-"""CPUs for the native host's threads: each serving process runs Python on one
-CPU and its native shards on others, or, in the same-thread mode, its one
-shard on the Python thread (one CPU per process, no shard thread).
+"""CPUs for the native host's threads.
 
-One process takes NATIVE_SHARD_CPUS, or the last NATIVE_SHARDS CPUs of its
-affinity, for the shards. With the framework's worker processes the main process
-splits its CPUs into one group per worker (NATIVE_WORKER_CPUS: Python CPU
-first, then the shard CPUs; one CPU in the same-thread mode) and passes the
-groups to the workers.
+Requests pass between a serving process's Python thread and its native shard
+threads, which is fastest while they stay on cores of their own that share a
+last-level cache. So each server process gets a group of physical cores within
+one such cache: one for Python, the others for its shards, which may use any of
+them. A Python thread keeps up to three shards busy (with small responses), so
+a group is up to four cores.
 
-NATIVE_SAME_THREAD unset: worker processes run same-thread when their CPUs
-leave none for a shard thread each (fast=True: one worker per CPU), unless
-NATIVE_SHARDS asks for shards; explicit groups say it by their size.
+Where the cores do not suffice for at least one shard core per process, the
+processes run same-thread: one shard, on the Python thread, on any CPU. Nothing
+is restricted either where the system does not tell its caches, under a CPU
+quota (the threads share its time wherever they run), for NATIVE_SHARDS that no
+group has room for, or while other servers hold the cores (reserve).
+
+NATIVE_WORKER_CPUS and NATIVE_SHARD_CPUS name the CPUs instead, one for each
+thread. The main process plans the groups for its worker processes and passes
+them on.
 
 Plain Python: the worker manager plans CPUs without loading the extension.
 """
+import errno
+import math
 import os
+from pathlib import Path
+import socket
+from typing import NamedTuple
 
-# One Python thread keeps about two shards busy (1 + 2 CPUs per process).
-DEFAULT_SHARDS = 2
+from oldman_server.log import logger
+
+# What one Python thread keeps busy with small responses (a larger share of
+# Python per request needs fewer).
+MAX_SHARDS = 3
 _WORKER_PREFIX = "Oldman-Server-"
+
+
+class Group(NamedTuple):
+    """A server process's CPUs; an empty tuple of CPUs restricts nothing."""
+    python: tuple = ()  # its Python thread's
+    shards: tuple = ((),)  # per shard: its thread's CPU, or the CPUs it may use
+    same_thread: bool = False  # the one shard runs on the Python thread
 
 
 def _available():
@@ -26,6 +46,70 @@ def _available():
         return sorted(os.sched_getaffinity(0))
     except AttributeError:  # no affinity on this system (macOS, Windows)
         return list(range(os.cpu_count() or 1))
+
+
+def _cpu_list(text):
+    """The CPUs of a sysfs list such as "0-3,8"."""
+    cpus = set()
+    for part in text.strip().split(","):
+        first, _, last = part.partition("-")
+        cpus.update(range(int(first), int(last or first) + 1))
+    return cpus
+
+
+def _caches(available, root=Path("/sys/devices/system/cpu")):
+    """The physical cores of the available CPUs (each a tuple of its CPUs), in
+    a list per last-level cache; None where the system does not tell them, or
+    shows no cache that two of the cores share (some virtual machines)."""
+    caches, seen = {}, set()
+    try:
+        for cpu in available:
+            if cpu in seen:
+                continue
+            core = _cpu_list((root / f"cpu{cpu}/topology/thread_siblings_list").read_text())
+            shared = next((cache for cache in caches if cpu in cache), None)
+            if shared is None:
+                last = max((root / f"cpu{cpu}/cache").glob("index*"),
+                           key=lambda index: int((index / "level").read_text()))
+                shared = frozenset(_cpu_list((last / "shared_cpu_list").read_text()))
+            caches.setdefault(shared, []).append(tuple(sorted(core.intersection(available))))
+            seen |= core
+    except (OSError, ValueError):
+        return None
+    cores = list(caches.values())
+    return cores if len(cores) == 1 or any(len(cache) > 1 for cache in cores) else None
+
+
+def _quota(proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
+    """The CPUs' worth of time that control groups allow this process (a
+    container's limit, of either cgroup version); infinity without a limit."""
+    least = math.inf
+    try:
+        lines = proc.read_text().splitlines()
+    except OSError:
+        return least
+    for line in lines:
+        _, controllers, path = line.split(":", 2)
+        if controllers and "cpu" not in controllers.split(","):
+            continue
+        base = root / "cpu" if controllers else root
+        group = base / path.strip("/")
+        # Its ancestors limit it too. In a container the path may be the
+        # host's, while `base` itself is the container's group.
+        for directory in (group, *group.parents):
+            try:
+                if controllers:
+                    quota = (directory / "cpu.cfs_quota_us").read_text()
+                    period = (directory / "cpu.cfs_period_us").read_text()
+                else:
+                    quota, period = (directory / "cpu.max").read_text().split()
+                if quota.strip() not in ("max", "-1"):
+                    least = min(least, int(quota) / int(period))
+            except (OSError, ValueError):
+                pass
+            if directory == base:
+                break
+    return least
 
 
 def parse_cpus(value):
@@ -46,30 +130,10 @@ def _same_thread_setting(config):
     return None if value is None else bool(value)
 
 
-def plans_same_thread(config, workers, cpus):
-    """Whether `workers` server processes on `cpus` CPUs run same-thread:
-    NATIVE_SAME_THREAD, or, unset, when the CPUs leave no shard CPU per worker
-    and NATIVE_SHARDS asks for no shards."""
-    setting = _same_thread_setting(config)
-    if setting is not None:
-        return setting
-    return workers > 1 and cpus < 2 * workers and not config.get("NATIVE_SHARDS")
-
-
-def same_thread(config):
-    """Whether this process runs its one shard on its Python thread
-    (engine.Config.same_thread): NATIVE_SAME_THREAD, or, unset, a worker
-    process whose planned group is one CPU."""
-    setting = _same_thread_setting(config)
-    if setting is not None:
-        return setting
-    group = worker_group(config)
-    return group is not None and len(group) == 1
-
-
 def _parse_groups(value, same=None):
-    """NATIVE_WORKER_CPUS as groups: a list of CPU lists, or "0,1,2;3,4,5".
-    One CPU each is the same-thread mode; `same`: the mode they must be in."""
+    """NATIVE_WORKER_CPUS as Groups: from a list of CPU lists, or
+    "0,1,2;3,4,5". One CPU each is the same-thread mode; `same`: the mode they
+    must be in."""
     if isinstance(value, str):
         value = [part.split(",") for part in value.split(";") if part.strip()]
     groups = [tuple(int(cpu) for cpu in group) for group in value]
@@ -80,41 +144,114 @@ def _parse_groups(value, same=None):
     if same is not None and same != single:
         raise ValueError("NATIVE_WORKER_CPUS needs one CPU per worker with NATIVE_SAME_THREAD"
                          if same else "NATIVE_WORKER_CPUS of one CPU each requires NATIVE_SAME_THREAD")
-    return groups
-
-
-def shard_count(config, cpus, processes=1):
-    """NATIVE_SHARDS, or up to DEFAULT_SHARDS as the CPUs per process allow."""
-    return int(config.get("NATIVE_SHARDS") or max(1, min(DEFAULT_SHARDS, cpus // processes - 1)))
+    # The file threads of a same-thread process run on its CPU too.
+    return [Group(group[:1], group[:1] if single else group[1:], single) for group in groups]
 
 
 def fast_workers(config):
-    """Workers for fast=True: one same-thread process per CPU, or as many
-    processes of 1 + NATIVE_SHARDS CPUs as fit."""
+    """Workers for fast=True: one same-thread process per CPU, or, with
+    NATIVE_SHARDS or NATIVE_SAME_THREAD = False, as many processes as the CPUs
+    hold threads for."""
     cpus = len(_available())
-    if plans_same_thread(config, cpus, cpus):
+    shards = int(config.get("NATIVE_SHARDS") or 0)
+    same = _same_thread_setting(config)
+    if same or same is None and not shards:
         return cpus
-    return max(1, cpus // (1 + shard_count(config, cpus)))
+    return max(1, cpus // (1 + (shards or min(MAX_SHARDS, max(1, cpus - 1)))))
 
 
-def worker_groups(config, workers):
-    """CPU groups for `workers` server processes (each its Python CPU, then its
-    shard CPUs; one CPU each in the same-thread mode): NATIVE_WORKER_CPUS, or
-    consecutive groups of this process's CPUs. Workers beyond the groups share
-    them (worker n uses group n % len)."""
+def _rows(caches, size):
+    """The groups of `size` cores that fit in the caches, the first of each
+    cache, then the second of each, ...: neighbours share no cache."""
+    split = [[cache[at:at + size] for at in range(0, len(cache) - size + 1, size)] for cache in caches]
+    return [groups[row] for row in range(max(map(len, split))) for groups in split if row < len(groups)]
+
+
+def plan(config, workers):
+    """(a Group for a process that no cores are held for, the Groups of cores)
+    for `workers` server processes: at least as many groups as workers, or none
+    where nothing is to be restricted (see the module)."""
+    asked = int(config.get("NATIVE_SHARDS") or 0)
+    same = _same_thread_setting(config)
+    anywhere = Group(same_thread=True)
+    if same:
+        return anywhere, []
+    available = _available()
+    caches, quota = _caches(available), _quota()
+    cores = sum(map(len, caches)) if caches else len(available)
+    if quota < len(available):
+        caches, cores = None, min(cores, int(quota))
+    each = cores // workers
+    size = min(each, 1 + (asked or MAX_SHARDS))
+    if caches:
+        while size > 1 and len(_rows(caches, size)) < workers:
+            size -= 1
+    if size < 2 and same is None and not asked:
+        return anywhere, []
+    shards = asked or max(1, size - 1)
+    groups = []
+    if caches and size > shards:  # a core of its own for each thread
+        for python, *others in _rows(caches, size):
+            zone = tuple(sorted(cpu for core in others for cpu in core))
+            groups.append(Group(python, (zone,) * shards))
+    return Group(shards=((),) * shards), groups
+
+
+_held = []  # the sockets with which this process holds cores (reserve)
+
+
+def reserve(groups, count):
+    """`count` of the groups whose cores no other server on this system holds,
+    held until this process ends or reserves again; [] without that many.
+
+    A name in the abstract socket namespace stands for each CPU: binding it is
+    atomic, so servers that start together do not choose the same cores, and
+    the kernel releases it with the process. A network namespace has names of
+    its own: servers in different containers do not see each other's."""
+    for sock in _held:
+        sock.close()
+    _held.clear()
+    free = []
+    for group in groups:
+        if len(free) == count:
+            break
+        names = []
+        try:
+            for cpu in sorted({*group.python, *group.shards[0]}):
+                name = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+                names.append(name)
+                name.bind(f"\0oldman-server/cpu/{cpu}")
+        except OSError as error:
+            for name in names:
+                name.close()
+            if error.errno != errno.EADDRINUSE:
+                return groups[:count]  # no such names here: nothing to tell by
+            continue
+        _held.extend(names)
+        free.append(group)
+    if len(free) < count:
+        for sock in _held:
+            sock.close()
+        _held.clear()
+        return []
+    return free
+
+
+def worker_settings(config, workers):
+    """The settings with which `workers` worker processes take their CPUs:
+    NATIVE_WORKER_CPUS as set (worker n uses group n % len), or the planned
+    Groups as NATIVE_WORKER_PLAN: of worker 0, 1, ..., and last that of any
+    other worker (a server scaled up)."""
     if parse_cpus(config.get("NATIVE_SHARD_CPUS")) is not None:
         raise ValueError("NATIVE_SHARD_CPUS names one process's shard CPUs; "
                          "with worker processes use NATIVE_SHARDS or NATIVE_WORKER_CPUS")
     if config.get("NATIVE_WORKER_CPUS"):
-        return _parse_groups(config.NATIVE_WORKER_CPUS, _same_thread_setting(config))
-    cpus = _available()
-    if plans_same_thread(config, workers, len(cpus)):
-        return [(cpu,) for cpu in cpus]
-    size = 1 + shard_count(config, len(cpus), workers)
-    if len(cpus) < size:
-        # Too few CPUs for one group: Python shares with the shards.
-        return [(cpus[0], *cpus[-max(1, len(cpus) - 1):])]
-    return [tuple(cpus[start:start + size]) for start in range(0, len(cpus) - size + 1, size)]
+        groups = _parse_groups(config.NATIVE_WORKER_CPUS, _same_thread_setting(config))
+        if workers > len(groups):
+            logger.warning(f"NATIVE_WORKER_CPUS: {workers} workers share {len(groups)} CPU groups")
+        return {"NATIVE_WORKER_CPUS": config.NATIVE_WORKER_CPUS}
+    anywhere, groups = plan(config, workers)
+    return {"NATIVE_WORKER_PLAN": [*reserve(groups, workers), anywhere]}
 
 
 def worker_number():
@@ -132,11 +269,34 @@ def worker_number():
 
 
 def worker_group(config):
-    """This server worker process's CPU group, or None outside one (or when the
+    """This server worker process's Group, or None outside one (or when the
     main process planned none)."""
-    planned = config.get("NATIVE_WORKER_CPUS")
     number = worker_number()
-    if not planned or number is None:
+    if number is None:
         return None
-    groups = _parse_groups(planned, _same_thread_setting(config))
-    return groups[number % len(groups)]
+    if config.get("NATIVE_WORKER_CPUS"):
+        groups = _parse_groups(config.NATIVE_WORKER_CPUS, _same_thread_setting(config))
+        return groups[number % len(groups)]
+    planned = config.get("NATIVE_WORKER_PLAN")
+    return planned[min(number, len(planned) - 1)] if planned else None
+
+
+_single = {}  # process_group's choice: serving again needs the same CPUs
+
+
+def process_group(config):
+    """The Group of this process: a worker's, or, serving without worker
+    processes, NATIVE_SHARD_CPUS or a planned one. That one is for the shards
+    only: the Python thread is the program's own, and is not restricted."""
+    if group := worker_group(config):
+        return group
+    same = _same_thread_setting(config)
+    explicit = parse_cpus(config.get("NATIVE_SHARD_CPUS"))
+    if explicit is not None:
+        return Group(shards=explicit, same_thread=bool(same))
+    key = same, config.get("NATIVE_SHARDS"), tuple(_available())
+    if key not in _single:
+        anywhere, groups = plan(config, 1)
+        group, *_ = *reserve(groups, 1), anywhere
+        _single[key] = group._replace(python=())
+    return _single[key]

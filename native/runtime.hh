@@ -60,15 +60,16 @@ class Runtime {
     std::unique_ptr<RuntimeBackend> p;
     std::string fallback_;
 public:
-    // One shard per CPU of `cpus`: a thread pinned there runs its io_context.
+    // One shard per entry of `cpus`: a thread runs its io_context on those
+    // CPUs (none: wherever the calling thread may run).
     // reactor_backend: "epoll" or empty (the default), or "io_uring": the
     // io_uring build where this system allows it, else epoll (fallback()
     // says why). Anything else is refused.
     // same_thread: no shard thread; the one shard's io_context is polled by
     // the thread that made the runtime (Python's), which waits on reactor_fd()
-    // and calls poll() (`cpus`: that thread's CPU, for the file threads), on
+    // and calls poll() (`cpus`: one entry, for the file threads), on
     // either backend.
-    explicit Runtime(std::vector<int> cpus, ServerConfig server = {}, std::string reactor_backend = {},
+    explicit Runtime(std::vector<std::vector<int>> cpus, ServerConfig server = {}, std::string reactor_backend = {},
                      bool same_thread = false);
     ~Runtime();
     Runtime(const Runtime&) = delete;
