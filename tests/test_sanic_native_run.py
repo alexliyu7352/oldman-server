@@ -374,6 +374,33 @@ def test_workers_serve_natively_on_their_own_cpus(short_dir, same_thread):
     assert min(Counter(result["worker"] for result in results).values()) >= 16
 
 
+def test_the_programs_a_worker_starts_may_use_every_cpu(tmp_path):
+    # Explicit groups, so that the worker's Python thread is on one CPU
+    # whatever this machine has.
+    cpus = sorted(os.sched_getaffinity(0))
+    script = tmp_path / "children_app.py"
+    script.write_text(textwrap.dedent(f'''
+        import asyncio, os, subprocess, sys
+        from oldman_server import OldmanServer
+        app = OldmanServer("children_app", configure_logging=False)
+        app.config.NATIVE_WORKER_CPUS = "{cpus[0]}"
+        app.add_route(lambda request: None, "/")
+
+        @app.after_server_start
+        async def start(app):
+            child = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", "import os; print(len(os.sched_getaffinity(0)))", stdout=subprocess.PIPE)
+            print("CHILD", len(os.sched_getaffinity(0)), (await child.communicate())[0].decode(), flush=True)
+            app.m.terminate()
+
+        if __name__ == "__main__":
+            app.prepare(host="127.0.0.1", port={free_port()}, workers=1, single_process=False)
+            OldmanServer.serve(primary=app)
+    '''))
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=40, cwd=tmp_path)
+    assert f"CHILD 1 {len(cpus)}" in done.stdout, done.stderr[-3000:]
+
+
 @LAYOUTS
 def test_restarted_workers_serve_natively_again(short_dir, same_thread):
     port = free_port()

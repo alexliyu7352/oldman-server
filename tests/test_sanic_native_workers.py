@@ -256,6 +256,101 @@ def test_a_process_without_workers_restricts_its_shards_only(machine, monkeypatc
     assert cpus.process_group(config(NATIVE_SHARD_CPUS="4,5")) == Group((), (4, 5))
 
 
+CHILDREN = """
+import asyncio, concurrent.futures, json, multiprocessing, os, subprocess, sys, threading, uvloop
+from oldman_server.native.cpus import confine
+
+def count():
+    return len(os.sched_getaffinity(0))
+
+ASK = [sys.executable, "-c", "import os; print(len(os.sched_getaffinity(0)))"]
+EXIT = [sys.executable, "-c", "import os; os._exit(len(os.sched_getaffinity(0)))"]
+
+def code(status):
+    return os.waitstatus_to_exitcode(status)
+
+def forked(fork):
+    pid = fork()
+    pid, terminal = pid if type(pid) is tuple else (pid, None)
+    if not pid:
+        os._exit(count())
+    status = os.waitpid(pid, 0)[1]
+    if terminal is not None:
+        os.close(terminal)
+    return code(status)
+
+def asked():
+    return int(subprocess.check_output(ASK))
+
+async def by_loop():
+    async def one(start, *command):
+        process = await start(*command, stdout=subprocess.PIPE)
+        return int((await process.communicate())[0])
+    shell = f"{sys.executable} -c 'import os; print(len(os.sched_getaffinity(0)))'"
+    # Two at once: the first to end must not leave the thread released.
+    counts = await asyncio.gather(one(asyncio.create_subprocess_exec, *ASK), one(asyncio.create_subprocess_exec, *ASK),
+                                  one(asyncio.create_subprocess_shell, shell))
+    counts.append(await asyncio.to_thread(asked))
+    return min(counts), max(counts), count(), await asyncio.to_thread(count)
+
+if __name__ == "__main__":
+    every = count()
+    cpu = min(os.sched_getaffinity(0))
+    earlier = concurrent.futures.ThreadPoolExecutor(1)
+    earlier.submit(count).result()
+    confine((cpu,))
+    children = {
+        "subprocess": asked(), "os.fork": forked(os.fork), "os.forkpty": forked(os.forkpty),
+        "a function before exec": int(subprocess.check_output(ASK, preexec_fn=os.getpid)),
+        "os.posix_spawn": code(os.waitpid(os.posix_spawn(EXIT[0], EXIT, os.environ), 0)[1]),
+        "os.posix_spawnp": code(os.waitpid(os.posix_spawnp(EXIT[0], EXIT, os.environ), 0)[1]),
+        "os.system": code(os.system(f"{sys.executable} -c 'import os; os._exit(len(os.sched_getaffinity(0)))'")),
+        "a child's child": int(subprocess.check_output([sys.executable, "-c", f"import subprocess; print(subprocess.check_output({ASK!r}, text=True))"])),
+    }
+    for method in ("spawn", "fork", "forkserver"):
+        with concurrent.futures.ProcessPoolExecutor(1, multiprocessing.get_context(method)) as pool:
+            children[f"multiprocessing, {method}"] = pool.submit(count).result()
+    # (fewest and most CPUs of the children, this thread's, a thread's it started)
+    loops = {"asyncio": asyncio.run(by_loop()), "uvloop": uvloop.run(by_loop())}
+    confine((cpu,))  # serving again
+    threads = {"earlier": earlier.submit(count).result(), "earlier's child": earlier.submit(asked).result()}
+    print(json.dumps([every, count(), children, loops, threads]))
+"""
+
+
+@pytest.mark.skipif(len(cpus._available()) < 2, reason="one CPU")
+def test_the_children_of_a_confined_thread_may_use_every_cpu(tmp_path):
+    # Python's core is for the thread that serves (and the threads it starts):
+    # the programs an application runs had it to themselves, all on one core.
+    script = tmp_path / "children.py"  # a file: multiprocessing imports it in the child
+    script.write_text(CHILDREN)
+    done = subprocess.run([sys.executable, "-W", "ignore", str(script)], capture_output=True, text=True, timeout=50)
+    assert done.returncode == 0, done.stderr[-3000:]
+    every, here, children, loops, threads = json.loads(done.stdout)
+    assert here == 1 and every > 1
+    assert children == dict.fromkeys(children, every)
+    assert loops == {"asyncio": [every, every, 1, 1], "uvloop": [every, every, 1, 1]}
+    assert threads == {"earlier": every, "earlier's child": every}  # started before: not confined
+
+
+@pytest.mark.skipif(len(cpus._available()) < 2, reason="one CPU")
+def test_a_thread_with_cpus_of_its_own_passes_those_on():
+    code = """
+import os, subprocess, sys, threading
+from oldman_server.native.cpus import confine
+ASK = [sys.executable, "-c", "import os; print(sorted(os.sched_getaffinity(0)))"]
+first, *_, last = sorted(os.sched_getaffinity(0))
+def own():
+    os.sched_setaffinity(0, {last})
+    print(subprocess.check_output(ASK, text=True).strip() == str([last]), os.sched_getaffinity(0) == {last})
+confine((first,))
+thread = threading.Thread(target=own); thread.start(); thread.join()
+print(os.sched_getaffinity(0) == {first})
+"""
+    done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
+    assert done.stdout.split() == ["True"] * 3, done.stderr[-3000:]
+
+
 def test_a_worker_takes_its_accept_turn_by_number(monkeypatch):
     table = accept.counts(multiprocessing.get_context("spawn"))
     assert ctypes.sizeof(table) == accept.SLOTS * 64  # an AcceptSlot line per worker

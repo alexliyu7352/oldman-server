@@ -97,6 +97,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - 原生服务的默认运行没有 worker manager，所以没有 `app.m`（multiplexer）。这与原版 `single_process=True` 相同。
 - 原生 WebSocket 不构造 `WebSocketProtocol`，但同样由 `WebsocketImplProtocol` 处理，`WEBSOCKET_*` 设置照样生效。
 - 设了 `NATIVE_SHARDS` 时，`fast=True` 启动 CPU 数 ÷ (1 + `NATIVE_SHARDS`) 个 worker，而不是每个 CPU 一个：每个这样的原生 worker 要占一组 CPU。不设时与原版一样每个 CPU 一个（同线程模式）。
+- 原生 worker 的 Python 线程与 shard 线程默认各自固定在一部分 CPU 上，worker 创建的线程随 Python 线程，启动的子进程不受限制（见 [CPU 分配](native-host.md#cpu-分配)）。原版不设置 CPU 亲和性。
 - `app.create_server()` 创建后即开始服务：`asyncio_server_kwargs`（如 `start_serving=False`）只用于 asyncio 服务器。
 - 原生主机开始服务时把垃圾回收的第一个阈值调到 10000（`NATIVE_GC_THRESHOLD`，只在进程仍是 Python 的默认值时，见[配置](configuration.md#原生主机的设置)），对整个进程生效；原版不动垃圾回收。
 - 关机时被截断的请求不另记 `Request: ... stopped. Transport is closed.` 日志（asyncio 服务器会记）。

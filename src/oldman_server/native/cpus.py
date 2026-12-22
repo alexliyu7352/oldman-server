@@ -13,17 +13,24 @@ is restricted either where the system does not tell its caches, under a CPU
 quota (the threads share its time wherever they run), for NATIVE_SHARDS that no
 group has room for, or while other servers hold the cores (reserve).
 
+A worker process runs its Python thread on its core from when it serves
+(confine); the child processes it starts are not restricted.
+
 NATIVE_WORKER_CPUS and NATIVE_SHARD_CPUS name the CPUs instead, one for each
 thread. The main process plans the groups for its worker processes and passes
 them on.
 
 Plain Python: the worker manager plans CPUs without loading the extension.
 """
+from contextlib import suppress
 import errno
+import functools
 import math
 import os
 from pathlib import Path
 import socket
+import sys
+import threading
 from typing import NamedTuple
 
 from oldman_server.log import logger
@@ -300,3 +307,88 @@ def process_group(config):
         group, *_ = *reserve(groups, 1), anywhere
         _single[key] = group._replace(python=())
     return _single[key]
+
+
+_zone = _everywhere = None  # confine's CPUs, and those the thread had before
+
+
+def confine(cpus):
+    """Runs the calling thread, and the threads it starts from now on, on
+    `cpus`. The programs and processes they start may use every CPU this
+    thread could: a child inherits the CPUs of the thread that starts it, and
+    Linux has no way to exclude them from that, so the thread gets them back
+    while it starts one."""
+    global _zone, _everywhere
+    installed = _zone is not None
+    if not installed:
+        _everywhere = os.sched_getaffinity(0)
+    _zone = set(cpus)
+    os.sched_setaffinity(0, _zone)
+    if not installed:
+        _release_children()
+
+
+def _release():
+    """Before a child starts: whether the calling thread was confined (one
+    that the application gave CPUs of its own passes those on)."""
+    confined = os.sched_getaffinity(0) == _zone
+    if confined:
+        _move(_everywhere)
+    return confined
+
+
+def _move(cpus):
+    with suppress(OSError):  # the system may have taken those CPUs away since
+        os.sched_setaffinity(0, cpus)
+
+
+def _releasing(start):
+    @functools.wraps(start)
+    def starting(*args, **kwargs):
+        confined = _release()
+        try:
+            return start(*args, **kwargs)
+        finally:
+            if confined:
+                _move(_zone)
+    return starting
+
+
+def _releasing_loop(start):
+    # uvloop starts the program in libuv, before this first waits. Another
+    # one started meanwhile finds the thread released already, and leaves it
+    # to the first to confine it again.
+    @functools.wraps(start)
+    async def starting(*args, **kwargs):
+        confined = _release()
+        try:
+            return await start(*args, **kwargs)
+        finally:
+            if confined:
+                _move(_zone)
+    return starting
+
+
+def _release_children():
+    """Every way Python starts a process: subprocess, multiprocessing and what
+    builds on them (_posixsubprocess), os.fork, os.forkpty, os.posix_spawn,
+    os.system, and uvloop's own."""
+    import _posixsubprocess
+    import subprocess
+    _posixsubprocess.fork_exec = _releasing(_posixsubprocess.fork_exec)
+    subprocess._fork_exec = _posixsubprocess.fork_exec
+    for name in ("posix_spawn", "posix_spawnp", "system"):
+        setattr(os, name, _releasing(getattr(os, name)))
+    forking = threading.local()
+
+    def before():
+        forking.confined = _release()
+
+    def after():
+        if forking.confined:
+            _move(_zone)
+
+    os.register_at_fork(before=before, after_in_parent=after)
+    if uvloop := sys.modules.get("uvloop"):
+        for name in ("subprocess_exec", "subprocess_shell"):
+            setattr(uvloop.Loop, name, _releasing_loop(getattr(uvloop.Loop, name)))

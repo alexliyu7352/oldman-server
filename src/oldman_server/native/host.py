@@ -6,7 +6,6 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import gc
-import os
 import socket
 import sys
 from inspect import isawaitable
@@ -38,7 +37,7 @@ from oldman_server.touchup.schemes.ode import RemoveDispatch
 from oldman_server.routing.exceptions import NotFound
 
 from . import _native
-from .cpus import parse_cpus, process_group
+from .cpus import confine, parse_cpus, process_group
 from .engine import (BodyError, CACHED, Config, Engine, ServerConfig, STREAM_DATA, STREAM_END,
                      STREAM_START)
 from oldman_server.request import form as _form
@@ -1415,7 +1414,7 @@ async def open_engine(app, config, *, python_cpus=()):
         _engine = engine
         _compat.native_files = _NativeFiles(engine)
         if python_cpus:
-            os.sched_setaffinity(0, python_cpus)
+            confine(python_cpus)
 
     # Persistent: the process can serve again (app.run, test clients) because
     # the native runtime keeps running between serves.

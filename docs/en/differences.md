@@ -97,6 +97,7 @@ oldman patched these itself; those patches can be deleted after switching.
 - The default native run has no worker manager, so there is no `app.m` (multiplexer). This is the same as stock Sanic with `single_process=True`.
 - Native WebSockets do not construct a `WebSocketProtocol`, but are handled by `WebsocketImplProtocol` all the same, and the `WEBSOCKET_*` settings apply.
 - With `NATIVE_SHARDS` set, `fast=True` starts CPU count ÷ (1 + `NATIVE_SHARDS`) workers instead of one per CPU, since each such native worker takes a group of CPUs. Unset, it starts one per CPU as stock Sanic does (in same-thread mode).
+- By default a native worker's Python thread and its shard threads each stay on some of the CPUs. Threads the worker creates stay with the Python thread; the child processes it starts are not restricted (see [CPU allocation](native-host.md#cpu-allocation)). Stock Sanic does not set CPU affinity.
 - `app.create_server()` starts serving once created: `asyncio_server_kwargs` (such as `start_serving=False`) apply only to the asyncio server.
 - When the native host starts serving, it sets the garbage collector's first threshold to 10000 (`NATIVE_GC_THRESHOLD`, only while the process still has Python's default; see [Configuration](configuration.md#native-host-settings)), for the whole process; stock Sanic leaves the garbage collector alone.
 - Requests cut off at shutdown are not logged separately as `Request: ... stopped. Transport is closed.` (the asyncio server logs them).
