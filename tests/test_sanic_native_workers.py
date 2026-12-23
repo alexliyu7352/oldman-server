@@ -477,6 +477,16 @@ def test_a_wrong_cpu_setting_is_named(monkeypatch, setting, value):
         choose(config(**{setting: value}))
 
 
+def test_cpus_named_in_a_program_that_a_worker_started(monkeypatch):
+    # It has the worker's name in its environment, and settings of its own.
+    monkeypatch.setenv("OLDMAN_SERVER_WORKER_NAME", "Oldman-Server-0-0")
+    monkeypatch.delenv("OLDMAN_SERVER_WORKER_SLOT", raising=False)
+    own = config(NATIVE_SHARD_CPUS="0")
+    assert cpus.process_group(own).shards == (0,) and cpus.named(own)
+    planned = config(NATIVE_WORKER_PLAN=[Group((0,), ((1,),))])
+    assert cpus.process_group(planned).python == (0,) and not cpus.named(planned)
+
+
 def test_worker_listen_templates_fail_in_the_main_process():
     # Every worker's address is checked before the workers start: a port
     # that only overflows for worker 6, a unix path too long once bound

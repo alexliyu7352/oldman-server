@@ -42,7 +42,7 @@ from oldman_server.touchup.schemes.ode import RemoveDispatch
 from oldman_server.routing.exceptions import NotFound
 
 from . import _native
-from .cpus import confine, parse_cpus, process_group
+from .cpus import confine, named, parse_cpus, process_group, usable
 from .engine import (BodyError, CACHED, Config, Engine, ServerConfig, STREAM_DATA, STREAM_END,
                      STREAM_START)
 from .routes import native_routes
@@ -1438,6 +1438,12 @@ async def open_engine(app, config, *, python_cpus=()):
         # one server per process; stop that one before starting this one.
         error_logger.warning("Stopping the running native server: one native server per process")
         _engine.abandon()
+    if not named(app.config) and not usable(python_cpus, *config.shard_cpus):
+        # Restricting the threads only makes them faster.
+        error_logger.warning("The CPUs planned for this process are not available to it (any more): "
+                             "its threads run on any CPU")
+        config = replace(config, shard_cpus=((),) * len(config.shard_cpus))
+        python_cpus = ()
     _tune_gc(app.config)
     # CORS (oldman_server.cors): the table finalize() compiled (compiled here
     # for a server created before the app starts), and the fixed responses'

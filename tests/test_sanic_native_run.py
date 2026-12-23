@@ -1378,12 +1378,12 @@ def test_io_uring_falls_back_to_epoll_without_its_build(tmp_path):
     assert "liboldman_native_uring.so" in fallback and backends == ["epoll"]
 
 
-# Refuses io_uring_setup (425 on x86_64 and aarch64) from here on, as the seccomp
-# profiles of containers do.
-REFUSE_IO_URING = """
+# Refuses a system call from here on, as the seccomp profiles of containers and
+# the filters of services do.
+REFUSE = """
     import ctypes, struct
     program = b"".join(struct.pack("HBBI", *line) for line in (
-        (0x20, 0, 0, 0), (0x15, 0, 1, 425), (0x06, 0, 0, 0x00050000 | {errno}), (0x06, 0, 0, 0x7fff0000)))
+        (0x20, 0, 0, 0), (0x15, 0, 1, {number}), (0x06, 0, 0, 0x00050000 | {errno}), (0x06, 0, 0, 0x7fff0000)))
     buffer = ctypes.create_string_buffer(program, len(program))
 
     class Filter(ctypes.Structure):
@@ -1402,7 +1402,8 @@ def test_io_uring_falls_back_to_epoll_where_the_system_refuses_it(same_thread, e
     # falls back any more: it did not start.
     import errno as numbers
     port = free_port()
-    lines, result = run(textwrap.dedent(REFUSE_IO_URING.format(errno=getattr(numbers, errno))) + textwrap.dedent(f'''
+    refuse = REFUSE.format(number=425, errno=getattr(numbers, errno))  # io_uring_setup
+    lines, result = run(textwrap.dedent(refuse) + textwrap.dedent(f'''
         from oldman_server.native import host
         app.config.NATIVE_SERVER = True
         app.config.NATIVE_SAME_THREAD = {same_thread}
@@ -1418,6 +1419,79 @@ def test_io_uring_falls_back_to_epoll_where_the_system_refuses_it(same_thread, e
     assert json.loads(lines["NATIVE"]) is True
     assert [status for status, _ in json.loads(lines["RESULTS"])] == ["200", "200"]
     assert (result.stdout + result.stderr).count("io_uring is unavailable") == 1
+
+
+PLANNED = """
+    import os
+    from oldman_server import OldmanServer
+    from oldman_server.native import cpus, host
+    from oldman_server.response import text
+
+    available = sorted(os.sched_getaffinity(0))
+    # As on a machine with cores for it, and no other server on them.
+    cpus.plan = lambda config, workers: (cpus.Group(), [cpus.Group((python,), (shard,))] * workers)
+    cpus.reserve = lambda groups, count: groups[:count]
+    app = OldmanServer("planned_app", configure_logging=False)
+    app.config.NATIVE_SERVER = True
+    app.config.NATIVE_SAME_THREAD = False
+    app.add_route(lambda request: text("ok"), "/")
+
+    @app.after_server_start
+    async def start(app):
+        print("SERVES", host._engine.config.shard_cpus, os.sched_getaffinity(0) == {{python}}, flush=True)
+        {then}
+
+    if __name__ == "__main__":
+        app.prepare(host="127.0.0.1", port={port}, **{serving})
+        OldmanServer.{serve}(primary=app)
+"""
+
+
+def serve_planned(directory, then, before="", **serving):
+    """What a server prints whose worker is to have the first two CPUs."""
+    cpus = sorted(os.sched_getaffinity(0))
+    if len(cpus) < 2:
+        pytest.skip("needs two CPUs")
+    script = directory / "planned_app.py"
+    script.write_text(textwrap.dedent(before) + f"python, shard = {cpus[:2]}\n"
+                      + textwrap.dedent(PLANNED.format(
+                          then=then, port=free_port(), serving=serving,
+                          serve="serve_single" if serving["single_process"] else "serve")))
+    done = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=40, cwd=directory)
+    assert done.returncode == 0, done.stderr[-3000:]
+    return [line for line in done.stdout.splitlines() if line.startswith("SERVES")], done.stdout + done.stderr
+
+
+NOT_AVAILABLE = "The CPUs planned for this process are not available"
+
+
+def test_a_worker_whose_planned_cpus_are_gone_serves_on_any(tmp_path):
+    # The service's CPUs change while it runs (a container's CPU set, say),
+    # then a worker is restarted: it could not start, which ended the service.
+    lines, output = serve_planned(tmp_path, """
+        if os.path.exists("restarted"):
+            app.m.terminate()
+        else:
+            open("restarted", "w").close()
+            os.sched_setaffinity(os.getppid(), {available[-1]})
+            app.m.restart()
+    """.strip(), workers=1, single_process=False)
+    cpus = sorted(os.sched_getaffinity(0))
+    assert lines == [f"SERVES ({cpus[1]},) True", "SERVES ((),) False"], output
+    assert output.count(NOT_AVAILABLE) == 1
+
+
+@pytest.mark.parametrize("serving, then", [
+    (dict(workers=1, single_process=False), "app.m.terminate()"), (dict(single_process=True), "app.stop()")],
+    ids=["worker", "one-process"])
+def test_the_native_host_serves_where_the_system_gives_no_cpus(tmp_path, serving, then):
+    # sched_setaffinity refused, as systemd's SystemCallFilter=~@resources does
+    # with SystemCallErrorNumber=EPERM (without it, the call ends the process).
+    import platform
+    number = {"x86_64": 203, "aarch64": 122}[platform.machine()]
+    lines, output = serve_planned(tmp_path, then, REFUSE.format(number=number, errno=1), **serving)
+    assert lines == ["SERVES ((),) False"], output
+    assert output.count(NOT_AVAILABLE) == 1
 
 
 def test_unknown_reactor_backend_is_refused():

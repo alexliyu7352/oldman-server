@@ -314,6 +314,37 @@ def worker_group(config):
     return planned[min(number, len(planned) - 1)] if planned else None
 
 
+def named(config):
+    """Whether the settings name this process's CPUs, rather than plan()
+    choosing them."""
+    if worker_group(config):
+        return _worker_groups(config) is not None
+    return parse_cpus(config.get("NATIVE_SHARD_CPUS")) is not None
+
+
+def usable(*threads):
+    """Whether threads can be restricted to these CPUs (as Group.shards):
+    planned when the server started, they may be gone (a container's CPU set
+    changed), or the system does not let a process choose (a service's filter
+    of system calls)."""
+    cpus = {cpu for thread in threads for cpu in ((thread,) if type(thread) is int else thread)}
+    if not cpus:
+        return True
+    if not cpus <= os.sched_getaffinity(0):
+        return False
+    allowed = []
+
+    def attempt():  # in a thread of its own: this one keeps its CPUs
+        with suppress(OSError):
+            os.sched_setaffinity(0, cpus)
+            allowed.append(True)
+
+    thread = threading.Thread(target=attempt)
+    thread.start()
+    thread.join()
+    return bool(allowed)
+
+
 _single = {}  # process_group's choice: serving again needs the same CPUs
 
 
