@@ -1357,7 +1357,9 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
                   **({} if backend is None else {"reactor_backend": str(backend)}))
 
 
-_claiming = threading.Lock()
+# Reentrant: the garbage collector may close a start that was left halfway, and
+# so release its claim, in a thread that holds it.
+_claiming = threading.RLock()
 _claimed = None  # a weak reference to the Claim that holds
 
 
@@ -1371,21 +1373,22 @@ class Claim:
     def release(self):
         global _claimed
         with _claiming:
-            if _claimed is not None and _claimed() is self:
+            holds = _claimed
+            if holds is not None and holds() is self:
                 _claimed = None
 
 
-def claim(loop):
-    """The Claim of a server that is to start on `loop`; None while another has
-    the native host: it has claimed it, or serves on `loop` or on a loop that
-    runs (another thread's). One that serves on a loop that was left gives way
-    (see open_engine; not in same-thread mode, where only the thread it served
-    on can close it)."""
+def claim():
+    """The Claim of a server that is to start; None while another has the
+    native host: it has claimed it, or serves, on a loop that may yet run (its
+    own thread's, say). One whose loop has been closed without it gives way:
+    the new server closes it first (see open_engine). In same-thread mode it
+    waits for ever for that, once the thread the other served on has ended."""
     global _claimed
     with _claiming:
-        if (_claimed is not None and _claimed() is not None
-                or _engine is not None and not _engine.closed
-                and (_engine._loop is loop or _engine._loop.is_running())):
+        holds = _claimed
+        if (holds is not None and holds() is not None
+                or _engine is not None and not _engine.closed and not _engine._loop.is_closed()):
             return None
         mine = Claim()
         _claimed = weakref.ref(mine)
@@ -1395,7 +1398,7 @@ def claim(loop):
 def _after_fork_in_child():
     # The claim is the parent's, and so may be a hold on the lock.
     global _claiming, _claimed
-    _claiming, _claimed = threading.Lock(), None
+    _claiming, _claimed = threading.RLock(), None
 
 
 os.register_at_fork(after_in_child=_after_fork_in_child)
@@ -1603,7 +1606,7 @@ async def serve(app, config):
     if config.server is None or not config.server.application_dispatch_all:
         raise ValueError("the native host requires application_dispatch_all")
     app.state.native_loop = asyncio.get_running_loop()
-    starting = claim(app.state.native_loop)
+    starting = claim()
     info = ApplicationServerInfo(settings={"host": "0.0.0.0", "port": config.server.http_port, "version": 1})
     app.state.server_info.append(info)
     engine, initialized, started, errors = None, False, False, []

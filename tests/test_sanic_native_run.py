@@ -931,8 +931,8 @@ def test_servers_that_start_at_once(same_thread):
                          ids=("same-thread-running", "shard-threads-running", "shard-threads-ended"))
 def test_a_server_while_another_thread_has_one(same_thread, ended):
     # One that serves on another thread's loop keeps the native host; one whose
-    # thread has ended without closing it gives way (not in same-thread mode,
-    # where nothing but that thread can close it).
+    # thread has ended without closing it gives way (not tried in same-thread
+    # mode, where the new server waits for ever for that thread).
     first, second = free_port(), free_port()
     lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
     import threading
@@ -1012,7 +1012,8 @@ GIVEN_UP = {
         with socket.create_server(("127.0.0.1", port)):
             try:
                 await start(app, port)
-            except OSError:
+            except OSError as error:
+                failure = error  # its traceback refers to all that began
                 print("GAVE up")
     """,
     "it is not awaited": """
@@ -1057,6 +1058,65 @@ def test_the_native_host_is_free_again_after_a_run_that_failed(step):
     asyncio.get_event_loop().run_until_complete(main())
     ''')
     assert lines["GAVE"] == "up" and json.loads(lines["NATIVE"]) == [True]
+
+
+def test_a_server_that_starts_as_another_has_stopped_has_the_native_host():
+    lines, _ = run(SERVERS.format(same_thread=True) + f'''
+    app.after_server_start(lambda app: app.stop())
+
+    @app.after_server_stop
+    async def again(app):
+        print("NATIVE " + json.dumps(kinds(await start(other, {free_port()}))))
+    app.run(host="127.0.0.1", port={free_port()}, single_process=True)
+    ''')
+    assert json.loads(lines["NATIVE"]) == [True]
+
+
+@pytest.mark.parametrize("same_thread", (True, False), ids=("same-thread", "shard-threads"))
+def test_a_server_whose_loop_does_not_run_yet_keeps_the_native_host(same_thread):
+    # It was closed: the next one took its loop for one that was left.
+    first, second = free_port(), free_port()
+    lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
+    one, two = asyncio.new_event_loop(), asyncio.new_event_loop()
+    server = one.run_until_complete(start(app, {first}))
+    later = two.run_until_complete(start(other, {second}))
+    print("NATIVE " + json.dumps(kinds(server, later)))
+    answers = []
+    for loop, server, port in ((one, server, {first}), (two, later, {second})):
+        loop.run_until_complete(server.startup())
+        answers.append(loop.run_until_complete(status(port)))
+    print("STATUS " + json.dumps(answers))
+    ''')
+    assert json.loads(lines["NATIVE"]) == [True, False]
+    assert json.loads(lines["STATUS"]) == ["200", "200"]
+
+
+def test_a_claim_may_be_released_where_another_is_made():
+    # The garbage collector closes a start that was left halfway wherever it runs.
+    lines, _ = run('''
+    from oldman_server.native import host
+    claim = host.claim()
+    with host._claiming:
+        claim.release()
+        print("FREE", host._claimed is None)
+    ''')
+    assert lines["FREE"] == "True"
+
+
+def test_a_child_forked_while_the_native_host_serves_is_told_why_it_has_none():
+    lines, _ = run(SERVERS.format(same_thread=True) + f'''
+    @app.after_server_start
+    async def forks(app):
+        from oldman_server.server.runners import _claim_native
+        pid = os.fork()
+        if pid == 0:
+            print("REASON", _claim_native()[1], flush=True)
+            os._exit(0)
+        os.waitpid(pid, 0)
+        app.stop()
+    app.run(host="127.0.0.1", port={free_port()}, single_process=True)
+    ''')
+    assert "forked after it started" in lines["REASON"]
 
 
 def test_a_child_forked_while_a_server_starts_has_the_native_host():
@@ -1122,7 +1182,7 @@ def test_a_child_forked_after_the_native_host_started_uses_asyncio():
         from oldman_server.server.runners import _claim_native
         pid = os.fork()
         if pid == 0:
-            print("CHILD " + json.dumps([engine.startable(), _claim_native(None)[1]]), flush=True)
+            print("CHILD " + json.dumps([engine.startable(), _claim_native()[1]]), flush=True)
             os._exit(0)
         os.waitpid(pid, 0)
         print("PARENT " + json.dumps([response.status, engine.startable()]), flush=True)

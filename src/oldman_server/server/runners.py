@@ -438,9 +438,9 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
         raise errors[0]
 
 
-def _claim_native(loop):
-    """This process's native host for a server on `loop`: its Claim and None,
-    or None and why the server cannot have it."""
+def _claim_native():
+    """This process's native host for a server: its Claim and None, or None and
+    why the server cannot have it."""
     try:
         from oldman_server.native import engine, host
     except ImportError as error:
@@ -456,7 +456,7 @@ def _claim_native(loop):
             "NATIVE_SERVER cannot start in a process forked after it started "
             "(use the spawn start method)"
         )
-    if claim := host.claim(loop):
+    if claim := host.claim():
         return claim, None
     # The server of another address or app (OldmanServer._start_servers), say.
     return None, "NATIVE_SERVER serves one server per process"
@@ -613,7 +613,7 @@ def _serve_http_1(
     # Each worker process of the worker manager (run_multiple) serves
     # through its own native host, on the CPUs the main process gave it.
     if native_server(app.config):
-        claim, unavailable = _claim_native(loop)
+        claim, unavailable = _claim_native()
         if unavailable:
             server_logger.warning(
                 f"{unavailable}; this one uses the asyncio server"
