@@ -1807,7 +1807,9 @@ class OldmanServer(
         register: bool = True,
     ) -> Task:
         tsk: Task = task
-        if not isinstance(task, Future):
+        if not isinstance(task, Task):
+            # A Future too (asyncio.gather(), say): what is registered has a
+            # name and is cancelled by it when the app stops.
             prepped = cls._prep_task(task, app, loop)
             tsk = loop.create_task(prepped, name=name)
 

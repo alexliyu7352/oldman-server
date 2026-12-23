@@ -51,6 +51,28 @@ async def test_add_task_with_name(app: OldmanServer):
         assert task in app._task_registry.values()
 
 
+async def test_add_future_with_name(app: OldmanServer):
+    # Only a Task has a name: app.stop() raised for a future, and the app
+    # could not be stopped.
+    future = asyncio.gather(dummy(3), dummy(3))
+    task = app.add_task(future, name="both")
+
+    assert isinstance(task, Task) and task is app.get_task("both")
+    assert task.get_name() == "both"
+
+    await asyncio.sleep(0)
+    app.shutdown_tasks(timeout=0)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert future.done()
+
+
+async def test_add_task_that_is_one(app: OldmanServer):
+    task = asyncio.create_task(dummy())
+
+    assert app.add_task(task, name="dummy") is task
+
+
 async def test_cancel_task(app: OldmanServer):
     task = app.add_task(dummy(3), name="dummy")
 
