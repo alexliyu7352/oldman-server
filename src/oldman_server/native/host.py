@@ -1348,9 +1348,31 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
                   **({} if backend is None else {"reactor_backend": str(backend)}))
 
 
+_reserved = None  # the event loop of the server whose Engine is still to open
+
+
+def reserve(loop):
+    """The native host is for the server that starts on `loop`, until its
+    Engine is open or failed to: others may start meanwhile (in its startup
+    steps, say)."""
+    global _reserved
+    _reserved = loop
+
+
+def release(loop):
+    """The server that starts on `loop` has its Engine, or needs none any more."""
+    global _reserved
+    if _reserved is loop:
+        _reserved = None
+
+
 def serving(loop):
-    """Whether this process's native server is serving on `loop`."""
-    return _engine is not None and not _engine.closed and _engine._loop is loop
+    """Whether another server has the native host: it serves, or is about to,
+    on `loop` or on one that runs (another thread's). One whose loop was left
+    without closing it gives way (see open_engine)."""
+    return (_reserved is not None and _reserved.is_running()  # else its start was left
+            or _engine is not None and not _engine.closed
+            and (_engine._loop is loop or _engine._loop.is_running()))
 
 
 # CPython's own first collector threshold (3.12; 3.13 and 3.14): a process
@@ -1376,6 +1398,13 @@ async def open_engine(app, config, *, python_cpus=()):
     """Start the native host for `app` after its startup and before
     listeners: lifecycle events stay with the caller. Returns the Engine.
     With python_cpus, this thread runs there from before the server serves."""
+    try:
+        return await _open_engine(app, config, python_cpus)
+    finally:
+        release(asyncio.get_running_loop())
+
+
+async def _open_engine(app, config, python_cpus):
     if config.server is None or not config.server.application_dispatch_all:
         raise ValueError("the native host requires application_dispatch_all")
     if not config.server.framework_errors:
@@ -1549,6 +1578,7 @@ async def serve(app, config):
     if config.server is None or not config.server.application_dispatch_all:
         raise ValueError("the native host requires application_dispatch_all")
     app.state.native_loop = asyncio.get_running_loop()
+    reserve(app.state.native_loop)
     info = ApplicationServerInfo(settings={"host": "0.0.0.0", "port": config.server.http_port, "version": 1})
     app.state.server_info.append(info)
     engine, initialized, started, errors = None, False, False, []
@@ -1587,6 +1617,7 @@ async def serve(app, config):
                     errors.append(error)
             info.stage = ServerStage.STOPPED
             app.set_serving(False)
+            release(app.state.native_loop)
             app.state.native_loop = None
             app.state.server_info.remove(info)
         closing = app.loop.create_task(cleanup())

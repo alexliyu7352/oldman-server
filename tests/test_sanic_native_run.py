@@ -826,6 +826,152 @@ def test_a_second_server_on_the_loop_uses_the_asyncio_server():
     assert "this one uses the asyncio server" in result.stdout + result.stderr
 
 
+TWO = textwrap.dedent('''
+    import sys, threading, time, urllib.request
+    from oldman_server import OldmanServer
+    from oldman_server.response import text
+    first, second = int(sys.argv[1]), int(sys.argv[2])
+    how, workers = sys.argv[3], int(sys.argv[4])
+    main, other = OldmanServer("main"), OldmanServer("other")
+
+    @main.get("/")
+    async def of_main(request):
+        return text("main")
+
+    @other.get("/")
+    async def of_other(request):
+        return text("other")
+
+    def get(port):
+        for _ in range(100):
+            try:
+                return urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=2).read().decode()
+            except OSError as error:
+                last = repr(error)
+                time.sleep(.1)
+        return last
+
+    def drive():
+        print("ANSWERS " + get(first) + " " + get(second), flush=True)
+        os.kill(os.getpid(), signal.SIGINT)
+
+    if __name__ == "__main__":
+        import os, signal
+        threading.Thread(target=drive, daemon=True).start()
+        how_many = {"workers": workers} if workers else {"single_process": True}
+        main.prepare(host="127.0.0.1", port=first, access_log=False, **how_many)
+        (main if how == "one" else other).prepare(host="127.0.0.1", port=second, access_log=False, **how_many)
+        (OldmanServer.serve if workers else OldmanServer.serve_single)(primary=main)
+''')
+
+
+@pytest.mark.parametrize("workers", (0, 1, 2), ids=("one-process", "1-worker", "2-workers"))
+@pytest.mark.parametrize("apps", ("one", "two"), ids=("one-app", "two-apps"))
+def test_two_addresses_both_answer(tmp_path, apps, workers):
+    # The other address's server starts in the first one's startup steps. It
+    # took the native host, and was closed as the first then opened its own.
+    script = tmp_path / "two.py"
+    script.write_text(TWO)
+    result = subprocess.run([sys.executable, str(script), str(free_port()), str(free_port()), apps, str(workers)],
+                            capture_output=True, text=True, timeout=60, cwd=ROOT)
+    assert f"ANSWERS main {'main' if apps == 'one' else 'other'}\n" in result.stdout, result.stdout + result.stderr[-3000:]
+
+
+SERVERS = """
+    app.config.NATIVE_SERVER = True
+    app.config.NATIVE_SAME_THREAD = {same_thread}
+    other = OldmanServer("other", configure_logging=False)
+    other.config = app.config
+    other.get("/json")(handler)
+
+    async def start(app, port):
+        return await app.create_server(host="127.0.0.1", port=port, return_asyncio_server=True)
+
+    async def status(port):
+        try:
+            async with asyncio.timeout(5):
+                return (await exchange(port, b"GET /json HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"))[0]
+        except (OSError, TimeoutError) as error:
+            return repr(error)
+
+    def kinds(*servers):
+        return [type(server.server).__name__ == "NativeServer" for server in servers]
+"""
+
+
+@pytest.mark.parametrize("same_thread", (True, False), ids=("same-thread", "shard-threads"))
+def test_servers_that_start_at_once(same_thread):
+    # Both found the native host free, and neither came to serve.
+    first, second = free_port(), free_port()
+    lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
+    async def main():
+        async with asyncio.timeout(20):
+            servers = await asyncio.gather(start(app, {first}), start(other, {second}))
+        for server in servers:
+            await server.startup()
+        print("NATIVE " + json.dumps(kinds(*servers)))
+        print("STATUS " + json.dumps([await status({first}), await status({second})]))
+    asyncio.run(main())
+    ''')
+    assert json.loads(lines["NATIVE"]) == [True, False]
+    assert json.loads(lines["STATUS"]) == ["200", "200"]
+
+
+@pytest.mark.parametrize("same_thread, ended", ((True, False), (False, False), (False, True)),
+                         ids=("same-thread-running", "shard-threads-running", "shard-threads-ended"))
+def test_a_server_while_another_thread_has_one(same_thread, ended):
+    # One that serves on another thread's loop keeps the native host; one whose
+    # thread has ended without closing it gives way.
+    first, second = free_port(), free_port()
+    lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
+    import threading
+    serving, end = threading.Event(), threading.Event()
+
+    async def one():
+        global earlier
+        earlier = await start(app, {first})
+        await earlier.startup()
+        serving.set()
+        while not end.is_set():
+            await asyncio.sleep(.01)
+
+    async def main():
+        async with asyncio.timeout(20):
+            server = await start(other, {second})
+        await server.startup()
+        print("NATIVE " + json.dumps(kinds(earlier, server)))
+        print("STATUS " + json.dumps([await status({second})] + ([] if {ended} else [await status({first})])))
+
+    thread = threading.Thread(target=lambda: asyncio.run(one()))
+    thread.start()
+    serving.wait(20)
+    if {ended}:
+        end.set()
+        thread.join()
+    asyncio.run(main())
+    end.set()
+    ''')
+    assert json.loads(lines["NATIVE"]) == [True, ended]
+    assert json.loads(lines["STATUS"]) == ["200"] * (1 if ended else 2)
+
+
+def test_the_native_host_is_free_again_after_a_start_that_failed():
+    lines, _ = run(SERVERS.format(same_thread=True) + f'''
+    from oldman_server.native import host
+
+    async def main():
+        opens, host.Engine.open = host.Engine.open, None
+        try:
+            await start(app, {free_port()})
+        except TypeError:
+            print("FAILED yes")
+        host.Engine.open = opens
+        print("NATIVE " + json.dumps(kinds(await start(other, {free_port()}))))
+    asyncio.run(main())
+    ''')
+    assert lines["FAILED"] == "yes" and json.loads(lines["NATIVE"]) == [True]
+
+
 def test_tcp_run_serves_on_sanics_socket():
     # The native host accepts on the socket the framework bound (shard 0 hands
     # connections to the others); it stays open while serving, so

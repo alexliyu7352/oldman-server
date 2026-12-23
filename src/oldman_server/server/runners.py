@@ -470,6 +470,7 @@ def _serve_native(
             create_server,
             native_config,
             open_engine,
+            reserve,
         )
     except ImportError as error:
         raise ServerError(
@@ -515,6 +516,7 @@ def _serve_native(
         # Unless a restarted worker has bound the path since.
         remove_unix_socket(own_unix)
 
+    reserve(loop)
     if run_async:
         return AsyncioServer(
             app=app,
