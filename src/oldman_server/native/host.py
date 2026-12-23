@@ -1396,17 +1396,22 @@ async def open_engine(app, config, *, python_cpus=()):
     else:
         # create_server(): the server listens before app startup. The adapter
         # reads the finalized app, so it is built at the first request.
+        adapter = None
         def adapter_now():
-            adapter = NativeApplication(app, max_response)
-            _engine._application_handler = adapter.entry
-            _engine._application_settles = adapter._flat
-            _engine._application_error_handler = adapter.error
+            nonlocal adapter
+            if adapter is None:
+                adapter = NativeApplication(app, max_response)
+                if adapter._flat:  # it settles its requests itself
+                    _engine._application_handler = adapter.entry
+                _engine._application_error_handler = adapter.error
             return adapter
-        def handler(native):
-            return adapter_now().entry(native)
+        async def handler(native, engine=None, request_id=0, shard=0):
+            if engine is None:  # as _call_flat: only the answer
+                return await adapter_now().entry(native)
+            await engine._serve_application(request_id, shard, native, handler)
         def error_handler(native):
             return adapter_now().error(native)
-        settles = False
+        settles = True
     def opened(engine):
         # Requests can arrive while the server starts (a worker sharing a unix
         # socket, say): the handlers reach the Engine through _engine.

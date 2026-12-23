@@ -434,7 +434,7 @@ class Engine:
         self._batch = None  # the shard's requests for the next batch (see _start)
         self._undelivered = False  # a batch ran and _deliver_batch is scheduled
         self._batch_streams = set()  # its requests that have streamed: their answers follow in the queue
-        self._inline = None  # True: the shard calls the handler directly (see _start)
+        self._inline = None  # the handler the shard calls directly (see _start)
         self._application_error_handler = application_error_handler
         self.application_connections = (application_connections
                                         if application_connections is not None else {})
@@ -479,8 +479,8 @@ class Engine:
             # thread, inside poll(), as _serve_now would; see _inline_outcome):
             # no queue, no drain. The configuration only borrows what it is
             # given, which this Engine holds while the server runs.
-            self._inline = True
-            server.set_inline(self, self._application_handler, self._decision_stats,
+            self._inline = self._application_handler
+            server.set_inline(self, self._inline, self._decision_stats,
                               self.application_connections, self._application_bytes_headers)
         if self._same_thread and self._application_settles and not self._application_handler_sync:
             # For a coroutine handler that settles its requests, the shard
@@ -864,7 +864,7 @@ class Engine:
         except BaseException as error:
             result = self._application_error(request_id, error)
         finally:
-            self._application_finished(request_id, shard, result)
+            self._application_finished(request_id, shard, result, request)
 
     def _application_error(self, request_id, error):
         """The answer for a request whose handler raised `error`; what is

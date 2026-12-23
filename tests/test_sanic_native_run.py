@@ -1137,6 +1137,41 @@ def test_create_server_with_a_host_name():
     assert json.loads(lines["RESULT"]) == ["200", "named"]
 
 
+@pytest.mark.parametrize("touchup", [True, False])
+@pytest.mark.parametrize("same_thread", [True, False])
+def test_create_server_serves_every_request(same_thread, touchup):
+    # The application's handler is made at the first request. In the
+    # same-thread mode the shard kept calling the one it had been given, which
+    # nothing held any more: the process crashed at the next request.
+    port = free_port()
+    lines, _ = run(f'''
+        import gc
+        app.config.NATIVE_SERVER = True
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        app.config.TOUCHUP = {touchup}
+
+        async def main():
+            server = await app.create_server(host="127.0.0.1", port={port},
+                                             return_asyncio_server=True)
+            await server.startup()
+            await server.before_start()
+            await server.after_start()
+            hosts = []
+            for i in range(5):
+                status, body = await exchange({port}, f"GET /json HTTP/1.1\\r\\nHost: n{{i}}\\r\\n\\r\\n".encode())
+                hosts.append(json.loads(body)["host"])
+                gc.collect()
+            print("RESULT " + json.dumps(hosts), flush=True)
+            await server.before_stop()
+            await server.close()
+            await server.after_stop()
+
+        import uvloop
+        uvloop.run(main())
+    ''')
+    assert json.loads(lines["RESULT"]) == ["n0", "n1", "n2", "n3", "n4"]
+
+
 def test_a_passed_socket_is_served_as_it_is():
     # Bound, not listening, with SO_REUSEPORT (as an application may prepare
     # it): the host listens on this socket, as the asyncio server does.
