@@ -680,7 +680,11 @@ class Engine:
     def _tunnel_lost(self, request_id):
         protocol = self._application_tunnels.pop(request_id, None)
         if protocol is not None:
-            self._application_streams.pop(request_id, None)
+            stream = self._application_streams.pop(request_id, None)
+            if stream is not None:
+                stream.unacked = 0  # a send that waits for the peer waits no more
+                if stream.waiter is not None and not stream.waiter.done():
+                    stream.waiter.set_result(None)
             protocol.connection_lost(None)
 
     def stream_file(self, request_id, shard, path, offset, length, chunk_size):

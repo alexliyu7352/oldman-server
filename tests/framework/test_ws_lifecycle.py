@@ -5,6 +5,7 @@ import asyncio
 import os
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import textwrap
@@ -178,6 +179,78 @@ async def test_a_lost_connection_ends_recv_with_connection_closed_error():
         ws.transport.abort()  # no closing handshake
         assert await until(lambda: app.ctx.events == ["ConnectionClosedError"]), app.ctx.events
         assert await until(lambda: not websocket_tasks()), websocket_tasks()
+
+
+def reset(ws):
+    """End the connection with a reset, as a client that crashed does."""
+    ws.transport.get_extra_info("socket").setsockopt(
+        socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0)
+    )
+    ws.transport.abort()
+
+
+async def test_a_reset_loses_no_message_that_came_before():
+    # More messages than the queue takes, so the server has stopped reading
+    # the connection: it learns of the reset when it writes (a ping), and the
+    # handler, which still has messages to read, is not cancelled.
+    app = OldmanServer("WsResetWhileReading")
+    app.config.WEBSOCKET_PING_INTERVAL = 0.2
+    app.ctx.received, app.ctx.events = [], []
+
+    @app.websocket("/slow")
+    async def slow(request, ws):
+        try:
+            while True:
+                app.ctx.received.append(await ws.recv())
+                await asyncio.sleep(0.01)
+        except BaseException as error:
+            app.ctx.events.append(type(error).__name__)
+            raise
+
+    async with app.async_test_client as client:
+        ws = await connect(f"ws://127.0.0.1:{client.port}/slow")
+        for index in range(100):
+            await ws.send(str(index))
+        await asyncio.sleep(0.1)
+        reset(ws)
+        assert await until(lambda: app.ctx.events), len(app.ctx.received)
+        assert await until(lambda: not websocket_tasks()), websocket_tasks()
+    assert app.ctx.received == [str(index) for index in range(100)]
+    assert app.ctx.events == ["ConnectionClosedError"]
+
+
+async def test_a_reset_ends_a_send_that_waits_for_the_peer():
+    # The handler has messages to read, but it waits in send() for a client
+    # that reads nothing: the reset ends that wait.
+    app = OldmanServer("WsResetWhileSending")
+    app.config.NATIVE_MAX_RESPONSE_SIZE = 100_000  # a message goes in pieces
+    app.ctx.events = []
+
+    @app.websocket("/flood")
+    async def flood(request, ws):
+        await ws.recv()
+        try:
+            while True:
+                app.ctx.sending = time.monotonic()
+                await ws.send(b"x" * 1_000_000)
+        except BaseException as error:
+            app.ctx.events.append(type(error).__name__)
+            raise
+
+    @app.signal("websocket.handler.exception")
+    async def failed(request, websocket, exception):
+        app.ctx.events.append(f"exception {type(exception).__name__}")
+
+    async with app.async_test_client as client:
+        ws = await connect(f"ws://127.0.0.1:{client.port}/flood", max_queue=1)
+        for message in MESSAGES:
+            await ws.send(message)
+        waits = lambda: time.monotonic() - getattr(app.ctx, "sending", time.monotonic()) > 0.3
+        assert await until(waits)
+        reset(ws)
+        assert await until(lambda: app.ctx.events)
+        assert await until(lambda: not websocket_tasks()), websocket_tasks()
+    assert app.ctx.events in (["WebsocketClosed"], ["RequestCancelled"])
 
 
 async def test_sending_after_the_peer_closed_is_not_a_handler_error():

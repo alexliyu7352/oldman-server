@@ -267,12 +267,12 @@ class _NativeTunnel:
 
     # ConnectionProtocol.send
     async def send(self, data):
-        if self.transport is None or self.closing:
-            raise RequestCancelled
         # Each piece is bounded by the host's response limit; a WebSocket frame
         # (up to WEBSOCKET_MAX_SIZE) may be larger.
         step = self.exchange.max_body
         for start in range(0, len(data), step):
+            if self.transport is None or self.closing:  # also since the last piece
+                raise RequestCancelled
             await self.engine.stream_send(self.request_id, self.shard, STREAM_DATA,
                                       bytes(data[start:start + step]))
 

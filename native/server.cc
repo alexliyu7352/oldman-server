@@ -1903,7 +1903,8 @@ public:
     // the request buffer already holds) go to Python as application_data events
     // until EOF ("end"); Python pauses and resumes that reading. Without
     // timeouts, as the asyncio server's WebSocket connections. The connection closes after
-    // the tunnel, which Python is told of with "lost".
+    // the tunnel, which Python is told of with "lost" (and no terminal event:
+    // the handler may have messages left to read).
     asio::awaitable<void> stream_application(AppConnection& connection, Decision& start, uint64_t root,
                                              const std::string& method, bool head_request, bool http11,
                                              bool& close, std::string& output, bool& retired) {
@@ -2108,7 +2109,7 @@ public:
         counts.response_bytes += sent;
         if (failed) {
             close = true;
-            retired = false;
+            retired = tunnel;  // told with "lost", which leaves its handler to the WebSocket
             co_return;
         }
         if (send_body && framing == Framing::chunked) output.append("0\r\n\r\n");
