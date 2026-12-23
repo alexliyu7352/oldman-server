@@ -19,7 +19,7 @@ Paired against stock Sanic 25.12.1 on the same machine and the same server CPUs,
 | 4 workers (4 cores), echo a 1 KiB body | 224,168 | 86,610 | 2.59 |
 | 4 workers (4 cores), handler waits a 1 ms timer | 188,573 | 105,785 | 1.78 |
 
-Against other Python frameworks (the apps and routes of web-frameworks-benchmark, driven by wrk, ranked by CPU per request with the server's 2 CPUs saturated): oldman-server takes 13.6 µs, first among the frameworks, ahead of wred 14.1, oxapy 15.9, stock Sanic 29.2 and FastAPI 67.9. A bare function served without the framework takes 9.12 µs, also first (weft-wsgi 9.94, fastpysgi 10.14).
+Against other Python frameworks (the apps and routes of web-frameworks-benchmark, driven by wrk, ranked by CPU per request with the server's 2 CPUs saturated): oldman-server 0.1.0 takes 13.6 µs, first among the frameworks, ahead of wred 0.13 (14.1), oxapy 0.11.5 (15.9), stock Sanic (29.2) and FastAPI (67.9). A bare function served without the framework takes 9.12 µs, also first (weft 0.1.1: 9.94, fastpysgi 0.6: 10.14).
 
 CPU per request, latency, io_uring, static files, the changes by stage and how to reproduce them are in [Benchmarks](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/benchmarks.md).
 

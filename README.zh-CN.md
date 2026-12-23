@@ -19,7 +19,7 @@
 | 4 个 worker（4 核），回显 1 KiB 请求体 | 224,168 | 86,610 | 2.59 |
 | 4 个 worker（4 核），handler 等 1 ms 计时器 | 188,573 | 105,785 | 1.78 |
 
-与其他 Python 框架（web-frameworks-benchmark 的应用与路由，wrk，按服务端 2 个 CPU 满载时的每请求 CPU）：本项目 13.6 µs，在框架里排第一，wred 14.1、oxapy 15.9、原版 Sanic 29.2、FastAPI 67.9；不经框架的裸函数 9.12 µs，也排第一（weft-wsgi 9.94、fastpysgi 10.14）。
+与其他 Python 框架（web-frameworks-benchmark 的应用与路由，wrk，按服务端 2 个 CPU 满载时的每请求 CPU）：本项目 0.1.0 为 13.6 µs，在框架里排第一，wred 0.13 为 14.1、oxapy 0.11.5 为 15.9、原版 Sanic 29.2、FastAPI 67.9；不经框架的裸函数 9.12 µs，也排第一（weft 0.1.1 为 9.94、fastpysgi 0.6 为 10.14）。
 
 每请求 CPU、延迟、io_uring、静态文件、各阶段的变化与复现方法见[性能对照](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md)。
 
