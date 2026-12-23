@@ -438,40 +438,11 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
         raise errors[0]
 
 
-def _native_unavailable(loop) -> str | None:
-    """Why this process's native host cannot serve another server, or None."""
-    host = sys.modules.get("oldman_server.native.host")
-    if host is not None and host.serving(loop):
-        # A secondary app's server (OldmanServer._start_servers), say.
-        return "NATIVE_SERVER serves one server per process"
-    engine = sys.modules.get("oldman_server.native.engine")
-    if engine is not None and not engine.startable():
-        return (
-            "NATIVE_SERVER cannot start in a process forked after it started "
-            "(use the spawn start method)"
-        )
-    return None
-
-
-def _serve_native(
-    host, port, app, sock, unix, bound_unix, backlog, loop,
-    register_sys_signals, run_multiple, run_async,
-):
-    """HTTP/1.1 through the native host when NATIVE_SERVER is set.
-
-    Same lifecycle as _serve_http_1: startup, init and shutdown events, system
-    signals and app.stop(); only the listener and connection handling differ.
-    With run_async, an AsyncioServer whose server is the native one.
-    bound_unix: the unix socket path this process bound, removed at exit (a
-    socket the main process passed in stays its own).
-    """
+def _claim_native(loop):
+    """This process's native host for a server on `loop`: its Claim and None,
+    or None and why the server cannot have it."""
     try:
-        from oldman_server.native.host import (
-            create_server,
-            native_config,
-            open_engine,
-            reserve,
-        )
+        from oldman_server.native import engine, host
     except ImportError as error:
         raise ServerError(
             "NATIVE_SERVER requires the native host extension "
@@ -480,6 +451,35 @@ def _serve_native(
             "(glibc 2.28 or later); from a source tree, build it with "
             "scripts/build.sh"
         ) from error
+    if not engine.startable():
+        return None, (
+            "NATIVE_SERVER cannot start in a process forked after it started "
+            "(use the spawn start method)"
+        )
+    if claim := host.claim(loop):
+        return claim, None
+    # The server of another address or app (OldmanServer._start_servers), say.
+    return None, "NATIVE_SERVER serves one server per process"
+
+
+def _serve_native(
+    host, port, app, sock, unix, bound_unix, backlog, loop,
+    register_sys_signals, run_multiple, run_async, claim,
+):
+    """HTTP/1.1 through the native host when NATIVE_SERVER is set.
+
+    Same lifecycle as _serve_http_1: startup, init and shutdown events, system
+    signals and app.stop(); only the listener and connection handling differ.
+    With run_async, an AsyncioServer whose server is the native one.
+    bound_unix: the unix socket path this process bound, removed at exit (a
+    socket the main process passed in stays its own). claim: _claim_native's.
+    """
+    from oldman_server.native.host import (
+        create_server,
+        native_config,
+        open_engine,
+    )
+
     # The native host accepts on the framework's socket (TCP or unix), which stays
     # open while serving and closes with the server, as asyncio's does; like
     # asyncio's create_server, it is put in the listening state first. Its
@@ -516,12 +516,11 @@ def _serve_native(
         # Unless a restarted worker has bound the path since.
         remove_unix_socket(own_unix)
 
-    reserve(loop)
     if run_async:
         return AsyncioServer(
             app=app,
             loop=loop,
-            serve_coro=create_server(app, config, sockets),
+            serve_coro=create_server(app, config, sockets, claim),
             connections=set(),
         )
     pid = os.getpid()
@@ -571,6 +570,7 @@ def _serve_native(
             if not engine.closed:
                 # The loop could not complete the close: stop the server anyway.
                 engine.abandon()
+            claim.release()
             close_sockets()
         app.shutdown_tasks(graceful)
         try:
@@ -613,24 +613,31 @@ def _serve_http_1(
     # Each worker process of the worker manager (run_multiple) serves
     # through its own native host, on the CPUs the main process gave it.
     if native_server(app.config):
-        if unavailable := _native_unavailable(loop):
+        claim, unavailable = _claim_native(loop)
+        if unavailable:
             server_logger.warning(
                 f"{unavailable}; this one uses the asyncio server"
             )
         else:
             bound_unix = None
-            if unix and sock is None:
-                # Bound as for the asyncio server (temporary name, mode,
-                # rename); the native host accepts on it. Worker processes
-                # get the main process's socket instead (configure_socket).
-                sock = bind_unix_socket(
-                    unix, mode=unix_socket_mode(app.config), backlog=backlog
+            server = None
+            try:
+                if unix and sock is None:
+                    # Bound as for the asyncio server (temporary name, mode,
+                    # rename); the native host accepts on it. Worker processes
+                    # get the main process's socket instead (configure_socket).
+                    sock = bind_unix_socket(
+                        unix, mode=unix_socket_mode(app.config), backlog=backlog
+                    )
+                    bound_unix = unix
+                server = _serve_native(
+                    host, port, app, sock, unix, bound_unix, backlog, loop,
+                    register_sys_signals, run_multiple, run_async, claim,
                 )
-                bound_unix = unix
-            return _serve_native(
-                host, port, app, sock, unix, bound_unix, backlog, loop,
-                register_sys_signals, run_multiple, run_async,
-            )
+                return server
+            finally:
+                if server is None:  # else it starts when it is awaited
+                    claim.release()
     protocol_kwargs = _build_protocol_kwargs(protocol, app.config)
     server = partial(
         protocol,

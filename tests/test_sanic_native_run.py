@@ -852,7 +852,8 @@ TWO = textwrap.dedent('''
         return last
 
     def drive():
-        print("ANSWERS " + get(first) + " " + get(second), flush=True)
+        # Twice: one that is about to be closed can still answer.
+        print("ANSWERS " + " ".join(get(port) for port in (first, second, first, second)), flush=True)
 
     if __name__ == "__main__":
         threading.Thread(target=drive, daemon=True).start()
@@ -882,7 +883,8 @@ def test_two_addresses_both_answer(tmp_path, apps, workers):
     finally:  # how it stops is not what this looks at
         os.killpg(process.pid, signal.SIGKILL)
         process.communicate()
-    assert output[-1:] == [f"ANSWERS main {'main' if apps == 'one' else 'other'}\n"], "".join(output)
+    both = f"main {'main' if apps == 'one' else 'other'}"
+    assert output[-1:] == [f"ANSWERS {both} {both}\n"], "".join(output)
 
 
 SERVERS = """
@@ -929,7 +931,8 @@ def test_servers_that_start_at_once(same_thread):
                          ids=("same-thread-running", "shard-threads-running", "shard-threads-ended"))
 def test_a_server_while_another_thread_has_one(same_thread, ended):
     # One that serves on another thread's loop keeps the native host; one whose
-    # thread has ended without closing it gives way.
+    # thread has ended without closing it gives way (not in same-thread mode,
+    # where nothing but that thread can close it).
     first, second = free_port(), free_port()
     lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
     import threading
@@ -963,21 +966,116 @@ def test_a_server_while_another_thread_has_one(same_thread, ended):
     assert json.loads(lines["STATUS"]) == ["200"] * (1 if ended else 2)
 
 
-def test_the_native_host_is_free_again_after_a_start_that_failed():
-    lines, _ = run(SERVERS.format(same_thread=True) + f'''
-    from oldman_server.native import host
+@pytest.mark.parametrize("same_thread", (True, False), ids=("same-thread", "shard-threads"))
+def test_servers_that_start_at_once_on_two_threads(same_thread):
+    first, second = free_port(), free_port()
+    lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
+    import threading
+    together, servers = threading.Barrier(2), {{}}
 
-    async def main():
+    async def one(app, port):
+        together.wait(20)
+        async with asyncio.timeout(20):
+            server = servers[port] = await start(app, port)
+        await server.startup()
+        await asyncio.to_thread(together.wait, 20)
+        answer = await status(port)
+        await asyncio.to_thread(together.wait, 20)
+        servers[port] = [*kinds(server), answer]
+        server.close()
+        await server.wait_closed()
+
+    threads = [threading.Thread(target=lambda a=a, p=p: asyncio.run(one(a, p)))
+               for a, p in ((app, {first}), (other, {second}))]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    print("SERVERS " + json.dumps(sorted(servers.values())))
+    ''')
+    assert json.loads(lines["SERVERS"]) == [[False, "200"], [True, "200"]]
+
+
+# What each leaves the native host to: the next server has it.
+GIVEN_UP = {
+    "its Engine does not open": """
+        from oldman_server.native import host
         opens, host.Engine.open = host.Engine.open, None
         try:
-            await start(app, {free_port()})
+            await start(app, port)
         except TypeError:
-            print("FAILED yes")
+            print("GAVE up")
         host.Engine.open = opens
+    """,
+    "its address is taken": """
+        import socket
+        with socket.create_server(("127.0.0.1", port)):
+            try:
+                await start(app, port)
+            except OSError:
+                print("GAVE up")
+    """,
+    "it is not awaited": """
+        from oldman_server.server.runners import serve
+        server = serve("127.0.0.1", port, app, run_async=True, loop=asyncio.get_running_loop())
+        during = await start(OldmanServer("during", configure_logging=False), 0)
+        print("DURING", *kinds(during))
+        during.close()
+        await during.wait_closed()
+        server.serve_coro.close()
+        del server
+        print("GAVE up")
+    """,
+}
+
+
+@pytest.mark.parametrize("how", GIVEN_UP)
+def test_the_native_host_is_free_again_after_a_start_given_up(how):
+    lines, _ = run(SERVERS.format(same_thread=True) + f'''
+    async def main(port={free_port()}):
+{textwrap.indent(textwrap.dedent(GIVEN_UP[how]), " " * 8)}
         print("NATIVE " + json.dumps(kinds(await start(other, {free_port()}))))
     asyncio.run(main())
     ''')
-    assert lines["FAILED"] == "yes" and json.loads(lines["NATIVE"]) == [True]
+    assert lines["GAVE"] == "up" and json.loads(lines["NATIVE"]) == [True]
+
+
+@pytest.mark.parametrize("step", ("_startup", "_server_event"))
+def test_the_native_host_is_free_again_after_a_run_that_failed(step):
+    # On the same loop, which the failed app.run() leaves open.
+    lines, _ = run(SERVERS.format(same_thread=True) + f'''
+    async def fails(self, *args, **kwargs):
+        raise ValueError("fails")
+    setattr(type(app), "{step}", fails)
+    try:
+        app.run(host="127.0.0.1", port={free_port()}, single_process=True)
+    except ValueError:
+        print("GAVE up")
+
+    async def main():
+        print("NATIVE " + json.dumps(kinds(await start(other, {free_port()}))))
+    asyncio.get_event_loop().run_until_complete(main())
+    ''')
+    assert lines["GAVE"] == "up" and json.loads(lines["NATIVE"]) == [True]
+
+
+def test_a_child_forked_while_a_server_starts_has_the_native_host():
+    # What has it is a server of the parent.
+    lines, _ = run(SERVERS.format(same_thread=True) + f'''
+    @app.before_server_start
+    async def forks(app):
+        pid = os.fork()
+        if pid == 0:
+            asyncio._set_running_loop(None)
+            async def main():
+                print("NATIVE " + json.dumps(kinds(await start(other, {free_port()}))), flush=True)
+            asyncio.new_event_loop().run_until_complete(main())
+            os._exit(0)
+        os.waitpid(pid, 0)
+        app.stop()
+    app.run(host="127.0.0.1", port={free_port()}, single_process=True)
+    ''')
+    assert json.loads(lines["NATIVE"]) == [True]
 
 
 def test_tcp_run_serves_on_sanics_socket():
@@ -1021,10 +1119,10 @@ def test_a_child_forked_after_the_native_host_started_uses_asyncio():
         app.config.NATIVE_SERVER = True
         request, response = app.test_client.get("/json")
         from oldman_server.native import engine
-        from oldman_server.server.runners import _native_unavailable
+        from oldman_server.server.runners import _claim_native
         pid = os.fork()
         if pid == 0:
-            print("CHILD " + json.dumps([engine.startable(), _native_unavailable(None)]), flush=True)
+            print("CHILD " + json.dumps([engine.startable(), _claim_native(None)[1]]), flush=True)
             os._exit(0)
         os.waitpid(pid, 0)
         print("PARENT " + json.dumps([response.status, engine.startable()]), flush=True)

@@ -6,8 +6,11 @@ import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import replace
 import gc
+import os
 import socket
 import sys
+import threading
+import weakref
 from inspect import isawaitable
 from time import perf_counter
 from types import CoroutineType
@@ -1348,31 +1351,48 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
                   **({} if backend is None else {"reactor_backend": str(backend)}))
 
 
-_reserved = None  # the event loop of the server whose Engine is still to open
+_claiming = threading.Lock()
+_claimed = None  # a weak reference to the Claim that holds
 
 
-def reserve(loop):
-    """The native host is for the server that starts on `loop`, until its
-    Engine is open or failed to: others may start meanwhile (in its startup
-    steps, say)."""
-    global _reserved
-    _reserved = loop
+class Claim:
+    """One server has the native host, from its decision to use it until
+    release(), whatever starts meanwhile: in its startup steps, or on another
+    thread. A claim nothing refers to any more is released too (that of a
+    server that was never awaited)."""
+    __slots__ = ("__weakref__",)
+
+    def release(self):
+        global _claimed
+        with _claiming:
+            if _claimed is not None and _claimed() is self:
+                _claimed = None
 
 
-def release(loop):
-    """The server that starts on `loop` has its Engine, or needs none any more."""
-    global _reserved
-    if _reserved is loop:
-        _reserved = None
+def claim(loop):
+    """The Claim of a server that is to start on `loop`; None while another has
+    the native host: it has claimed it, or serves on `loop` or on a loop that
+    runs (another thread's). One that serves on a loop that was left gives way
+    (see open_engine; not in same-thread mode, where only the thread it served
+    on can close it)."""
+    global _claimed
+    with _claiming:
+        if (_claimed is not None and _claimed() is not None
+                or _engine is not None and not _engine.closed
+                and (_engine._loop is loop or _engine._loop.is_running())):
+            return None
+        mine = Claim()
+        _claimed = weakref.ref(mine)
+        return mine
 
 
-def serving(loop):
-    """Whether another server has the native host: it serves, or is about to,
-    on `loop` or on one that runs (another thread's). One whose loop was left
-    without closing it gives way (see open_engine)."""
-    return (_reserved is not None and _reserved.is_running()  # else its start was left
-            or _engine is not None and not _engine.closed
-            and (_engine._loop is loop or _engine._loop.is_running()))
+def _after_fork_in_child():
+    # The claim is the parent's, and so may be a hold on the lock.
+    global _claiming, _claimed
+    _claiming, _claimed = threading.Lock(), None
+
+
+os.register_at_fork(after_in_child=_after_fork_in_child)
 
 
 # CPython's own first collector threshold (3.12; 3.13 and 3.14): a process
@@ -1398,13 +1418,6 @@ async def open_engine(app, config, *, python_cpus=()):
     """Start the native host for `app` after its startup and before
     listeners: lifecycle events stay with the caller. Returns the Engine.
     With python_cpus, this thread runs there from before the server serves."""
-    try:
-        return await _open_engine(app, config, python_cpus)
-    finally:
-        release(asyncio.get_running_loop())
-
-
-async def _open_engine(app, config, python_cpus):
     if config.server is None or not config.server.application_dispatch_all:
         raise ValueError("the native host requires application_dispatch_all")
     if not config.server.framework_errors:
@@ -1547,16 +1560,18 @@ class NativeServer:
             self._forever = None
 
 
-async def create_server(app, config, sockets=()):
+async def create_server(app, config, sockets, claim):
     """The serving half of app.create_server(): a NativeServer for AsyncioServer.
     sockets (the one config's listen_fd refers to, and this process's own
-    NATIVE_WORKER_LISTEN socket) close with it."""
+    NATIVE_WORKER_LISTEN socket) close with it. The claim is for its start."""
     try:
         return NativeServer(app, await open_engine(app, config), sockets)
     except BaseException:
         for sock in sockets:
             sock.close()
         raise
+    finally:
+        claim.release()
 
 
 async def _cancel_tasks(app, owner):
@@ -1570,7 +1585,11 @@ async def _cancel_tasks(app, owner):
 
 @asynccontextmanager
 async def serve(app, config):
-    """Own the native runtime and the application's listeners, including failure cleanup."""
+    """Own the native runtime and the application's listeners, including failure cleanup.
+
+    It serves through the native host whatever has it: a server that does is
+    stopped (see open_engine), where app.run() and app.create_server() would
+    take the asyncio server."""
     if not isinstance(app, OldmanServer):
         raise TypeError("the native host serves an OldmanServer application")
     if app.state.is_started or app.state.native_loop is not None:
@@ -1578,7 +1597,7 @@ async def serve(app, config):
     if config.server is None or not config.server.application_dispatch_all:
         raise ValueError("the native host requires application_dispatch_all")
     app.state.native_loop = asyncio.get_running_loop()
-    reserve(app.state.native_loop)
+    starting = claim(app.state.native_loop)
     info = ApplicationServerInfo(settings={"host": "0.0.0.0", "port": config.server.http_port, "version": 1})
     app.state.server_info.append(info)
     engine, initialized, started, errors = None, False, False, []
@@ -1587,6 +1606,8 @@ async def serve(app, config):
         initialized = True
         await app._server_event("init", "before")
         engine = await open_engine(app, config)
+        if starting:
+            starting.release()
         info.stage = ServerStage.SERVING
         app.set_serving(True)
         started = True
@@ -1617,7 +1638,8 @@ async def serve(app, config):
                     errors.append(error)
             info.stage = ServerStage.STOPPED
             app.set_serving(False)
-            release(app.state.native_loop)
+            if starting:
+                starting.release()
             app.state.native_loop = None
             app.state.server_info.remove(info)
         closing = app.loop.create_task(cleanup())
