@@ -1,3 +1,4 @@
+#include "http1.hh"
 #include "runtime.hh"
 #include "multipart.hh"
 #include <pybind11/pybind11.h>
@@ -40,6 +41,13 @@ struct ApplicationRequest {
           connection(event.connection), sequence(event.sequence), unix_socket(event.unix_socket) {
         if (event.parameter.starts_with("error:")) error = event.parameter.substr(6);
     }
+    ApplicationRequest(uint64_t request_id, unsigned request_shard, const std::string& request_method,
+                       probe::ApplicationInput&& input, std::string&& content)
+        : method(request_method), target(std::move(input.target)), headers(std::move(input.headers)),
+          body(std::move(content)), http_version(std::move(input.http_version)),
+          client(std::move(input.client)), server(std::move(input.server)),
+          id(request_id), shard(request_shard), connection(input.connection), sequence(input.sequence),
+          unix_socket(input.unix_socket) {}
 
     ApplicationRequest(py::handle method_value, py::handle target_value,
                        py::handle header_values, py::handle body_value) {
@@ -199,6 +207,7 @@ struct ApplicationRequest {
 // pybind11's type lookups, instance registry and call dispatcher.
 struct RequestObject {
     PyObject_HEAD
+    probe::BatchSlot* slot;  // where to answer while its connection waits for the batch
     ApplicationRequest value;
 };
 
@@ -229,6 +238,7 @@ template <class... Args>
 py::object make_request(Args&&... args) {
     auto* self = PyObject_New(RequestObject, request_type);
     if (!self) throw py::error_already_set();
+    self->slot = nullptr;
     try {
         new (&self->value) ApplicationRequest(std::forward<Args>(args)...);
     } catch (...) {
@@ -241,6 +251,7 @@ py::object make_request(Args&&... args) {
 
 void request_dealloc(PyObject* self) {
     auto* type = Py_TYPE(self);
+    if (auto* slot = reinterpret_cast<RequestObject*>(self)->slot) slot->holder = nullptr;
     reinterpret_cast<RequestObject*>(self)->value.~ApplicationRequest();
     type->tp_free(self);
     Py_DECREF(type);
@@ -379,7 +390,7 @@ struct SanicTypes {
     PyObject* current = nullptr;  // Request._current
     PyObject* empty = nullptr;
     PyObject* minus_one = nullptr;
-    PyObject *zero = nullptr, *one = nullptr, *two = nullptr;
+    PyObject *zero = nullptr, *one = nullptr, *two = nullptr, *status_ok = nullptr;
     PyTypeObject* http_response = nullptr;  // HTTPResponse
     PyTypeObject* json_response = nullptr;  // JSONResponse (its body is a property)
     PyObject* stage_idle = nullptr;  // Stage.IDLE
@@ -457,6 +468,7 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.zero = py::int_(0).release().ptr();
     sanic.one = py::int_(1).release().ptr();
     sanic.two = py::int_(2).release().ptr();
+    sanic.status_ok = py::int_(200).release().ptr();
     sanic.http_response = reinterpret_cast<PyTypeObject*>(keep(http_response));
     sanic.json_response = reinterpret_cast<PyTypeObject*>(keep(json_response));
     sanic.stage_idle = keep(stage_idle);
@@ -629,9 +641,92 @@ void set_application_state(py::handle engine, py::handle tasks, py::handle inbou
     set(application.call_soon, call_soon);
 }
 
-// Engine._application_finished(id, shard, (status, body, headers)) for the
-// Engine in `application`; -1 with an exception set on failure.
-int settle(PyObject* id, PyObject* shard, PyObject* status, PyObject* body, PyObject* headers) {
+bool checked_http_response_fields(PyObject* status, PyObject* body, PyObject* headers,
+                                  size_t max_response_bytes, probe::RequestDecision& decision,
+                                  bool bytes_headers, bool no_body_statuses, bool upgrade);
+
+// The encoded header lines of a response's headers tuple, for the tuples
+// _sent_content_type keeps (one per content type): checked and encoded once.
+// nullptr when they are not valid or frame the response.
+const std::string* prepared_lines(PyObject* headers) {
+    static std::unordered_map<PyObject*, std::unique_ptr<std::string>> known;  // each key held
+    if (auto found = known.find(headers); found != known.end()) return found->second.get();
+    if (known.size() >= 1024) return nullptr;
+    probe::RequestDecision decision{};
+    std::unique_ptr<std::string> lines;
+    if (checked_http_response_fields(sanic.status_ok, sanic.empty, headers, 0, decision, true, true, false)) {
+        lines = std::make_unique<std::string>();
+        for (const auto& [name, value] : decision.headers) {
+            if (probe::http1::iequals(name, "connection") || probe::http1::iequals(name, "content-length") ||
+                probe::http1::iequals(name, "transfer-encoding"))
+                continue;
+            lines->append(name).append(": ").append(value).append("\r\n");
+        }
+    }
+    return known.emplace(Py_NewRef(headers), std::move(lines)).first->second.get();
+}
+
+// Whether a request's connection waits for the batch, and an answer with this
+// body goes there: a large one is written from its own buffer.
+bool answers_slot(const probe::BatchSlot* slot, PyObject* body) {
+    return slot && slot->state == probe::BatchSlot::running && PyBytes_CheckExact(body)
+           && PyBytes_GET_SIZE(body) < 16384;
+}
+
+// Answers a request whose connection waits for the batch, in its slot; false
+// when it does not, or the answer is not valid (it goes through the queue).
+bool answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers) {
+    if (!answers_slot(slot, body)) return false;
+    probe::RequestDecision decision{};
+    try {
+        if (!checked_http_response_fields(status, body, headers, slot->config->max_response_bytes, decision,
+                                          slot->config->inline_bytes_headers,
+                                          slot->config->application_dispatch_all, false))
+            return false;
+    } catch (...) {
+        PyErr_Clear();  // raised again where the queue checks it
+        return false;
+    }
+    slot->code = decision.code;
+    slot->body = std::move(decision.body);
+    slot->headers = std::move(decision.headers);
+    slot->lines = nullptr;
+    slot->state = probe::BatchSlot::answered;
+    return true;
+}
+
+// The same for request_sanic_finish, which has checked the status and the
+// body, with the headers of a content type _sent_content_type keeps.
+bool answer_slot_prepared(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers) {
+    if (!answers_slot(slot, body)) return false;
+    const std::string* lines = nullptr;
+    try {
+        lines = prepared_lines(headers);
+    } catch (...) {
+        PyErr_Clear();
+    }
+    const long code = PyLong_AsLong(status);
+    if (!lines || code > 599) return false;
+    slot->code = static_cast<int>(code);
+    slot->body.assign(PyBytes_AS_STRING(body), static_cast<size_t>(PyBytes_GET_SIZE(body)));
+    slot->lines = lines;
+    slot->state = probe::BatchSlot::answered;
+    return true;
+}
+
+// request.answer((status, body, headers)): answer_slot, for
+// Engine._application_finished.
+PyObject* request_answer(PyObject* self, PyObject* result) {
+    if (!PyTuple_CheckExact(result) || PyTuple_GET_SIZE(result) != 3) Py_RETURN_FALSE;
+    return PyBool_FromLong(answer_slot(reinterpret_cast<RequestObject*>(self)->slot, PyTuple_GET_ITEM(result, 0),
+                                       PyTuple_GET_ITEM(result, 1), PyTuple_GET_ITEM(result, 2)));
+}
+
+// Engine._application_finished(id, shard, (status, body, headers), request)
+// for the Engine in `application`; -1 with an exception set on failure. kept:
+// the headers are a tuple _sent_content_type keeps.
+int settle(probe::BatchSlot* slot, PyObject* id, PyObject* shard, PyObject* status, PyObject* body,
+           PyObject* headers, bool kept) {
     auto discard_key = [&](PyObject* dict) {
         if (!PyDict_GET_SIZE(dict)) return 0;
         if (PyDict_GetItemWithError(dict, id)) return PyDict_DelItem(dict, id);
@@ -643,7 +738,8 @@ int settle(PyObject* id, PyObject* shard, PyObject* status, PyObject* body, PyOb
         return -1;
     const int answered = discard(application.terminal);  // already answered natively
     if (answered < 0) return -1;
-    if (!answered) {
+    if (!answered && !(kept && answer_slot_prepared(slot, status, body, headers))
+            && !answer_slot(slot, status, body, headers)) {
         PyObject* item = PyTuple_Pack(5, id, shard, status, body, headers);
         if (!item) return -1;
         const int appended = PyList_Append(application.returns, item);
@@ -732,10 +828,11 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     if (overflow || code < 200 || code == 204 || code == 304) return Py_NewRef(declined);
     // _sent_content_type(response.content_type): (the response's headers, the sent pair).
     py::object entry;
+    bool kept = false;
     if (PyUnicode_CheckExact(content_type.ptr())) {
         PyObject* cached = PyDict_GetItemWithError(sanic.sent_types, content_type.ptr());
         if (!cached && PyErr_Occurred()) return nullptr;
-        if (cached) entry = py::reinterpret_borrow<py::object>(cached);
+        if (cached) entry = py::reinterpret_borrow<py::object>(cached), kept = true;
     }
     if (!entry) {
         entry = py::reinterpret_steal<py::object>(PyObject_CallOneArg(sanic.sent_content_type, content_type.ptr()));
@@ -769,13 +866,15 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     auto id = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLongLong(r.id));
     auto shard = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLong(r.shard));
     if (!id || !shard
-            || settle(id.ptr(), shard.ptr(), status.ptr(), body.ptr(), PyTuple_GET_ITEM(result, 2)) < 0)
+            || settle(reinterpret_cast<RequestObject*>(self)->slot, id.ptr(), shard.ptr(), status.ptr(), body.ptr(),
+                      PyTuple_GET_ITEM(result, 2), kept) < 0)
         return nullptr;
     if (nargs == 5 && args[4] != Py_None && PyContextVar_Reset(sanic.current, args[4]) < 0) return nullptr;
     return Py_NewRef(sanic.two);
 }
 
 PyMethodDef request_methods[] = {
+    {"answer", request_answer, METH_O, nullptr},
     {"sanic_finish", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_finish)),
      METH_FASTCALL, nullptr},
     {"sanic_prepare", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_prepare)),
@@ -859,8 +958,7 @@ bool copy_latin1(PyObject* value, std::string& out) {
 // branch still holds its empty 500. upgrade: a 101 may start a tunnel.
 bool checked_http_response_fields(PyObject* status, PyObject* body, PyObject* headers,
                                   size_t max_response_bytes, probe::RequestDecision& decision,
-                                  bool bytes_headers = false, bool no_body_statuses = false,
-                                  bool upgrade = false) {
+                                  bool bytes_headers, bool no_body_statuses, bool upgrade) {
     if (!PyLong_CheckExact(status) || !PyBytes_CheckExact(body) || !PyTuple_CheckExact(headers))
         return false;
     int overflow = 0;
@@ -1006,7 +1104,7 @@ int inline_call(const probe::ServerConfig& config, probe::RequestEvent& event,
                      checked_http_response_fields(PyTuple_GET_ITEM(answer, 0), PyTuple_GET_ITEM(answer, 1),
                                                   PyTuple_GET_ITEM(answer, 2), config.max_response_bytes,
                                                   decision, config.inline_bytes_headers,
-                                                  config.application_dispatch_all);
+                                                  config.application_dispatch_all, false);
         if (valid && size == 5) {
             auto* kind = PyTuple_GET_ITEM(answer, 3);
             auto* value = PyTuple_GET_ITEM(answer, 4);
@@ -1031,6 +1129,133 @@ int inline_call(const probe::ServerConfig& config, probe::RequestEvent& event,
     return 1;
 }
 
+// Runs `f` when the scope ends.
+template <typename F>
+struct Defer {
+    F f;
+    ~Defer() { f(); }
+};
+template <typename F>
+Defer(F) -> Defer<F>;
+
+// The requests an Engine's shard has handed over for Python's next batch
+// (ServerConfig::batch_take). Used only with the GIL held, by the thread that
+// polls the shard.
+struct Batch {
+    std::vector<PyObject*> requests, running;
+    ~Batch() {
+        for (auto* request : requests) Py_DECREF(request);
+    }
+    // The Engine is closing: each request is answered 503, as a queued one.
+    void refuse() {
+        for (auto* request : requests) {
+            if (auto* slot = reinterpret_cast<RequestObject*>(request)->slot) slot->state = probe::BatchSlot::refused;
+            Py_DECREF(request);
+        }
+        requests.clear();
+    }
+    void run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
+             size_t limit);
+};
+
+bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, const std::string& method,
+                probe::ApplicationInput& input, std::string& body, probe::BatchSlot& slot) {
+    if (!PyGILState_Check()) return false;  // the poller waits in a stop: the queue takes it
+    auto& requests = static_cast<Batch*>(config.batch)->requests;
+    const auto before = requests.size();
+    try {
+        requests.push_back(nullptr);
+        auto* registry = static_cast<PyObject*>(config.inline_connections);
+        // As drain_requests_owned: a connection's first request registers it.
+        if (registry && input.sequence == 1 && input.connection) {
+            auto key = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLongLong(input.connection));
+            if (!key || PyDict_SetItem(registry, key.ptr(), Py_None) < 0) throw py::error_already_set();
+        }
+        auto* request = make_request(id, shard, method, std::move(input), std::move(body)).release().ptr();
+        auto* object = reinterpret_cast<RequestObject*>(request);
+        object->slot = &slot;
+        slot.holder = &object->slot;
+        requests.back() = request;
+        return true;
+    } catch (py::error_already_set& error) {
+        error.discard_as_unraisable("the native host's request for Python");
+    } catch (...) {
+    }
+    requests.resize(before);
+    return false;
+}
+
+// Starts a Task for each request of the batch, as Engine._take_requests does
+// for a queued one: handler(request, engine, id, shard) is its coroutine, run
+// at once up to its first suspension. The requests past `limit` wait for the
+// next batch, as do those left when an exception that is not an Exception ends
+// the loop as it would there.
+void Batch::run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
+                size_t limit) {
+    running.swap(requests);
+    static PyObject* const keywords = PyTuple_Pack(2, PyUnicode_InternFromString("loop"),
+                                                   PyUnicode_InternFromString("eager_start"));
+    static PyObject* const done_name = PyUnicode_InternFromString("done");
+    static PyObject* const started_name = PyUnicode_InternFromString("python_application_started");
+    size_t next = 0;
+    long started = 0;
+    Defer rest{[&]() noexcept {
+        // (None were taken meanwhile: the shard is not polled here.)
+        running.erase(running.begin(), running.begin() + static_cast<std::ptrdiff_t>(next));
+        requests.swap(running);
+    }};
+    auto add_started = [&] {
+        if (!started) return;
+        PyObject* value = PyDict_GetItemWithError(stats.ptr(), started_name);
+        if (!value) throw py::error_already_set();
+        auto more = py::reinterpret_steal<py::object>(PyLong_FromLong(started));
+        auto sum = py::reinterpret_steal<py::object>(more ? PyNumber_Add(value, more.ptr()) : nullptr);
+        if (!sum || PyDict_SetItem(stats.ptr(), started_name, sum.ptr()) < 0) throw py::error_already_set();
+        started = 0;
+    };
+    while (next < std::min(running.size(), limit)) {
+        auto request = py::reinterpret_steal<py::object>(running[next++]);
+        auto* object = reinterpret_cast<RequestObject*>(request.ptr());
+        // A stop has refused it: Python never sees it.
+        if (!object->slot || object->slot->state != probe::BatchSlot::taken) continue;
+        auto id = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLongLong(object->value.id));
+        auto shard = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLong(object->value.shard));
+        if (!id || !shard) {
+            object->slot->state = probe::BatchSlot::refused;
+            throw py::error_already_set();
+        }
+        object->slot->state = probe::BatchSlot::running;
+        PyObject* call[] = {nullptr, request.ptr(), engine.ptr(), id.ptr(), shard.ptr()};
+        auto coroutine = py::reinterpret_steal<py::object>(
+            PyObject_Vectorcall(handler.ptr(), call + 1, 4 | PY_VECTORCALL_ARGUMENTS_OFFSET, nullptr));
+        py::object task;
+        if (coroutine) {
+            PyObject* make[] = {nullptr, coroutine.ptr(), loop.ptr(), Py_True};
+            task = py::reinterpret_steal<py::object>(
+                PyObject_Vectorcall(task_type.ptr(), make + 1, 1 | PY_VECTORCALL_ARGUMENTS_OFFSET, keywords));
+        }
+        if (task) {
+            ++started;
+            // Answered: its coroutine ends without another suspension.
+            if (object->slot && object->slot->state == probe::BatchSlot::answered) continue;
+            auto done = py::reinterpret_steal<py::object>(PyObject_CallMethodNoArgs(task.ptr(), done_name));
+            if (!done) throw py::error_already_set();
+            if (done.ptr() != Py_True) engine.attr("_register_application")(task, id, shard);
+            continue;
+        }
+        py::error_already_set error;
+        if (coroutine) {
+            try { coroutine.attr("close")(); } catch (py::error_already_set& ignored) { ignored.discard_as_unraisable("close"); }
+        }
+        if (!error.matches(PyExc_Exception)) {
+            add_started();
+            throw error;
+        }
+        engine.attr("_application_not_started")(id, shard);
+    }
+    add_started();
+}
+
 } // namespace
 
 PYBIND11_MODULE(_native, m) {
@@ -1043,6 +1268,11 @@ PYBIND11_MODULE(_native, m) {
     m.def("inline_streamed", [](uint64_t request_id) {
         if (inline_request && request_id == inline_request) inline_request_streamed = true;
     });
+    py::class_<Batch>(m, "Batch")
+        .def(py::init<>())
+        .def("__len__", [](const Batch& batch) { return batch.requests.size(); })
+        .def("refuse", &Batch::refuse)
+        .def("run", &Batch::run);
     py::class_<probe::ServerConfig>(m, "ServerConfig")
         .def(py::init<>())
         .def_readwrite("http_port", &probe::ServerConfig::http_port)
@@ -1121,6 +1351,16 @@ PYBIND11_MODULE(_native, m) {
             c.inline_stats = stats.ptr();
             c.inline_connections = connections.is_none() ? nullptr : connections.ptr();
             c.inline_bytes_headers = bytes_headers;
+        })
+        // The same-thread mode's batches (batch_take), for a handler that has a
+        // Task per request.
+        .def("set_batch", [](probe::ServerConfig& c, Batch& batch, py::object connections, bool bytes_headers) {
+            if (!connections.is_none() && !PyDict_CheckExact(connections.ptr()))
+                throw py::type_error("connections must be a dict");
+            c.batch_take = &batch_take;
+            c.batch = &batch;
+            c.inline_bytes_headers = bytes_headers;
+            c.inline_connections = connections.is_none() ? nullptr : connections.ptr();
         })
         // (path, status, body bytes, ((name, value), ...)[, cors]) for each path;
         // cors: its CORS policy, as RequestDecision::cors.
@@ -1415,5 +1655,8 @@ PYBIND11_MODULE(_native, m) {
         // The shard's work runs on this thread, holding the GIL: it touches no
         // Python object.
         .def("poll", &probe::Runtime::poll)
+        // Same-thread mode: the batch's connections go on with the next poll().
+        .def("deliver", &probe::Runtime::deliver)
+        .def("serving", &probe::Runtime::serving)
         .def("reactor_fd", &probe::Runtime::reactor_fd);
 }

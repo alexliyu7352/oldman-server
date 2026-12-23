@@ -21,6 +21,48 @@ struct RequestDecision;
 // Python answers later as it does a queued request, or -1 without having taken
 // `event` (it cannot be called now): the shard queues it.
 using InlineCall = int (*)(const ServerConfig& config, RequestEvent& event, RequestDecision& decision);
+// Same-thread mode: a framework request that waits for Python on its own
+// connection. The shard hands over every complete request of one poll
+// (BatchTake); Python then runs them one after the other and answers in the
+// slots, and the shard resumes the connections together (NetworkServer::
+// deliver). A request Python has not answered by then goes on as a queued one.
+struct BatchSlot {
+    // taken: Python has not started it; running: it has, without an answer;
+    // refused: Python will not answer it.
+    enum State { taken, running, answered, refused } state = taken;
+    const ServerConfig* config = nullptr;
+    // The answer: its body (smaller than a separate write is worth) keeps its
+    // capacity from request to request; its headers are `lines` or `headers`.
+    int code = 0;
+    std::string body;
+    const std::string* lines = nullptr;  // encoded, kept by the bridge
+    std::vector<std::pair<std::string, std::string>> headers;
+    // Where the request's Python object keeps its pointer to this slot: cleared
+    // when the slot stops waiting, as the object clears it when it goes.
+    BatchSlot** holder = nullptr;
+    void release() {
+        if (holder) *holder = nullptr;
+        holder = nullptr;
+    }
+    // The suspended connection: its Asio handler.
+    alignas(void*) unsigned char handler[2 * sizeof(void*)];
+    void (*resume)(BatchSlot&) = nullptr;
+};
+// A framework request's fields, owned and independent of the HTTP
+// implementation that parsed them.
+struct ApplicationInput {
+    std::string target, http_version;
+    std::vector<std::pair<std::string, std::string>> headers;
+    std::pair<std::string, unsigned> client, server;
+    uint64_t connection = 0;
+    unsigned sequence = 0;
+    bool unix_socket = false;
+};
+// Makes the request's Python object, linked to `slot`, for the next batch of
+// ServerConfig::batch; false without having taken anything (Python cannot be
+// called now).
+using BatchTake = bool (*)(const ServerConfig& config, uint64_t id, unsigned shard, const std::string& method,
+                           ApplicationInput& input, std::string& body, BatchSlot& slot);
 // A response the host writes itself, without Python (a fixed or cached one):
 // its Content-Length, Date and Connection headers are added as for any other.
 struct StoredResponse {
@@ -116,6 +158,8 @@ struct ServerConfig {
     // Python side keeps them alive while the server runs): the Engine, its
     // handler and stats, and its connections.
     InlineCall inline_call = nullptr;
+    BatchTake batch_take = nullptr;
+    void* batch = nullptr;
     void* inline_engine = nullptr;
     void* inline_handler = nullptr;
     void* inline_stats = nullptr;
@@ -214,7 +258,10 @@ public:
     void drain();
     std::vector<RequestEvent> drain(size_t count);
     void resolve_batch(std::vector<RequestDecision> decisions);
+    // Resumes the connections of the batch Python has run (BatchSlot).
+    void deliver();
     bool has_events() const;
+    bool running() const;
     ServerSnapshot snapshot() const;
 };
 }

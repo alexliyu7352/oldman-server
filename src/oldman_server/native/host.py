@@ -1260,7 +1260,7 @@ class NativeApplication:
             answer = engine._application_error(request_id, error)
         finally:
             if engine is not None and not settled:
-                engine._application_finished(request_id, shard, answer)
+                engine._application_finished(request_id, shard, answer, native)
         return answer
 
 def cached_routes(app):

@@ -412,6 +412,8 @@ public:
     void join() override;
     void close_fd() override;
     std::size_t poll() override;
+    void deliver() override;
+    bool serving() const override;
     int reactor_fd() const override;
 };
 AsioRuntime::AsioRuntime(std::vector<std::vector<int>> cpus, ServerConfig config, bool same_thread)
@@ -518,7 +520,6 @@ uint64_t AsioRuntime::start_server(ServerConfig config) {
     }
     std::unique_ptr<NetworkServer> previous;  // stopped already
     uint64_t generation;
-    bool published;
     {
         std::lock_guard lock(p->mutex);
         previous = std::move(p->server);
@@ -526,13 +527,13 @@ uint64_t AsioRuntime::start_server(ServerConfig config) {
         p->adopt(config);
         p->server_config = std::move(config);
         generation = ++p->server_generation;
-        published = p->server->has_events();
     }
     p->server_running = true;
-    // The server accepts from start(): a request it published since then woke
-    // a drain that found no server yet (a connection queued on a shared
-    // listening socket, say), and nothing else would wake one again.
-    if (published) p->notify();
+    // The server accepts from start(): a request it published or took for a
+    // batch since then woke a drain that found no server yet (a connection
+    // queued on a shared listening socket, say), and nothing else would wake
+    // one again.
+    p->notify();
     return generation;
 }
 void AsioRuntime::drain_server(uint64_t generation) {
@@ -572,6 +573,15 @@ void AsioRuntime::join() { if (p->thread.joinable()) p->thread.join(); }
 std::size_t AsioRuntime::poll() {
     if (!p->same_thread) throw std::logic_error("poll() is the same-thread mode's");
     return p->pollable.load(std::memory_order_acquire) ? p->contexts.front()->poll() : 0;
+}
+void AsioRuntime::deliver() {
+    std::lock_guard lock(p->mutex);
+    if (p->server) p->server->deliver();
+}
+bool AsioRuntime::serving() const {
+    std::lock_guard lock(p->mutex);
+    // (A stopped server stays until the next one has started.)
+    return p->server && p->server->running();
 }
 int AsioRuntime::reactor_fd() const { return p->reactor_descriptor; }
 void AsioRuntime::close_fd() {

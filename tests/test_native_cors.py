@@ -124,6 +124,9 @@ def test_the_host_answers_a_default_policy_preflight_itself():
 
 OVERLOAD = '''
     app.config.NATIVE_MAX_REQUESTS = 1
+    # (On the loop's own thread the host sees the second request only once the
+    # handler is done, and serves it.)
+    app.config.NATIVE_SAME_THREAD = False
 
     @app.get("/block")
     def block(request):

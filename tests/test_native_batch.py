@@ -1,0 +1,380 @@
+"""The same-thread mode's batches: the shard hands over the complete requests of
+one poll together, Python runs them one after the other, and their answers are
+written together (Engine's _batch). One native runtime per test process."""
+import asyncio
+from contextlib import asynccontextmanager
+import os
+import socket
+import time
+
+import pytest
+import uvloop
+
+from oldman_server import OldmanServer
+from oldman_server.native import engine as api, native_cache
+from oldman_server.native.host import serve
+from oldman_server.response import empty, json, raw, text
+from test_http import free_port
+
+GET = "GET {} HTTP/1.1\r\nHost: x\r\n\r\n"
+
+
+class Batches:
+    """The Engine's batch, recording how many requests each run had."""
+
+    def __init__(self, batch):
+        self.batch, self.runs, self.refused = batch, [], 0
+
+    def __len__(self):
+        return len(self.batch)
+
+    def run(self, *args):
+        self.runs.append(len(self.batch))
+        self.batch.run(*args)
+
+    def refuse(self):
+        self.refused += len(self.batch)
+        self.batch.refuse()
+
+
+class Peer:
+    """A client connection on the loop's own thread: what several send without
+    an await in between arrives in one poll of the shard."""
+
+    def __init__(self, port):
+        self.sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+        self.received = b""
+
+    def send(self, *targets):
+        self.sock.sendall("".join(GET.format(target) for target in targets).encode())
+
+    async def response(self):
+        """Status, headers (lower-case names) and body; None at the end."""
+        return await asyncio.to_thread(self._response)
+
+    def _response(self):
+        while b"\r\n\r\n" not in self.received:
+            if not self._more():
+                return None
+        head, _, self.received = self.received.partition(b"\r\n\r\n")
+        status, *lines = head.decode("latin-1").split("\r\n")
+        headers = [(name.lower(), value) for name, value in (line.split(": ", 1) for line in lines)]
+        length = int(dict(headers).get("content-length", 0))
+        while len(self.received) < length:
+            assert self._more()
+        body, self.received = self.received[:length], self.received[length:]
+        return int(status.split(" ")[1]), headers, body
+
+    def _more(self):
+        data = self.sock.recv(65536)
+        self.received += data
+        return bool(data)
+
+
+def make_app(name="native_batch"):
+    app = OldmanServer(name, configure_logging=False)
+    app.config.ACCESS_LOG = False
+    app.ctx.seen, app.ctx.release = [], asyncio.Event()
+
+    @app.get("/now/<name>")
+    async def now(request, name):
+        app.ctx.seen.append(name)
+        return text(name)
+
+    @app.get("/later/<name>")
+    async def later(request, name):
+        app.ctx.seen.append(name)
+        await app.ctx.release.wait()
+        return text(name)
+    return app
+
+
+@asynccontextmanager
+async def serving(app, peers, *, backlog=64, **server):
+    """The Engine and its Batches, and `peers` connections it has accepted."""
+    config = api.Config(shard_cpus=(sorted(os.sched_getaffinity(0))[-1],), same_thread=True,
+                        completion_batch=backlog,
+                        server=api.ServerConfig(http_port=free_port(), application_dispatch_all=True, **server))
+    async with serve(app, config) as engine:
+        connections = [Peer(config.server.http_port) for _ in range(peers)]
+        async with asyncio.timeout(5):
+            while engine.server_stats()["connections_open"] < peers:
+                await asyncio.sleep(.001)
+        engine._batch = Batches(engine._batch)
+        try:
+            yield engine, connections
+        finally:
+            for connection in connections:
+                connection.sock.close()
+
+
+def run(scenario):
+    async def limited():
+        async with asyncio.timeout(20):
+            await scenario()
+    uvloop.run(limited())
+
+
+async def bodies(peers):
+    return [(await peer.response())[0::2] for peer in peers]
+
+
+def test_requests_of_one_poll_run_together():
+    async def scenario():
+        app = make_app()
+        async with serving(app, 3) as (engine, peers):
+            before = engine.server_stats()["decision_return_items"]
+            for i, peer in enumerate(peers):
+                peer.send(f"/now/{i}")
+            assert await bodies(peers) == [(200, b"0"), (200, b"1"), (200, b"2")]
+            assert engine._batch.runs == [3] and sorted(app.ctx.seen) == ["0", "1", "2"]
+            stats = engine.server_stats()
+            assert stats["decision_return_items"] == before  # answered without the queue
+            assert stats["python_application_started"] == stats["python_application_finished"] == 3
+            assert stats["active_requests"] == stats["reserved_bytes"] == 0
+            assert not engine._application_tasks
+    run(scenario)
+
+
+def test_a_long_batch_leaves_the_loop_its_turns():
+    # No more requests than completion_batch run without a turn of the loop.
+    async def scenario():
+        app = make_app()
+        async with serving(app, 5, backlog=2) as (engine, peers):
+            for i, peer in enumerate(peers):
+                peer.send(f"/now/{i}")
+            assert await bodies(peers) == [(200, str(i).encode()) for i in range(5)]
+            assert engine._batch.runs == [5, 3, 1]
+    run(scenario)
+
+
+@pytest.mark.parametrize("limit", ["requests", "memory"])
+def test_the_limits_hold_within_a_batch(limit):
+    # A request counts from when the shard hands it over, not once Python runs.
+    async def scenario():
+        app = make_app(f"native_batch_{limit}")
+        limits = {"max_requests": 1} if limit == "requests" else {"max_bytes": 12000}
+        async with serving(app, 2, **limits) as (engine, peers):
+            for _ in range(2):
+                for i, peer in enumerate(peers):
+                    peer.send(f"/now/{i}")
+                assert sorted(status for status, _ in await bodies(peers)) == [200, 503]
+            assert engine._batch.runs == [1, 1]
+            # A request that waits for its answer holds its place as well.
+            peers[0].send("/later/held")
+            while app.ctx.seen[-1] != "held":
+                await asyncio.sleep(.001)
+            peers[1].send("/now/refused")
+            assert (await peers[1].response())[0] == 503
+            app.ctx.release.set()
+            assert await bodies(peers[:1]) == [(200, b"held")]
+            peers[1].send("/now/again")
+            assert await bodies(peers[1:]) == [(200, b"again")]
+            stats = engine.server_stats()
+            assert stats["active_requests"] == stats["reserved_bytes"] == 0
+    run(scenario)
+
+
+def test_a_request_behind_a_blocking_handler_is_served_after_it():
+    # The shard sees it only then, when the first no longer counts.
+    async def scenario():
+        app = make_app()
+
+        @app.get("/block")
+        async def block(request):
+            app.ctx.peer.send("/now/behind")
+            time.sleep(.05)
+            return text("blocked")
+
+        async with serving(app, 2, max_requests=1) as (engine, peers):
+            app.ctx.peer = peers[1]
+            peers[0].send("/block")
+            assert await bodies(peers) == [(200, b"blocked"), (200, b"behind")]
+    run(scenario)
+
+
+def test_pipelined_requests_and_handlers_that_suspend_keep_their_order():
+    async def scenario():
+        app = make_app()
+        async with serving(app, 2) as (engine, peers):
+            peers[0].send("/now/a", "/later/b", "/now/c")
+            peers[1].send("/now/d", "/now/e")
+            assert await bodies(peers[1:] * 2) == [(200, b"d"), (200, b"e")]
+            assert app.ctx.seen == ["a", "d", "b", "e"] and engine._batch.runs == [2, 2]
+            app.ctx.release.set()
+            assert await bodies(peers[:1] * 3) == [(200, b"a"), (200, b"b"), (200, b"c")]
+    run(scenario)
+
+
+def test_every_kind_of_answer():
+    async def scenario():
+        app = make_app()
+
+        @app.get("/headers")
+        async def headers(request):
+            response = json({"a": 1}, status=201, headers={"X-Own": "é"})
+            response.add_cookie("a", "1")
+            response.add_cookie("b", "2")
+            return response
+
+        @app.get("/empty")
+        async def nothing(request):
+            return empty()
+
+        @app.get("/large")
+        async def large(request):
+            return raw(b"x" * 100000)
+
+        @app.get("/stream")
+        async def stream(request):
+            response = await request.respond(headers={"Content-Length": "4"})
+            await response.send(b"ab")
+            await response.send(b"cd")
+            await response.eof()
+
+        @app.get("/fails")
+        async def fails(request):
+            raise RuntimeError("no")
+
+        async with serving(app, 6, max_response_bytes=100000) as (engine, peers):
+            for target, peer in zip(("/headers", "/empty", "/large", "/stream", "/fails", "/now/last"), peers):
+                peer.send(target)
+            first, *others = [await peer.response() for peer in peers]
+            assert first[0::2] == (201, b'{"a":1}')
+            assert ("x-own", "é".encode().decode("latin-1")) in first[1]
+            assert [value.split("=")[0] for name, value in first[1] if name == "set-cookie"] == ["a", "b"]
+            assert others[0][0::2] == (204, b"") and "content-length" not in dict(others[0][1])
+            assert others[1][0::2] == (200, b"x" * 100000)
+            assert others[2][0::2] == (200, b"abcd")
+            assert others[3][0] == 500
+            assert others[4][0::2] == (200, b"last")
+            assert engine._batch.runs == [6]
+            # Of these only the large, the streamed ones took the queue: the
+            # answers with headers of their own do not.
+            before = engine.server_stats()["decision_return_items"]
+            peers[0].send("/headers")
+            assert (await peers[0].response())[0] == 201
+            assert engine.server_stats()["decision_return_items"] == before
+    run(scenario)
+
+
+def test_the_response_timeout_counts_from_the_request():
+    # The time its handler and those before it held the thread counts too.
+    async def scenario():
+        app = make_app()
+
+        @app.get("/slow")
+        async def slow(request):
+            time.sleep(.3)
+            await asyncio.sleep(.2)
+            return text("too late")
+
+        async with serving(app, 3, decision_timeout_ms=400) as (engine, peers):
+            for target, peer in zip(("/slow", "/later/never"), peers):
+                peer.send(target)
+                status, headers, body = await peer.response()
+                assert status == 503 and b"Response Timeout" in body
+            peers[2].send("/now/on")
+            assert await bodies(peers[2:]) == [(200, b"on")]
+            assert not engine._application_tasks
+    run(scenario)
+
+
+def test_a_peer_that_leaves_cancels_its_handler():
+    async def scenario():
+        app = make_app()
+        cancelled = asyncio.Event()
+
+        @app.get("/wait")
+        async def wait(request):
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+
+        async with serving(app, 3) as (engine, peers):
+            peers[0].send("/wait")
+            peers[1].send("/now/gone")
+            peers[2].send("/now/stays")
+            peers[0].sock.close()  # before Python runs any of them
+            peers[1].sock.close()
+            assert await bodies(peers[2:]) == [(200, b"stays")]
+            await asyncio.wait_for(cancelled.wait(), 5)
+            async with asyncio.timeout(5):
+                while engine.server_stats()["connections_open"] > 1 or engine._application_tasks:
+                    await asyncio.sleep(.001)
+            assert engine.server_stats()["active_requests"] == 0
+    run(scenario)
+
+
+@pytest.mark.parametrize("when", ["before", "during"])
+def test_a_stop_with_requests_in_a_batch(when):
+    async def scenario():
+        app = make_app(f"native_batch_{when}")
+        closing = []
+
+        @app.get("/stop")
+        async def stop(request):
+            closing.append(asyncio.ensure_future(engine.aclose()))
+            await asyncio.Future()
+
+        async with serving(app, 3) as (engine, peers):
+            if when == "before":  # the shard takes them while the Engine closes
+                closing.append(asyncio.ensure_future(engine.aclose()))
+                await asyncio.sleep(0)
+            for target, peer in zip(("/stop", "/later/x", "/now/y"), peers):
+                peer.send(target)
+            replies = [await peer.response() for peer in peers]
+            await asyncio.wait_for(closing[0], 5)
+            assert not engine._application_tasks
+            if when == "during":
+                assert engine._batch.runs == [3]
+                assert replies[2][0::2] == (200, b"y")
+            # Refused, or the connection had closed already.
+            assert all(reply is None or reply[0] == 503 for reply in replies[:2]), replies
+    run(scenario)
+
+
+def test_a_cached_response_whose_handler_suspends():
+    async def scenario():
+        app = make_app()
+        calls = []
+
+        @app.get("/cached")
+        @native_cache(5)
+        async def cached(request):
+            calls.append(request.path)
+            await asyncio.sleep(0)
+            return text("kept")
+
+        async with serving(app, 2, response_cache=True) as (engine, peers):
+            for peer in peers:
+                peer.send("/cached")
+                assert await bodies([peer]) == [(200, b"kept")]
+            assert len(calls) == 1
+    run(scenario)
+
+
+def test_a_loop_s_task_factory_makes_the_tasks():
+    async def scenario():
+        app = make_app()
+        made = []
+
+        def factory(loop, coroutine, **options):
+            task = asyncio.Task(coroutine, loop=loop, **options)
+            made.append(task)
+            return task
+
+        async with serving(app, 2) as (engine, peers):
+            loop = asyncio.get_running_loop()
+            loop.set_task_factory(factory)
+            try:
+                for i, peer in enumerate(peers):
+                    peer.send(f"/now/{i}")
+                assert await bodies(peers) == [(200, b"0"), (200, b"1")]
+            finally:
+                loop.set_task_factory(None)
+            assert engine._batch.runs == [2] and len(made) >= 2
+            assert not engine._application_tasks
+    run(scenario)

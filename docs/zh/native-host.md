@@ -39,7 +39,7 @@ TLS 由前端代理（如 nginx）终止，本包不提供 TLS 与 HTTP/3（见[
 会启动 worker 进程的运行（`workers > 1`、`fast`、`auto_reload`、`dev`）与 asyncio 服务器一样由 worker manager 管理（重启、扩缩、`app.m` 都相同），每个 worker 进程各自运行原生主机：
 
 - 主进程为每个 worker 分配 CPU（见下一节），重启的 worker 接着用原来的（按 worker 编号；编号见 [`NATIVE_WORKER_LISTEN`](configuration.md#原生主机的设置)）。
-- 物理核不够每个 worker 再配一个 shard 时，shard 在 worker 的 Python 线程上运行（同线程模式，`NATIVE_SAME_THREAD`）：同样的核上跑 Python 的进程多了一倍，也省掉线程之间的交接。4 个核上，同一个空文本路由约 21.5 万对 2 个 worker × (1 + 1) 的 16.7 万 RPS；handler 自己花 25 µs CPU 时 9.0 万对 6.2 万（原版 Sanic 4 worker 12.9 万、7.0 万）。
+- 物理核不够每个 worker 再配一个 shard 时，shard 在 worker 的 Python 线程上运行（同线程模式，`NATIVE_SAME_THREAD`）：同样的核上跑 Python 的进程多了一倍，也省掉线程之间的交接。同时到达的请求一起解析，handler 依次执行（事件循环每一轮最多 64 个），响应再一起写出。4 个核上，同一个空文本路由约 21.5 万对 2 个 worker × (1 + 1) 的 16.7 万 RPS；handler 自己花 25 µs CPU 时 9.0 万对 6.2 万（原版 Sanic 4 worker 12.9 万、7.0 万）。
 
 用 `fork` 启动方式、且父进程已经运行过原生主机时（一个进程只启动一次原生运行时，fork 出的子进程有它的状态却没有它的线程），子进程改用 asyncio 服务器并记一条警告；默认的 `spawn` 不受影响。
 

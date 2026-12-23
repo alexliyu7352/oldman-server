@@ -54,6 +54,8 @@ public:
     virtual void join() = 0;
     virtual void close_fd() = 0;
     virtual std::size_t poll() = 0;
+    virtual void deliver() = 0;
+    virtual bool serving() const = 0;
     virtual int reactor_fd() const = 0;
 };
 class Runtime {
@@ -108,6 +110,11 @@ public:
     // how many handlers ran. Call it when reactor_fd() is readable, after
     // clear_notification(), and after resolve_requests(); then drain_requests.
     std::size_t poll() { return p->poll(); }
+    // Same-thread mode: the next poll() resumes the connections whose requests
+    // Python has run (BatchSlot).
+    void deliver() { p->deliver(); }
+    // Whether a started server takes Python's answers.
+    bool serving() const { return p->serving(); }
     int reactor_fd() const { return p->reactor_fd(); }
 };
 }

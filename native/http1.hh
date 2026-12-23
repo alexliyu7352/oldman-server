@@ -81,6 +81,11 @@ void append_response(std::string& out, int status, std::string_view body,
                      const std::vector<std::pair<std::string, std::string>>& headers,
                      bool head_request, bool close, std::string_view date, std::string_view extra);
 
+// append_response with the header lines already encoded (none that frames the
+// response), for a status with content.
+void append_prepared(std::string& out, int status, std::string_view body, std::string_view lines,
+                     bool head_request, bool close, std::string_view date, std::string_view extra);
+
 // The status line and headers of a response whose body (body_size bytes) the
 // caller writes separately.
 void append_head(std::string& out, int status, size_t body_size,

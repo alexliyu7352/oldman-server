@@ -274,10 +274,15 @@ struct alignas(64) Counts {
     }
 };
 struct Lease {
-    Counts& counts;
+    Counts* counts;
     size_t bytes;
-    Lease(Counts& c, size_t b) : counts(c), bytes(b) {}
-    ~Lease() { --counts.active_requests; counts.reserved_bytes -= bytes; }
+    Lease(Counts& c, size_t b) : counts(&c), bytes(b) {
+        ++c.active_requests; c.reserved_bytes += b; ++c.accepted;
+        c.peak_requests = std::max(c.peak_requests.load(), c.active_requests.load());
+        c.peak_bytes = std::max(c.peak_bytes.load(), c.reserved_bytes.load());
+    }
+    Lease(Lease&& other) noexcept : counts(std::exchange(other.counts, nullptr)), bytes(other.bytes) {}
+    ~Lease() { if (counts) { --counts->active_requests; counts->reserved_bytes -= bytes; } }
 };
 // The queue to Python holds max_requests new requests (Shared::publish).
 struct QueueFull : std::runtime_error {
@@ -401,16 +406,59 @@ struct Waiter {
     // data received.
     WheelEntry* response_deadline = nullptr;
 };
-// Request fields a framework handler receives, owned and independent of the
-// HTTP implementation that parsed them.
-struct ApplicationInput {
-    std::string target, http_version;
-    std::vector<std::pair<std::string, std::string>> headers;
-    std::pair<std::string, unsigned> client, server;
-    uint64_t connection = 0;
-    unsigned sequence = 0;
-    bool unix_socket = false;
+// A request Python took without the queue (inline_call, batch_take) and answers
+// later: respond_application does not ask again.
+struct Asked {
+    uint64_t id = 0;
+    uint64_t since_ms = 0;  // its response deadline counts from here
+    std::string cache_target;  // see respond_application
+    std::shared_ptr<Lease> lease;
 };
+// The memory of a connection's one pending read, kept with the connection:
+// Asio's recycling cache lasts for one poll() only, and each read spans two.
+struct ReadMemory {
+    alignas(std::max_align_t) unsigned char block[256];
+    bool used = false;
+};
+template <typename T>
+struct ReadAllocator {
+    using value_type = T;
+    ReadMemory* memory;
+    explicit ReadAllocator(ReadMemory& m) : memory(&m) {}
+    template <typename U>
+    ReadAllocator(const ReadAllocator<U>& other) : memory(other.memory) {}
+    T* allocate(size_t n) {
+        if (!memory->used && n * sizeof(T) <= sizeof(memory->block) && alignof(T) <= alignof(std::max_align_t)) {
+            memory->used = true;
+            return reinterpret_cast<T*>(memory->block);
+        }
+        return std::allocator<T>().allocate(n);
+    }
+    void deallocate(T* p, size_t n) {
+        if (reinterpret_cast<unsigned char*>(p) == memory->block) memory->used = false;
+        else std::allocator<T>().deallocate(p, n);
+    }
+    template <typename U>
+    bool operator==(const ReadAllocator<U>& other) const { return memory == other.memory; }
+};
+// Suspends a connection until NetworkServer::deliver (or a stop) resumes it:
+// awaited without a coroutine frame of its own.
+auto delivered(BatchSlot& slot) {
+    return asio::async_initiate<const asio::deferred_t, void()>(
+        [&slot](auto handler) {
+            using Handler = decltype(handler);
+            static_assert(sizeof(Handler) <= sizeof(slot.handler));
+            new (slot.handler) Handler(std::move(handler));
+            slot.resume = [](BatchSlot& s) {
+                auto* held = std::launder(reinterpret_cast<Handler*>(s.handler));
+                Handler resumed(std::move(*held));
+                held->~Handler();
+                s.resume = nullptr;
+                std::move(resumed)();
+            };
+        },
+        asio::deferred);
+}
 // The protocol of a listening socket (TCP or AF_UNIX) another owner bound.
 asio::generic::stream_protocol listener_protocol(int fd) {
     sockaddr_storage storage{};
@@ -552,6 +600,8 @@ class Service {
         Socket socket;
         uint64_t key = 0;  // (id << 16) | shard
         char chunk[16384];  // each read lands here first
+        ReadMemory read_memory;
+        BatchSlot slot;  // its request in Python's current batch
         // serve_application's read buffer and parse position: bytes the peer
         // sent after a request that switches protocols belong to the tunnel.
         std::string* buffer = nullptr;
@@ -722,6 +772,8 @@ class Service {
     }
     Gate app_connections;
     std::map<uint64_t, std::unique_ptr<AppConnection>> app_peers;
+    // The connections whose requests Python has, or has run, in this batch.
+    std::vector<BatchSlot*> batch, delivering;
     // A request body forwarded to Python while its handler runs (forward_body):
     // what was published and the handler has not read yet (body_read decisions).
     struct BodyFlow {
@@ -1183,10 +1235,12 @@ public:
         // not answered; a streamed response has none); after the response,
         // the rest of the body as KEEP_ALIVE_TIMEOUT.
         enum class Reading { next, request, body, rest };
-        auto read_more = [&](Reading reading = Reading::next) -> asio::awaitable<bool> {
-            const bool idle = reading == Reading::rest ||
-                              (reading == Reading::next && buffer.size() == consumed);
-            if (idle && draining && !connection.input_pending()) co_return false;  // the asyncio server's close_if_idle
+        bool idle = false;
+        // Arms the deadline and says what the connection waits for; false when
+        // an idle connection is to close instead.
+        auto begin_read = [&](Reading reading) {
+            idle = reading == Reading::rest || (reading == Reading::next && buffer.size() == consumed);
+            if (idle && draining && !connection.input_pending()) return false;  // the asyncio server's close_if_idle
             const bool body = reading == Reading::body;
             waiting = idle ? Wait::idle : body ? Wait::response : Wait::request;
             const auto timeout = body ? config.decision_timeout_ms
@@ -1197,6 +1251,10 @@ public:
             }
             connection.idle = idle && reading == Reading::next;
             if (connection.idle) connection.idle_since_ms = timeout ? deadline.due_ms - timeout : monotonic_ms();
+            return true;
+        };
+        auto read_more = [&](Reading reading = Reading::next) -> asio::awaitable<bool> {
+            if (!begin_read(reading)) co_return false;
             std::exception_ptr failure;
             bool more = false;
             try {
@@ -1229,7 +1287,18 @@ public:
                     if (!send_now(connection, output)) co_await flush_output(connection, output);
                     buffer.erase(0, consumed);
                     consumed = 0;
-                    if (!co_await read_more()) break;
+                    // read_more(), without its coroutine frames: one per request.
+                    if (!begin_read(Reading::next)) break;
+                    auto [ec, n] = co_await connection.socket.async_read_some(
+                        asio::buffer(connection.chunk, sizeof(connection.chunk)),
+                        asio::bind_allocator(ReadAllocator<char>(connection.read_memory),
+                                             asio::as_tuple(asio::deferred)));
+                    connection.idle = false;
+                    wheel.cancel(deadline);
+                    if (ec == asio::error::eof) break;
+                    if (ec) throw std::system_error(ec);
+                    buffer.append(connection.chunk, n);
+                    if (idle) request_started = monotonic_ms();
                     continue;
                 }
                 if (parsed != http1::Parse::complete && !config.framework_errors) {
@@ -1368,6 +1437,57 @@ public:
                         continue;
                     }
                 }
+                if (complete && shared.config.batch_take && admissible(request_bytes(body.size()))) {
+                    // Same-thread mode: the request waits here for Python's
+                    // batch. (One that is not admissible is refused below.)
+                    Asked asked{(++next_id << 16) | shard, request_started};
+                    if (shared.config.response_cache && method == "GET" && body.empty() && !credentialed(input))
+                        asked.cache_target = input.target;
+                    auto& slot = connection.slot;
+                    slot.state = BatchSlot::taken;
+                    slot.config = &shared.config;
+                    const auto size = body.size();
+                    batch.push_back(&slot);
+                    if (!shared.config.batch_take(shared.config, asked.id, shard, method, input, body, slot)) {
+                        batch.pop_back();
+                    } else {
+                        Lease lease(counts, request_bytes(size));
+                        ++counts.decisions;
+                        counts.body_bytes_to_python += size;
+                        co_await delivered(slot);
+                        if (slot.state == BatchSlot::running) {
+                            // Python answers later: from here on a queued request.
+                            auto& waiter = waiters.try_emplace(asked.id, io).first->second;
+                            ++counts.pending_decisions;
+                            if (closing) {  // stop() settled those that waited then
+                                waiter.replied = true;
+                                settle(waiter, Decision{3, {}});
+                            }
+                            asked.lease = std::make_shared<Lease>(std::move(lease));
+                            co_await respond_application(connection, method, std::move(input), {}, head_request,
+                                                         http11, close, output, 0, {}, 0, nullptr, std::move(asked));
+                        } else if (slot.state == BatchSlot::refused) {
+                            http1::append_error(output, 503, close, date(), extra_lines(0, connection.origin));
+                            ++counts.responses;
+                        } else {
+                            if (draining && buffer.size() == consumed) close = true;
+                            ++counts.responses;
+                            counts.body_bytes_from_python += slot.body.size();
+                            counts.response_bytes += head_request ? 0 : slot.body.size();
+                            if (slot.lines)
+                                http1::append_prepared(output, slot.code, slot.body, *slot.lines, head_request,
+                                                       close, date(), extra_lines(0, connection.origin));
+                            else
+                                http1::append_response(output, slot.code, slot.body, slot.headers, head_request,
+                                                       close, date(), extra_lines(0, connection.origin));
+                            // An idle connection keeps no more than a small response's memory.
+                            slot.headers = {};
+                            if (slot.body.capacity() > 4096) std::string().swap(slot.body);
+                        }
+                        keep = !close && !connection.peer_gone;
+                        continue;
+                    }
+                }
                 if (complete && shared.config.inline_call && !closing) {
                     // Same-thread mode: Python is called here; an answer is
                     // written at once, without respond_application's coroutine.
@@ -1392,7 +1512,7 @@ public:
                     if (outcome == 0) {
                         co_await respond_application(connection, method, std::move(input), std::move(body),
                                                      head_request, http11, close, output, 0, {}, 0, nullptr,
-                                                     root);
+                                                     Asked{root, monotonic_ms()});
                         keep = !close && !connection.peer_gone;
                         continue;
                     }
@@ -1584,17 +1704,16 @@ public:
     // published under that id (application_data events refer to it).
     // parameter/error_status: a protocol error Python renders ("error:<status>:<message>");
     // the native fallback answers with that status. published: set once the
-    // request is published (or will not be).
+    // request is published (or will not be). asked: Python has the request,
+    // and its waiter is made.
     asio::awaitable<void> respond_application(AppConnection& connection, const std::string& method,
                                               ApplicationInput input, std::string body, bool head_request,
                                               bool http11, bool& close, std::string& output,
                                               uint64_t streamed_id, std::string parameter = {},
                                               int error_status = 0, Event* published = nullptr,
-                                              uint64_t inline_pending = 0) {
+                                              Asked asked = {}) {
         const auto size = body.size();
-        // Admission covers the request (input twice) and the response head; response
-        // bodies are bounded by max_response_bytes, not reserved up front.
-        auto lease = reserve(2 * size + 8192);
+        auto lease = asked.lease ? std::move(asked.lease) : reserve(request_bytes(size));
         uint64_t root = 0;
         unsigned terminal_status = 500;
         bool retired = false;
@@ -1620,8 +1739,8 @@ public:
             http1::append_error(output, status, close, date(), extra_lines(0, connection.origin));
             ++counts.responses;
         };
-        // A request Python already has (inline_pending) is answered by it, admitted or not.
-        if (!lease && !inline_pending) {
+        // A request Python already has is answered by it, admitted or not.
+        if (!lease && !asked.id) {
             if (!error_status && !closing)
                 notify_limit(counts.active_requests >= counts.limit_count ? Shared::requests : Shared::memory);
             reject(error_status ? error_status : 503);
@@ -1629,18 +1748,16 @@ public:
         }
         std::optional<Decision> answer;
         // The target a cached decision is kept for (response_cache).
-        std::string cache_target;
+        std::string cache_target = std::move(asked.cache_target);
         if (shared.config.response_cache && method == "GET" && !streamed_id && size == 0 &&
-            !credentialed(input))
+            !asked.id && !credentialed(input))
             cache_target = input.target;
         try {
             // (A request Python already has waits for the stop to settle it.)
-            if (closing && !inline_pending) { reject(error_status ? error_status : 503); co_return; }
+            if (closing && !asked.id) { reject(error_status ? error_status : 503); co_return; }
             // Publishes the request (and sets root) before it waits.
-            // inline_pending: serve_application's direct call left Python the
-            // request (its waiter is made): it is not asked again.
-            root = inline_pending ? inline_pending : streamed_id ? streamed_id : (++next_id << 16) | shard;
-            if (!inline_pending)
+            root = asked.id ? asked.id : streamed_id ? streamed_id : (++next_id << 16) | shard;
+            if (!asked.id)
                 ask(root, method, size, &body, streamed_id ? "more" : std::move(parameter), &input);
             announce();
             if (!answer) {
@@ -1651,7 +1768,7 @@ public:
                     connection.peer_gone = false;
                     peer_left(connection, connection_key);
                 }
-                answer = co_await decide(root, method);
+                answer = co_await decide(root, method, asked.id ? asked.since_ms : monotonic_ms());
             }
         } catch (const QueueFull&) {
             // Overloaded: Python has max_requests new requests to take first.
@@ -2012,17 +2129,20 @@ public:
         }
     };
 
+    // What a request with a body of `size` bytes is admitted for: its input
+    // twice and the response head. Response bodies are bounded by
+    // max_response_bytes, not reserved up front.
+    static size_t request_bytes(size_t size) { return 2 * size + 8192; }
+    bool admissible(size_t bytes) const {
+        return !closing && counts.active_requests < counts.limit_count &&
+               bytes <= counts.limit_bytes - counts.reserved_bytes.load();
+    }
     std::shared_ptr<Lease> reserve(size_t bytes) {
-        if (closing || counts.active_requests >= counts.limit_count ||
-            bytes > counts.limit_bytes - counts.reserved_bytes.load()) {
+        if (!admissible(bytes)) {
             ++counts.rejected;
             return {};
         }
-        auto lease = std::make_shared<Lease>(counts, bytes);
-        ++counts.active_requests; counts.reserved_bytes += bytes; ++counts.accepted;
-        counts.peak_requests = std::max(counts.peak_requests.load(), counts.active_requests.load());
-        counts.peak_bytes = std::max(counts.peak_bytes.load(), counts.reserved_bytes.load());
-        return lease;
+        return std::make_shared<Lease>(counts, bytes);
     }
     // A request for Python, published under `id` with its waiter; decide()
     // waits for the answer. QueueFull when Python has max_requests new
@@ -2096,7 +2216,7 @@ public:
     // The response deadline: Python is told and cancels the handler, which may
     // still answer (as on the asyncio server: 503 Response Timeout through the error handler).
     // Without an answer within the grace period the host answers 504 itself.
-    asio::awaitable<Decision> decide(uint64_t id, const std::string& method) {
+    asio::awaitable<Decision> decide(uint64_t id, const std::string& method, uint64_t since_ms) {
         auto begin = clock_ns();
         auto& waiter = waiters.at(id);
         bool reported = false;
@@ -2118,7 +2238,7 @@ public:
             shared.publish(std::move(timeout), true);
             wheel.arm(timer, 2000);
         };
-        wheel.arm(timer, shared.config.decision_timeout_ms);
+        wheel.arm_at(timer, since_ms + shared.config.decision_timeout_ms);
         // Until this returns: a streamed response keeps its waiter, not the timer.
         waiter.response_deadline = &timer;
         while (!waiter.decision) co_await waiter.decided.wait();
@@ -2141,6 +2261,22 @@ public:
         waiter.decided.set();
     }
 public:
+    // Resumes the connections of a batch Python has run: called by a handler
+    // of the io_context, not by a coroutine.
+    void deliver() {
+        delivering.swap(batch);
+        // Those taken since Python ran the batch wait for the next one.
+        std::erase_if(delivering, [this](BatchSlot* slot) {
+            if (slot->state != BatchSlot::taken) return false;
+            batch.push_back(slot);
+            return true;
+        });
+        for (auto* slot : delivering) {
+            slot->release();
+            slot->resume(*slot);
+        }
+        delivering.clear();
+    }
     void start() {
         rdhup_set = ::epoll_create1(EPOLL_CLOEXEC);
         if (rdhup_set < 0) throw std::system_error(errno, std::system_category(), "epoll_create1");
@@ -2322,6 +2458,11 @@ public:
             peer->shut_output();
         }
         for (auto& [id, flow] : body_flows) flow->wake();
+        if (!batch.empty()) {
+            for (auto* slot : batch)
+                if (slot->state == BatchSlot::taken) slot->state = BatchSlot::refused;
+            asio::post(io, [this] { deliver(); });
+        }
         for (auto& [id, waiter] : waiters) {
             if (!waiter.replied) {
                 waiter.replied = true;
@@ -2488,6 +2629,13 @@ void NetworkServer::resolve_batch(std::vector<RequestDecision> decisions) {
         p->shared.decision_return_items.fetch_add(count, std::memory_order_relaxed);
         p->shared.decision_return_posts.fetch_add(1, std::memory_order_relaxed);
     }
+}
+bool NetworkServer::running() const { return p->shared.running; }
+void NetworkServer::deliver() {
+    if (!p->shared.running) return;  // stop() resumes them
+    asio::post(*p->contexts.front(), [impl = p] {
+        if (auto& service = impl->services.front()) service->deliver();
+    });
 }
 ServerSnapshot NetworkServer::snapshot() const {
     ServerSnapshot out;

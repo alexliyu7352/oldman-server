@@ -251,6 +251,12 @@ class _Inbound:
 _OVER_LIMIT = object()
 
 
+def _factory_task(coroutine, *, loop, eager_start):
+    """asyncio.Task's call where the loop has a task factory, which decides
+    when its tasks start."""
+    return loop.create_task(coroutine)
+
+
 def _connection_lost(state):
     """state.connection_lost(); its exception is logged, not raised: the
     other events (connections) must still be handled."""
@@ -425,6 +431,9 @@ class Engine:
                                           and not inspect.iscoroutinefunction(application_handler))
         self._application_inline = bool(application_inline)
         self._application_settles = bool(application_settles)
+        self._batch = None  # the shard's requests for the next batch (see _start)
+        self._undelivered = False  # a batch ran and _deliver_batch is scheduled
+        self._batch_streams = set()  # its requests that have streamed: their answers follow in the queue
         self._inline = None  # True: the shard calls the handler directly (see _start)
         self._application_error_handler = application_error_handler
         self.application_connections = (application_connections
@@ -473,6 +482,13 @@ class Engine:
             self._inline = True
             server.set_inline(self, self._application_handler, self._decision_stats,
                               self.application_connections, self._application_bytes_headers)
+        if self._same_thread and self._application_settles and not self._application_handler_sync:
+            # For a coroutine handler that settles its requests, the shard
+            # collects the complete requests of one poll: _take_requests runs
+            # them one after the other, and _deliver_batch has their answers
+            # written together. (Held here while the server runs, as above.)
+            self._batch = _native.Batch()
+            server.set_batch(self._batch, self.application_connections, self._application_bytes_headers)
         if self._persistent:
             return await self._start_persistent(server)
         if self._opened is not None:
@@ -717,6 +733,8 @@ class Engine:
             # During the shard's direct call for this request, its answer is to
             # follow the pieces through the queue.
             _native.inline_streamed(item[0])
+        elif self._undelivered:
+            self._batch_streams.add(item[0])
         self._application_returns.append(item)
         if not self._application_flush_scheduled:
             self._application_flush_scheduled = True
@@ -724,6 +742,9 @@ class Engine:
 
     def _flush_application(self):
         self._application_flush_scheduled = False
+        if self._undelivered:
+            # Before the answers here: some are for requests of the batch.
+            self._deliver()
         if self._application_returns:
             # The list stays one object: the native finish appends to it (see
             # _serving_applications).
@@ -739,6 +760,19 @@ class Engine:
             self._decision_stats["python_application_errors"] += invalid
             if self._same_thread and self._reactor_fd >= 0:
                 self._pump()  # write the responses now
+
+    def _deliver(self):
+        """The connections of the batch go on, first thing in the next poll: the
+        answers are written together, and requests without one yet wait as
+        queued ones do."""
+        self._undelivered = False
+        if self._batch_streams:
+            self._batch_streams.clear()
+        self._native.deliver()
+
+    def _deliver_batch(self):
+        if self._undelivered and self._reactor_fd >= 0:
+            self._pump()
 
     def _inline_outcome(self, request_id, shard, request, answer, error, streamed):
         """The rest of the shard's direct call for a complete request to a plain
@@ -845,9 +879,10 @@ class Engine:
             return (500, b"", ())
         raise error
 
-    def _application_finished(self, request_id, shard, result):
+    def _application_finished(self, request_id, shard, result, request=None):
         """A served request's bookkeeping, and its answer queued (None: the
-        handler streamed its response)."""
+        handler streamed its response), or kept with the connection when
+        `request` still waits for its batch (_deliver_batch)."""
         # The coroutine owns its bookkeeping, so no per-Task done callback is
         # scheduled. A Task cancelled before its first step never runs this;
         # _reap_unstarted_application covers that case where it is cancelled.
@@ -863,7 +898,8 @@ class Engine:
         terminal = self._application_terminal
         if terminal and request_id in terminal:
             terminal.discard(request_id)  # already answered natively
-        elif result is not None:
+        elif result is not None and (request is None or request_id in self._batch_streams
+                                     or not request.answer(result)):
             # _queue_application_result, inlined on this per-request path.
             self._application_returns.append((request_id, shard, *result))
             if not self._application_flush_scheduled:
@@ -1067,6 +1103,8 @@ class Engine:
         if self._files:
             self._drain_files()
         if self._same_thread:
+            if self._undelivered:
+                self._deliver()
             self._native.poll()  # what other threads posted to the shard
         self._take_requests()
         status = self._native.stats()
@@ -1108,9 +1146,23 @@ class Engine:
                     start(*values, handler)
             else:
                 event(values)
+        # Not while the server starts: it takes no answers yet (its start
+        # notifies this loop once more).
+        if self._batch and self._native.serving():
+            if not self._undelivered:
+                self._undelivered = True
+                loop.call_soon(self._deliver_batch)
+            if self._closed:
+                self._batch.refuse()
+            else:
+                # (_deliver_batch comes back for those past the limit.)
+                self._batch.run(self, handler, loop, task_type if loop.get_task_factory() is None
+                                else _factory_task, stats, self.config.completion_batch)
 
     def _pump(self):
         """Same-thread mode: run the shard's ready work, then take what it published."""
+        if self._undelivered:
+            self._deliver()
         self._native.poll()
         self._take_requests()
 

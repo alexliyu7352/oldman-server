@@ -28,7 +28,7 @@
 | `NATIVE_SAME_THREAD` | 同线程模式：不另开 shard 线程，进程唯一的 shard 在 Python 线程上运行，省掉两个线程之间交接请求与响应。默认不设：物理核不够每个 worker 再配一个 shard 时自动启用（包括 `fast=True`，即每个 CPU 一个 worker），除非设了 `NATIVE_SHARDS`。设 `True` / `False` 则总是 / 从不 |
 | `NATIVE_WORKER_CPUS` | 多 worker 时每个 worker 的 CPU 组，如 `"0,1,2;3,4,5"`（每组第一个给 Python，其余各给一个 shard），或每组一个 CPU（`"0;1;2;3"`，同线程模式）。worker 多于组数时共用，并记一条警告。默认由主进程自动分配（见 [CPU 分配](native-host.md#cpu-分配)） |
 | `NATIVE_GC_THRESHOLD` | 原生主机开始服务时，把 Python 垃圾回收的第一个阈值（年轻代）设为它（默认 10000），只在进程仍是 Python 自己的默认值（3.12 为 700，3.13 起为 2000）时；设 `None` 或 `0`（环境变量写 `0`）则不动。在途请求多时，默认阈值让年轻代每几毫秒回收一次、把在途请求的对象提升，很快引发扫描整个程序对象的全量回收（每次数毫秒，在途请求一起等，什么也回收不到）；调高后单进程 sleep 业务的主线程每请求少约 8%，p99 也更低。代价是循环引用的垃圾晚一些回收（最多多占约一万个对象） |
-| `NATIVE_MAX_REQUESTS` | 同时在处理的请求上限，由各 shard 平分。默认不设（`None`，与 `0` 相同），即不限制。设置后，超出的请求由原生层直接回 503，不经错误处理器，并在日志里记一条警告（每分钟最多一条） |
+| `NATIVE_MAX_REQUESTS` | 同时在处理的请求上限，由各 shard 平分。默认不设（`None`，与 `0` 相同），即不限制。设置后，超出的请求由原生层直接回 503，不经错误处理器，并在日志里记一条警告（每分钟最多一条）。同线程模式下，handler 占着线程期间到达的请求，等它做完才计入 |
 | `NATIVE_MAX_RESPONSE_SIZE` | 单个完整响应或流片段的上限（默认 128 MiB；从文件直接写入连接的 `file()` 不受它限制）。完整响应或流式响应的开头超出时交给错误处理器（500）；流式响应开始之后的片段超出时，连接在已送出的数据之后关闭 |
 | `NATIVE_MAX_MEMORY` | 在途请求随请求头一起到达的请求体可占用的内存（之后到达的部分受 `REQUEST_BUFFER_SIZE` 流控），由各 shard 平分。默认至少 1 GiB；每个请求按请求体大小的两倍加 8 KiB 计算，没有请求体时 1 GiB 可容纳约 13 万个在途请求。超出时同样回 503 并记警告 |
 | `NATIVE_REACTOR_BACKEND` | shard 的 I/O：`epoll`（默认，空字符串相同）或 `io_uring`。io_uring 用 wheel 里另一份按 io_uring 构建的运行时（`liboldman_native_uring.so`，用到时才载入）；系统不允许 io_uring 时（容器默认的 seccomp 配置、`kernel.io_uring_disabled`、Linux 5.10 以前、内核分不出 ring 的内存），改用 epoll 并记一条警告。同线程模式两种都能用。其他取值启动时报错（原来的 `linux-aio` 已去掉） |

@@ -323,6 +323,17 @@ void append_response(std::string& out, int status, std::string_view body,
     if (status_has_body(status) && !head_request) out.append(body);
 }
 
+void append_prepared(std::string& out, int status, std::string_view body, std::string_view lines,
+                     bool head_request, bool close, std::string_view date, std::string_view extra) {
+    append_status_line(out, status);
+    out.append(lines);
+    out.append(date);
+    out.append(extra);
+    append_length(out, body.size());
+    out.append(close ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n");
+    if (!head_request) out.append(body);
+}
+
 void append_upgrade_head(std::string& out, int status,
                          const std::vector<std::pair<std::string, std::string>>& headers) {
     append_status_line(out, status);
