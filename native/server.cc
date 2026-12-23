@@ -614,6 +614,7 @@ class Service {
         bool tunnel = false;
         bool peer_gone = false;  // the peer closed (FIN) or reset (RST) it
         bool shut_here = false;  // this side shut the input (deadline, stop, the end)
+        bool write_failed = false;  // nothing more is written (timed_write)
         // Armed while a write waits for the peer to take it (write_timeout_ms):
         // a peer that stops reading has the connection shut, failing the write.
         WheelEntry write_timer;
@@ -924,7 +925,10 @@ class Service {
         if (ec) throw std::system_error(ec);
     }
     // One write the peer must take within write_timeout_ms (see AppConnection).
+    // Every write after one that failed fails at once: Asio would wait for
+    // the socket to become writable again, which it never does.
     asio::awaitable<void> timed_write(AppConnection& connection, std::string_view data) {
+        if (connection.write_failed) throw std::system_error(EPIPE, std::system_category(), "write");
         if (const auto timeout = shared.config.write_timeout_ms) wheel.arm(connection.write_timer, timeout);
         std::exception_ptr failure;
         try {
@@ -933,7 +937,10 @@ class Service {
             failure = std::current_exception();
         }
         wheel.cancel(connection.write_timer);
-        if (failure) std::rethrow_exception(failure);
+        if (failure) {
+            connection.write_failed = true;
+            std::rethrow_exception(failure);
+        }
     }
     asio::awaitable<void> flush_output(AppConnection& connection, std::string& output) {
         if (output.empty()) co_return;
