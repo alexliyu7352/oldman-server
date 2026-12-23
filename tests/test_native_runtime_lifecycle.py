@@ -413,6 +413,25 @@ def test_a_same_thread_runtime_serves_on_either_backend(backend):
     assert expected in out and "stopped" in out, out
 
 
+@pytest.mark.parametrize("state", ["starting", "serving"])
+def test_a_runtime_nobody_stopped_lets_the_process_exit(state):
+    # An Engine whose program failed before aclose(), with shard threads. (In
+    # the same-thread mode it hangs still: see ~AsioRuntime.)
+    out = run('''
+        import socket
+        config = n.ServerConfig()
+        config.application_dispatch_all, config.http_port = True, int(sys.argv[2])
+        runtime = n.Runtime([cpus[-1:]] * 2, config, "epoll")
+        if sys.argv[1] == "serving":
+            ready(runtime)
+            client = socket.create_connection(("127.0.0.1", config.http_port), timeout=5)
+            client.sendall(b"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+            assert readable(runtime.fd(), 5)
+        print("ends", flush=True)
+    ''', state, str(free_port()), timeout=10)
+    assert out == "ends\n"
+
+
 @pytest.mark.parametrize("same_thread", ["", "same thread"])
 def test_a_runtime_that_gets_too_few_threads_says_so(same_thread):
     # A limit on processes (a container's) can be reached at any of its

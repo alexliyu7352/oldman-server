@@ -514,7 +514,15 @@ AsioRuntime::~AsioRuntime() {
         (void)p.release();
         return;
     }
-    // Engine.aclose is mandatory. A forgotten live runtime cannot be detached safely.
+    // Engine.aclose is mandatory. A live runtime that was forgotten, one that
+    // still starts too, is stopped here with shard threads. In the same-thread
+    // mode this waits for ever: the stop needs its shard polled, which would run
+    // Python in an interpreter that may be ending; nor can it be detached safely.
+    if (!p->same_thread) {
+        std::lock_guard lock(p->mutex);
+        p->stop_requested = true;
+        p->stopping.notify_all();
+    }
     if (p->thread.joinable()) p->thread.join();
     close_fd();
 }
