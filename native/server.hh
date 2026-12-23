@@ -1,6 +1,7 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <map>
 #include <memory>
@@ -49,38 +50,43 @@ struct BatchSlot {
     alignas(void*) unsigned char handler[2 * sizeof(void*)];
     void (*resume)(BatchSlot&) = nullptr;
 };
-// A request's header fields in order, copied into one block (a browser sends
-// about fifteen: a string each for names and values is an allocation for most).
+// A request's header fields in order, copied into one block: each its two
+// lengths, its name and its value. (A browser sends about fifteen fields: a
+// string for each name and value is an allocation for most, which Python's
+// thread frees, not the shard's that made it.)
 class HeaderFields {
-    struct Field { uint32_t name, value, end; };  // offsets in text_
-    std::vector<Field> fields_;
-    std::string text_;
+    std::string block_;
+    size_t size_ = 0;
 public:
     using value_type = std::pair<std::string_view, std::string_view>;
-    void reserve(size_t count, size_t bytes) {
-        fields_.reserve(count);
-        text_.reserve(bytes);
-    }
+    // bytes: at least what the names and values add up to.
+    void reserve(size_t fields, size_t bytes) { block_.reserve(fields * sizeof(uint32_t[2]) + bytes); }
     void emplace_back(std::string_view name, std::string_view value) {
-        const auto at = static_cast<uint32_t>(text_.size());
-        text_.append(name).append(value);
-        fields_.push_back({at, at + static_cast<uint32_t>(name.size()), static_cast<uint32_t>(text_.size())});
+        const uint32_t lengths[2] = {static_cast<uint32_t>(name.size()), static_cast<uint32_t>(value.size())};
+        block_.append(reinterpret_cast<const char*>(lengths), sizeof(lengths)).append(name).append(value);
+        ++size_;
     }
-    size_t size() const { return fields_.size(); }
-    value_type operator[](size_t i) const {
-        const auto& field = fields_[i];
-        const std::string_view text(text_);
-        return {text.substr(field.name, field.value - field.name), text.substr(field.value, field.end - field.value)};
-    }
-    struct Iterator {
-        const HeaderFields* fields;
-        size_t i;
-        value_type operator*() const { return (*fields)[i]; }
-        Iterator& operator++() { ++i; return *this; }
-        bool operator==(const Iterator& other) const { return i == other.i; }
+    size_t size() const { return size_; }
+    class Iterator {
+        const char* at_;
+        value_type field() const {
+            uint32_t lengths[2];
+            std::memcpy(lengths, at_, sizeof(lengths));
+            const char* name = at_ + sizeof(lengths);
+            return {{name, lengths[0]}, {name + lengths[0], lengths[1]}};
+        }
+    public:
+        explicit Iterator(const char* at) : at_(at) {}
+        value_type operator*() const { return field(); }
+        Iterator& operator++() {
+            const auto value = field().second;
+            at_ = value.data() + value.size();
+            return *this;
+        }
+        bool operator==(const Iterator& other) const { return at_ == other.at_; }
     };
-    Iterator begin() const { return {this, 0}; }
-    Iterator end() const { return {this, size()}; }
+    Iterator begin() const { return Iterator(block_.data()); }
+    Iterator end() const { return Iterator(block_.data() + block_.size()); }
 };
 // A framework request's fields, owned and independent of the HTTP
 // implementation that parsed them.

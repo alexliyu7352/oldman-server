@@ -79,8 +79,8 @@ struct ApplicationRequest {
 
     py::tuple python_headers() const {
         py::tuple out(headers.size());
-        for (size_t i = 0; i < headers.size(); ++i)
-            out[i] = py::make_tuple(py::bytes(headers[i].first), py::bytes(headers[i].second));
+        size_t i = 0;
+        for (const auto& [name, value] : headers) out[i++] = py::make_tuple(py::bytes(name), py::bytes(value));
         return out;
     }
 
@@ -90,8 +90,8 @@ struct ApplicationRequest {
     py::list sanic_headers() const {
         py::list out(headers.size());
         std::string lower;
-        for (size_t i = 0; i < headers.size(); ++i) {
-            const auto [name, value] = headers[i];
+        Py_ssize_t i = 0;
+        for (const auto& [name, value] : headers) {
             lower.assign(name);
             for (auto& c : lower)
                 if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
@@ -103,7 +103,7 @@ struct ApplicationRequest {
             if (!text) throw py::error_already_set();
             auto* pair = PyTuple_Pack(2, key.ptr(), text.ptr());
             if (!pair) throw py::error_already_set();
-            PyList_SET_ITEM(out.ptr(), static_cast<Py_ssize_t>(i), pair);
+            PyList_SET_ITEM(out.ptr(), i++, pair);
         }
         return out;
     }

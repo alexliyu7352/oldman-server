@@ -416,8 +416,9 @@ struct Asked {
 };
 // The memory of a connection's one pending read, kept with the connection:
 // Asio's recycling cache lasts for one poll() only, and each read spans two.
+// (The operation takes 232 bytes with epoll, 320 with io_uring.)
 struct ReadMemory {
-    alignas(std::max_align_t) unsigned char block[256];
+    alignas(std::max_align_t) unsigned char block[384];
     bool used = false;
 };
 template <typename T>
