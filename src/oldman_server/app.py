@@ -12,12 +12,13 @@ from asyncio import (
     Task,
     ensure_future,
     get_running_loop,
+    wait,
     wait_for,
 )
 from asyncio.futures import Future
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Coroutine, Iterable, Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from enum import Enum
 from functools import partial, wraps
 from inspect import isawaitable
@@ -2013,33 +2014,63 @@ class OldmanServer(
     def shutdown_tasks(
         self, timeout: float | None = None, increment: float = 0.1
     ) -> None:
-        """Cancel all tasks except the server task.
+        """Cancel the registered tasks, except those of the servers.
 
-        This method is used to cancel all tasks except the server task. It
-        iterates through the task registry, cancelling all tasks except the
-        server task, and then waits for the tasks to complete. Optionally, you
-        can provide a timeout and an increment to control how long the method
-        will wait for the tasks to complete.
-
-        Args:
-            timeout (Optional[float]): The amount of time to wait for the tasks
-                to complete. Defaults to `None`.
-            increment (float): The amount of time to wait between checks for
-                whether the tasks have completed. Defaults to `0.1`.
+        It does not wait for them to end: the server does, when it stops. The
+        arguments are Sanic's, for that wait, and have no effect.
         """
         for task in self.tasks:
             if task.get_name() != "RunServer":
                 cancel_once(task)
 
-        if timeout is None:
-            timeout = self.config.GRACEFUL_SHUTDOWN_TIMEOUT
+    async def _end_tasks(self, timeout: float, keep: Task | None = None) -> None:
+        """Cancel the registered tasks, except those of the servers and `keep`,
+        and wait for them to end, with those they start meanwhile: the app
+        stops, or its start has failed. Those still running after `timeout`
+        seconds are left behind, with a warning."""
+        loop = get_running_loop()
+        deadline = loop.time() + timeout
 
-        while len(self._task_registry) and timeout:
-            with suppress(RuntimeError):
-                running_loop = get_running_loop()
-                running_loop.run_until_complete(asyncio.sleep(increment))
-            self.purge_tasks()
-            timeout -= increment
+        def running():
+            return [
+                task
+                for task in self.tasks
+                if not task.done()
+                and task is not keep
+                and task.get_name() != "RunServer"
+                and task.get_loop() is loop  # else an earlier run's
+            ]
+
+        while tasks := running():
+            for task in tasks:
+                cancel_once(task)
+            await wait(tasks, timeout=max(deadline - loop.time(), 0))
+            if loop.time() >= deadline:
+                break
+        if left := running():
+            error_logger.warning(
+                "Tasks still running after they were cancelled: %s",
+                ", ".join(task.get_name() for task in left),
+            )
+        self.purge_tasks()
+
+    async def _end_run(self, timeout: float) -> None:
+        """End what runs beside the server that stops: the tasks, and the
+        servers of further addresses and applications (_run_server). These wait
+        for their own tasks as long as this one does, and for their listeners,
+        as this one, without a limit."""
+        loop = get_running_loop()
+        servers = [
+            task
+            for task in self.tasks
+            if task.get_name() == "RunServer" and task.get_loop() is loop
+        ]
+        for task in servers:  # app.stop() has, a start that failed has not
+            cancel_once(task)
+        await self._end_tasks(timeout)
+        if servers:
+            await wait(servers)
+        self.purge_tasks()
 
     @property
     def tasks(self) -> Iterable[Task[Any]]:

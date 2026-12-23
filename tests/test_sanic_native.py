@@ -458,6 +458,36 @@ def test_native_sanic_shutdown_listener_failure_still_closes_runtime_and_tasks()
     uvloop.run(scenario())
 
 
+def test_native_sanic_ends_tasks_in_time_and_not_its_own(caplog):
+    # serve() waited for them without a limit; the task it runs in may be one.
+    OldmanServer, _, serve = api()
+    async def scenario():
+        app = OldmanServer("native_stop_tasks", configure_logging=False)
+        app.config.GRACEFUL_SHUTDOWN_TIMEOUT = .2
+        over = asyncio.Event()
+        async def stubborn():
+            while not over.is_set():
+                try:
+                    await over.wait()
+                except asyncio.CancelledError:
+                    pass
+        @app.get("/")
+        async def handler(req):
+            return text("ok")
+        async def owner():
+            async with serve(app, config(application_dispatch_all=True)):
+                app.add_task(stubborn(), name="stubborn")
+                app.add_task(asyncio.current_task(), name="owner")
+                await asyncio.sleep(0)
+            assert not asyncio.current_task().cancelling()
+            return "went on"
+        assert await asyncio.wait_for(owner(), 5) == "went on"
+        assert "were cancelled: stubborn" in caplog.text and "owner" not in caplog.text
+        over.set()
+        await asyncio.wait([app.get_task("stubborn")], timeout=1)
+    uvloop.run(scenario())
+
+
 def test_native_sanic_after_start_failure_closes_listening_runtime():
     OldmanServer, _, serve = api()
     async def scenario():

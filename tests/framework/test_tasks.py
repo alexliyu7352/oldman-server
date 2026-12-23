@@ -1,7 +1,7 @@
 import asyncio
 
 from asyncio.tasks import Task
-from unittest.mock import Mock, call
+from unittest.mock import Mock
 
 import pytest
 
@@ -126,10 +126,71 @@ def test_shutdown_tasks_on_app_stop():
 
     app.test_client.get("/")
 
-    app.shutdown_tasks.call_args == [
-        call(timeout=0),
-        call(15.0),
-    ]
+    app.shutdown_tasks.assert_called_once_with()
+
+
+async def test_shutdown_tasks_leaves_the_servers(app: OldmanServer):
+    task = app.add_task(dummy(3), name="dummy")
+    server = app.add_task(dummy(3), name="RunServer")
+
+    await asyncio.sleep(0)
+    app.shutdown_tasks()
+    await asyncio.wait([task], timeout=1)
+
+    assert task.cancelled()
+    assert not server.cancelling()
+    server.cancel()
+
+
+def test_shutdown_tasks_leaves_those_of_an_earlier_run(app: OldmanServer):
+    # One that did not end in time: its loop is closed, and cancelling raises.
+    earlier = asyncio.new_event_loop()
+    left = app.add_task(earlier.create_task(asyncio.sleep(3), name="left"), name="left")
+    earlier.run_until_complete(asyncio.sleep(0))
+    earlier.close()
+
+    app.shutdown_tasks()
+    asyncio.run(app._end_tasks(1))
+
+    assert not left.done()
+    left._log_destroy_pending = False
+
+
+async def test_a_stop_cancels_a_task_that_an_earlier_cancellation_woke(app: OldmanServer):
+    # Task.cancelling() stays above zero for one that goes on.
+    async def worker():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            pass
+        await asyncio.Event().wait()
+
+    task = app.add_task(worker(), name="worker")
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done() and task.cancelling()
+
+    await asyncio.wait_for(app._end_tasks(5), 1)
+
+    assert task.cancelled()
+
+
+async def test_a_task_that_begins_while_the_tasks_end_ends_as_well(app: OldmanServer):
+    begun = []
+
+    async def first():
+        try:
+            await asyncio.Event().wait()
+        finally:
+            begun.append(app.add_task(asyncio.Event().wait(), name="second"))
+
+    app.add_task(first(), name="first")
+    await asyncio.sleep(0)
+
+    await asyncio.wait_for(app._end_tasks(5), 1)
+
+    assert begun[0].cancelled() and not list(app.tasks)
 
 
 async def test_task_result_is_preserved(app: OldmanServer):

@@ -1589,15 +1589,6 @@ async def create_server(app, config, sockets, claim):
         claim.release()
 
 
-async def _cancel_tasks(app, owner):
-    tasks = [task for task in app.tasks if task not in (asyncio.current_task(), owner)]
-    for task in tasks:
-        task.cancel()
-    if tasks:
-        await asyncio.gather(*tasks, return_exceptions=True)
-    app.purge_tasks()
-
-
 @asynccontextmanager
 async def serve(app, config):
     """Own the native runtime and the application's listeners, including failure cleanup.
@@ -1643,7 +1634,7 @@ async def serve(app, config):
                 actions.append(lambda: app._server_event("shutdown", "before"))
             if engine is not None:
                 actions.append(engine.aclose)
-            actions.append(lambda: _cancel_tasks(app, owner))
+            actions.append(lambda: app._end_tasks(app.config.GRACEFUL_SHUTDOWN_TIMEOUT, keep=owner))
             if initialized:
                 actions.append(lambda: app._server_event("shutdown", "after"))
             for action in actions:

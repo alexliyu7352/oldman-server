@@ -95,8 +95,9 @@ _cancelled: WeakSet[Task] = WeakSet()
 def cancel_once(task: Task) -> None:
     """Cancel a task because the app stops, unless a stop has already: another
     cancellation would interrupt its cleanup. (Task.cancelling() does not tell:
-    it counts one that the task took earlier, and went on after, as well.)"""
-    if task not in _cancelled:
+    it counts one that the task took earlier, and went on after, as well.) One
+    that an earlier run left behind, whose loop is closed, stays as it is."""
+    if task not in _cancelled and not task.get_loop().is_closed():
         _cancelled.add(task)
         task.cancel()
 
@@ -616,7 +617,7 @@ class StartupMixin(metaclass=AppMeta):
         if terminate and hasattr(self, "multiplexer"):
             self.multiplexer.terminate()
         if self.state.stage is not ServerStage.STOPPED:
-            self.shutdown_tasks(timeout=0)  # type: ignore
+            self.shutdown_tasks()  # type: ignore
             for task in all_tasks():
                 with suppress(AttributeError):
                     if task.get_name() == "RunServer":
@@ -1343,8 +1344,14 @@ class StartupMixin(metaclass=AppMeta):
                         message = "".join(message_parts)
                         error_logger.warning(message, exc_info=True)
                         continue
-                    primary.add_task(
-                        self._run_server(app, server_info), name="RunServer"
+                    # All of one name, by which stop() finds them; each is
+                    # registered, for the primary to wait for it as it stops.
+                    primary._task_registry[f"RunServer {id(server_info)}"] = (
+                        primary.add_task(
+                            self._run_server(app, server_info),
+                            name="RunServer",
+                            register=False,
+                        )
                     )
 
     async def _run_server(

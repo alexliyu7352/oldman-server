@@ -249,17 +249,31 @@ def _stop_with_parent(stop: _Stop) -> None:
         stop(SIGTERM)
 
 
+# By loop: the SystemExit of a task that called sys.exit() as the server
+# stopped, for _run_server_forever to raise after the last step.
+_exits: dict[asyncio.AbstractEventLoop, SystemExit] = {}
+
+
 def _run_shutdown_coro(loop, coro):
     """Run a coroutine of the stop to its end, however often the loop is
     stopped meanwhile: app.stop() again, from a listener or from a task as it
     ends, ends only that run of the loop, with a RuntimeError. The same task
     then runs on in the next: the coroutine is never started a second time, so
-    its own errors, RuntimeError included, propagate.
+    its own errors, RuntimeError included, propagate. sys.exit() in another
+    task, as it cleans up, ends only that run as well, and is kept (_exits).
     """
     task = loop.create_task(coro())
     while True:
         try:
             return loop.run_until_complete(task)
+        except SystemExit as error:
+            if (
+                task.done()
+                and not task.cancelled()
+                and task.exception() is error
+            ):
+                raise
+            _exits.setdefault(loop, error)
         except (RuntimeError, KeyboardInterrupt):
             # KeyboardInterrupt: a signal during select (asyncio's loop).
             if task.done() or loop.is_closed():
@@ -324,9 +338,13 @@ def _startup_interrupted(stop) -> None:
 
 
 def _release_unstarted(loop, app):
-    """after_server_stop for a server that did not start (its start failed, or
-    a stop signal ended it): it releases what before_server_start set up. Its
-    own failure is logged; a start failure is the one that propagates."""
+    """The tasks of a server that did not start (its start failed, or a stop
+    signal ended it) end, then after_server_stop releases what
+    before_server_start set up. Its own failure is logged; a start failure is
+    the one that propagates (not a sys.exit() of one of the tasks)."""
+    _run_shutdown_coro(
+        loop, partial(app._end_run, app.config.GRACEFUL_SHUTDOWN_TIMEOUT)
+    )
     try:
         _run_shutdown_coro(
             loop, partial(app._server_event, "shutdown", "after")
@@ -335,6 +353,8 @@ def _release_unstarted(loop, app):
         error_logger.exception(
             "Exception in after_server_stop of a server that did not start"
         )
+    finally:
+        _exits.pop(loop, None)
 
 
 def _run_before_start(loop, app, stop) -> bool:
@@ -417,6 +437,8 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
                 step()
         except BaseException as error:
             errors.append(error)
+    if loop in _exits:
+        errors.append(_exits.pop(loop))
 
     if heartbeat is not None:
         # Through the stop as well: a worker draining its requests is alive.
@@ -562,7 +584,7 @@ def _serve_native(
                 engine.abandon()
             claim.release()
             close_sockets()
-        app.shutdown_tasks(graceful)
+        _run_shutdown_coro(loop, partial(app._end_run, graceful))
         try:
             app.set_serving(False)
         except (BrokenPipeError, ConnectionResetError, EOFError):
@@ -712,7 +734,9 @@ def _serve_http_1(
             _run_shutdown_coro(loop, partial(asyncio.sleep, 0.1))
             start_shutdown = start_shutdown + 0.1
 
-        app.shutdown_tasks(graceful - start_shutdown)
+        _run_shutdown_coro(
+            loop, partial(app._end_run, graceful - start_shutdown)
+        )
 
         # Force close non-idle connection after waiting for
         # graceful_shutdown_timeout

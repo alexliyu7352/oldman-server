@@ -526,6 +526,195 @@ def test_a_stop_during_the_stop_ends_nothing_early(tmp_path):
     assert "Traceback" not in text and code == 0, text
 
 
+# A task that needs the event loop for its cleanup; the listeners after it.
+BACKGROUND = """
+        async def background(app):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.3)
+                print("background ended", flush=True)
+
+        @app.before_server_start
+        async def begin(app):
+            app.add_task(background, name="background")
+
+        def up():
+            asyncio.get_running_loop().call_later(0.2, lambda: print("up", flush=True))
+"""
+
+
+@pytest.mark.parametrize("listener", ["before_server_start", "after_server_start"])
+@pytest.mark.parametrize("how", ["fails", "is interrupted"])
+def test_a_start_that_does_not_end_ends_its_tasks(tmp_path, listener, how):
+    # The process waited for them without running the loop, for ever, and did
+    # not say why the start failed.
+    code, text = stop_single(tmp_path, BACKGROUND + f"""
+        @app.{listener}
+        async def start(app):
+            await asyncio.sleep(0.1)
+            if {how == "fails"}:
+                raise RuntimeError("no database")
+            up()
+            await asyncio.Event().wait()
+        """, None if how == "fails" else b"up")
+    assert text.index("background ended") < text.index("stopped"), text
+    if how == "fails":
+        assert "RuntimeError: no database" in text and code, text
+    else:
+        assert "Startup interrupted by a stop signal" in text and code == 0, text
+
+
+def test_a_stop_lets_tasks_clean_up(tmp_path):
+    # The event loop runs for it, and they are cancelled once. One that they
+    # start meanwhile ends as well; one that stops the app again changes nothing.
+    code, text = stop_single(tmp_path, BACKGROUND + """
+        async def successor(app):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                print("successor ended", flush=True)
+
+        async def watchdog(app):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.1)
+                app.add_task(successor, name="successor")
+                await asyncio.sleep(0.05)  # it begins
+                app.stop()
+                await asyncio.sleep(0.05)
+                print("watchdog ended", flush=True)
+
+        @app.after_server_start
+        async def started(app):
+            app.add_task(watchdog, name="watchdog")
+            up()
+        """)
+    for name in ("background", "watchdog", "successor"):
+        assert f"{name} ended" in text.split("stopped")[0], text
+    assert "Traceback" not in text and code == 0, text
+
+
+# A task that ends the process as it ends, while the others still do.
+LEAVING = BACKGROUND + """
+        async def leaving(app):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.1)
+                sys.exit(3)
+
+        @app.before_server_start
+        async def begin_leaving(app):
+            app.add_task(leaving, name="leaving")
+"""
+
+
+def test_a_task_that_exits_as_it_ends_leaves_the_others_to_end(tmp_path):
+    code, text = stop_single(tmp_path, LEAVING + """
+        @app.after_server_start
+        async def started(app):
+            up()
+        """)
+    assert "background ended" in text and "stopped" in text and code == 3, text
+
+
+def test_a_task_that_exits_while_a_request_drains_leaves_the_stop_to_end(tmp_path):
+    code, text = stop_single(tmp_path, LEAVING + """
+        app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.5
+
+        @app.get("/slow")
+        async def slow(request):
+            up()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                print("request ended", flush=True)
+
+        @app.after_server_start
+        async def started(app):
+            port = app.state.server_info[0].settings["port"]
+            _, app.ctx.writer = await asyncio.open_connection("127.0.0.1", port)
+            app.ctx.writer.write(b"GET /slow HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+        """)
+    order = [text.find(mark) for mark in ("stopping", "background ended", "request ended", "stopped")]
+    assert -1 not in order and order == sorted(order) and code == 3, text
+
+
+@pytest.mark.parametrize("how", ["fails", "is interrupted"])
+def test_a_task_that_exits_does_not_hide_a_start_that_does_not_end(tmp_path, how):
+    code, text = stop_single(tmp_path, LEAVING + f"""
+        @app.before_server_start
+        async def connect(app):
+            await asyncio.sleep(0.05)
+            if {how == "fails"}:
+                raise RuntimeError("no database")
+            up()
+            await asyncio.Event().wait()
+        """, None if how == "fails" else b"up")
+    assert "background ended" in text and "stopped" in text, text
+    assert ("RuntimeError: no database" in text and code == 1) if how == "fails" else code == 0, text
+
+
+def test_a_task_that_ignores_its_cancellation_is_left_behind(tmp_path):
+    # Also by the next run in the process, which has its own to wait for.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    began = time.monotonic()
+    code, text = stop_single(tmp_path, f"""
+        import signal
+
+        app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.5
+
+        async def stubborn(app):
+            while True:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+
+        async def polite(app):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.1)
+                print("polite ended", flush=True)
+
+        @app.after_server_start
+        async def ready(app):
+            if app.ctx.runs == 1:
+                app.add_task(stubborn, name="stubborn")
+            app.add_task(polite, name="polite")
+            asyncio.get_running_loop().call_later(0.2, os.kill, os.getpid(), signal.SIGTERM)
+
+        for app.ctx.runs in (1, 2):
+            app.run(host="127.0.0.1", port={port}, single_process=True, access_log=False)
+            print("run", app.ctx.runs, "is over", flush=True)
+        sys.exit()
+        """, None)
+    first, second = text.split("run 1 is over")
+    assert "Tasks still running after they were cancelled: stubborn" in first, text
+    assert "polite ended" in first and "polite ended" in second and "run 2 is over" in second, text
+    assert "still running" not in second and code == 0, text
+    assert time.monotonic() - began < 10, text
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_worker_that_fails_to_start_with_a_task_running_ends_the_service(tmp_path):
+    process = start(tmp_path, BACKGROUND + """
+        @app.after_server_start
+        async def fail(app):
+            raise RuntimeError("no database")
+        """)
+    text = finish(process)
+    assert "background ended" in text, text
+    assert "RuntimeError: no database" in text, text
+    assert "main process stopped" in text, text
+    assert session_gone(process.pid), text
+
+
 def test_workers_end_when_the_main_process_is_killed(tmp_path):
     process = start(
         tmp_path,
