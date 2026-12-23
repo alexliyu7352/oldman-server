@@ -4,6 +4,21 @@
 
 本包只服务明文 HTTP/1.1，TLS 由前端代理终止；进程由 systemd 或上层框架（如 oldman）的服务命令管理。
 
+## worker 数
+
+每个 worker 是一个进程，只有一个线程执行 Python 代码。应用的计算（业务逻辑、ORM、模板、序列化）都在这个线程上，能用上多少 CPU 由 worker 数决定。网络收发和 HTTP 解析只占很小一部分，不需要为它预留核。
+
+| 情况 | 设置 |
+|---|---|
+| 服务独占一台机器 | `fast=True`（每个逻辑 CPU 一个 worker），或 `workers` 等于物理核数 |
+| 同一台机器上还有数据库、任务队列等程序 | `workers` 等于留给本服务的核数 |
+| 容器用 `--cpus` 等配额限制 CPU | `workers` 等于配额的核数。`fast=True` 按能看到的 CPU 数启动，不看配额 |
+| 只能有一个进程（如状态保存在内存里） | `workers=1`，网络收发自动使用另外的核 |
+
+- worker 数接近物理核数时，网络收发在各 worker 的 Python 线程上进行，不限制 CPU，每个核都能执行 Python。worker 较少时，空闲的核用于网络线程，见 [CPU 分配](native-host.md#cpu-分配)。那张表说明给定 worker 数时 CPU 如何分配，不是推荐的 worker 数。
+- 内存占用和数据库连接数随 worker 数增加。每个 worker 有自己的连接池，总连接数是连接池大小乘以 worker 数。
+- handler 里的阻塞调用（同步的数据库驱动、`requests` 等）会让同一个 worker 的其他请求一起等待。改用异步客户端，或放进 `asyncio.to_thread`。
+
 ## 用 systemd 管理
 
 多 worker 的服务在 unit 里设 `KillMode=mixed`：停止时 SIGTERM 只发给主进程，由主进程按顺序停止各 worker、等它们收尾后退出；主进程退出之后（或 `TimeoutStopSec` 到期时），systemd 再以 SIGKILL 结束剩下的进程。默认的 `control-group` 同时向每个进程发 SIGTERM：worker 照样只停止一次、照常收尾，但 `app.manager.manage()` 启动的进程等也同时各自停止，不再由主进程按顺序安排。`TimeoutStopSec`（默认 90 秒）要大于主进程强制结束 worker 的期限，即 2 × `GRACEFUL_SHUTDOWN_TIMEOUT` + 5 秒。

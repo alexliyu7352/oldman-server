@@ -4,6 +4,21 @@ English | [简体中文](../zh/deployment.md)
 
 This package serves plain HTTP/1.1 only, and a front proxy terminates TLS; processes are managed by systemd or by the service commands of a higher-level framework (such as oldman).
 
+## Number of workers
+
+Each worker is a process in which one thread runs Python code. The application's own computing (business logic, ORM, templates, serialization) happens on that thread, so the number of workers decides how much CPU it can use. Network I/O and HTTP parsing take a small part and need no cores set aside.
+
+| Situation | Setting |
+|---|---|
+| The service has the machine to itself | `fast=True` (one worker per logical CPU), or `workers` equal to the number of physical cores |
+| A database, a task queue or other programs run on the same machine | `workers` equal to the number of cores left for the service |
+| A container with a CPU quota (such as `--cpus`) | `workers` equal to the quota in cores. `fast=True` counts the CPUs it can see, not the quota |
+| Only one process is possible (for example, state kept in memory) | `workers=1`; network I/O uses other cores by itself |
+
+- With about as many workers as physical cores, each worker does its network I/O on its Python thread, the CPUs are not restricted, and every core can run Python. With fewer workers, the spare cores go to network threads, see [CPU allocation](native-host.md#cpu-allocation). The table there says how CPUs are allocated for a given number of workers; it does not recommend a number.
+- Memory use and database connections grow with the number of workers. Each worker has its own connection pool, so the total is the pool size times the number of workers.
+- A blocking call in a handler (a synchronous database driver, `requests`) makes the other requests of the same worker wait. Use an asynchronous client, or `asyncio.to_thread`.
+
 ## Under systemd
 
 For a service with several workers, set `KillMode=mixed` in the unit: a stop then sends SIGTERM to the main process only, which stops the workers in order, waits for them to finish and exits; once it has exited (or when `TimeoutStopSec` expires), systemd ends the processes left with SIGKILL. The default `control-group` sends SIGTERM to every process at once: the workers still stop once and finish as usual, but processes started with `app.manager.manage()` and the like also stop on their own at the same time, outside the main process's order. `TimeoutStopSec` (90 s by default) must be longer than the time after which the main process kills workers, 2 × `GRACEFUL_SHUTDOWN_TIMEOUT` + 5 s.
