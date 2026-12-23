@@ -8,11 +8,12 @@ from oldman_server.routing.exceptions import (
     ParameterNameConflicts,
     RouteExists,
 )
+from oldman_server.testing.reusable import ReusableClient
 from oldman_server.testing.testing import TestClient
 
 from oldman_server import Blueprint, OldmanServer
 from oldman_server.constants import HTTP_METHODS
-from oldman_server.exceptions import NotFound, OldmanServerException, ServerError
+from oldman_server.exceptions import NotFound, OldmanServerException, ServerError, URLBuildError
 from oldman_server.request import Request
 from oldman_server.response import empty, json, text
 
@@ -1322,3 +1323,28 @@ def test_ext_constraints_select_the_route(app: OldmanServer):
     _, response = app.test_client.get("/images/cat.png")
     assert response.status == 404
     assert "/images/cat.png" in response.text
+
+
+def test_a_route_added_while_serving_takes_a_url_already_seen(app: OldmanServer):
+    # The router kept what it had found for the URL, and for the name that
+    # url_for() had not.
+    @app.get("/items/<name>")
+    async def item(request, name):
+        return text(f"item {name}")
+
+    @app.post("/change")
+    async def change(request):
+        with pytest.raises(URLBuildError):
+            request.app.url_for("seven")
+        with request.app.amend():
+            request.app.add_route(lambda request: text("the seven"), "/items/7", name="seven")
+            request.app.add_route(lambda request, id: text(f"number {id}"), "/items/<id:int>", name="number")
+        return text(request.app.url_for("seven"))
+
+    client = ReusableClient(app)
+    with client:
+        for path, before in (("/items/7", "item 7"), ("/items/8", "item 8"), ("/items/x", "item x")):
+            assert client.get(path)[1].text == before
+        assert client.post("/change")[1].text == "/items/7"
+        for path, after in (("/items/7", "the seven"), ("/items/8", "number 8"), ("/items/x", "item x")):
+            assert client.get(path)[1].text == after

@@ -289,6 +289,8 @@ class Router(BaseRouter):
 
         return route
 
+    _standard_find_route_by_view_name = find_route_by_view_name
+
     @property
     def routes_all(self) -> dict[tuple[str, ...], Route]:
         """Return all routes in the router.
@@ -355,6 +357,9 @@ class Router(BaseRouter):
         self._routing_requires_host = any(route.requirements for route in self.routes)
         self._native_routes = None if self._routing_requires_host else {}
         self._native_table = None
+        # What they found before (the caches are the class's: every router's).
+        Router._standard_get.cache_clear()
+        Router._standard_find_route_by_view_name.cache_clear()
 
     def reset(self) -> None:
         self._routing_requires_host = True
