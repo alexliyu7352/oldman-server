@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Release wheels, built inside a manylinux_2_28 container (the GitHub workflows
-# run it there, on x86_64 and on aarch64):
+# run it there, on x86_64 and on aarch64; Docker needs --security-opt
+# seccomp=unconfined for io_uring, which the training run serves with too):
 #   1. liburing and Asio from the source archives dependency-lock.json pins
 #      (scripts/fetch_sources.py checks their SHA-256); liburing is built into
 #      a prefix, for the runtime's io_uring build to link statically;
