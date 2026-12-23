@@ -129,8 +129,9 @@ def train(port, rounds):
     for round_ in range(rounds):
         # All send before any answer is read, as many clients at once do.
         sent = [REQUESTS[(round_ + i) % len(REQUESTS)] for i in range(CONNECTIONS)]
-        for sock, ((data, _), _) in zip(sockets, sent):
-            sock.sendall(data)
+        for i, (sock, ((data, _), _)) in enumerate(zip(sockets, sent)):
+            # Many URLs come once: an id of their own.
+            sock.sendall(data.replace(b"/user/7 ", b"/user/%d " % (round_ * CONNECTIONS + i)))
         for sock, ((_, method), status) in zip(sockets, sent):
             answer(sock, method, status)
         index = round_ % CONNECTIONS  # some connections are new
