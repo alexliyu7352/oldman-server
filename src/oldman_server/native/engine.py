@@ -637,11 +637,10 @@ class Engine:
             self._close_stream(request_id)  # another task may wait below
             return
         while stream.unacked > STREAM_WINDOW:
-            stream.waiter = self._loop.create_future()
-            try:
-                await stream.waiter
-            finally:
-                stream.waiter = None
+            # One future for every task that waits here; none of them cancels it.
+            if stream.waiter is None or stream.waiter.done():
+                stream.waiter = self._loop.create_future()
+            await asyncio.shield(stream.waiter)
 
     def stream_write(self, request_id, shard, body):
         """Queue stream data without waiting for the window (a transport's

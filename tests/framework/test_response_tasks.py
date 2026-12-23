@@ -60,3 +60,36 @@ async def test_the_end_of_a_response_ends_a_send_that_waits(end):
         await until(app.ctx.task.done)
         assert app.ctx.task.cancelled() or app.ctx.task.exception()
         writer.close()
+
+
+async def test_several_tasks_may_wait_in_send():
+    # One of them gives up, which does not concern the others.
+    app = OldmanServer("TwoSend")
+
+    @app.get("/")
+    async def index(request):
+        response = await request.respond()
+
+        async def send():
+            for _ in range(30):
+                await response.send(PIECE)
+
+        async def give_up():
+            with pytest.raises(TimeoutError):
+                async with asyncio.timeout(0.2):
+                    await send()
+
+        async with asyncio.TaskGroup() as tasks:
+            tasks.create_task(send())
+            tasks.create_task(give_up())
+            tasks.create_task(send())
+        await response.eof()
+
+    async with app.async_test_client as client:
+        reader, writer = await ask(client.port)
+        await asyncio.sleep(0.5)
+        with pytest.raises(asyncio.IncompleteReadError) as answer:
+            await asyncio.wait_for(reader.readexactly(1 << 30), 5)
+        assert answer.value.partial.count(b"x" * 1000) >= 60 * 99
+        assert answer.value.partial.endswith(b"0\r\n\r\n")
+        writer.close()
