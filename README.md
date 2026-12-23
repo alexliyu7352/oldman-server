@@ -8,18 +8,18 @@ On Linux the native host serves by default: native shards do the network I/O, HT
 
 ## Performance
 
-Paired against stock Sanic 25.12.1 on the same machine and the same server CPUs, both on uvloop (AMD Ryzen 7 3800X, Linux 5.15, CPython 3.14, 2026-12-21):
+Paired against stock Sanic 25.12.1 on the same machine and the same server CPUs, both on uvloop (AMD Ryzen 7 3800X, Linux 5.15, CPython 3.14, 2026-12-22):
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |
 |---|---:|---:|---:|
-| Single process (3 cores), small JSON | 160,096 | 78,156 | 2.05 |
-| Single process (3 cores), echo a 1 KiB body | 133,323 | 67,016 | 1.99 |
-| Single process (3 cores), handler waits a 1 ms timer | 118,328 | 85,244 | 1.39 |
-| 4 workers (4 cores), small JSON | 250,809 | 100,686 | 2.49 |
-| 4 workers (4 cores), echo a 1 KiB body | 224,168 | 86,610 | 2.59 |
-| 4 workers (4 cores), handler waits a 1 ms timer | 188,573 | 105,785 | 1.78 |
+| Single process (3 cores), small JSON | 161,664 | 76,120 | 2.12 |
+| Single process (3 cores), echo a 1 KiB body | 135,405 | 66,306 | 2.04 |
+| Single process (3 cores), handler waits a 1 ms timer | 119,545 | 84,570 | 1.42 |
+| 4 workers (4 cores), small JSON | 312,597 | 100,142 | 3.13 |
+| 4 workers (4 cores), echo a 1 KiB body | 275,074 | 85,826 | 3.21 |
+| 4 workers (4 cores), handler waits a 1 ms timer | 194,409 | 104,714 | 1.86 |
 
-Against other Python frameworks (the apps and routes of web-frameworks-benchmark, driven by wrk, ranked by CPU per request with the server's 2 CPUs saturated): oldman-server 0.1.0 takes 13.6 µs, first among the frameworks, ahead of wred 0.13 (14.1), oxapy 0.11.5 (15.9), stock Sanic (29.2) and FastAPI (67.9). A bare function served without the framework takes 9.12 µs, also first (weft 0.1.1: 9.94, fastpysgi 0.6: 10.14).
+Against other Python frameworks (the apps and routes of web-frameworks-benchmark, driven by wrk, ranked by CPU per request with the server's 2 CPUs saturated): oldman-server 0.1.1 takes 10.4 µs, first of the 14 frameworks measured, ahead of Django-Bolt 0.14 (12.3 with synchronous handlers, 13.2 with async ones), wred 0.15 (12.6), oxapy 0.11.7 (16.1), stock Sanic (29.5) and FastAPI (78.5). A bare function served without the framework takes 8.5 µs, narrowly first (weft 0.3.0: 8.7, fastpysgi 0.6: 10.2).
 
 CPU per request, latency, io_uring, static files, the changes by stage and how to reproduce them are in [Benchmarks](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/benchmarks.md).
 
