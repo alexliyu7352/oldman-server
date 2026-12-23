@@ -2054,19 +2054,25 @@ class OldmanServer(
             )
         self.purge_tasks()
 
-    async def _end_run(self, timeout: float) -> None:
-        """End what runs beside the server that stops: the tasks, and the
-        servers of further addresses and applications (_run_server). These wait
-        for their own tasks as long as this one does, and for their listeners,
-        as this one, without a limit."""
-        loop = get_running_loop()
+    def _stop_servers(self, loop: AbstractEventLoop) -> list[Task]:
+        """Cancel the servers of further addresses and applications, as
+        app.stop() does (a start that failed or was interrupted has not).
+        Their tasks."""
         servers = [
             task
             for task in self.tasks
             if task.get_name() == "RunServer" and task.get_loop() is loop
         ]
-        for task in servers:  # app.stop() has, a start that failed has not
+        for task in servers:
             cancel_once(task)
+        return servers
+
+    async def _end_run(self, timeout: float) -> None:
+        """End what runs beside the server that stops: the tasks, and the
+        servers of further addresses and applications (_run_server). These wait
+        for their own tasks as long as this one does, and for their listeners,
+        as this one, without a limit."""
+        servers = self._stop_servers(get_running_loop())
         await self._end_tasks(timeout)
         if servers:
             await wait(servers)
@@ -2473,6 +2479,8 @@ class OldmanServer(
             f"Triggering server events: {event}", extra={"verbosity": 1}
         )
         reverse = concern == "shutdown"
+        if concern == "init":
+            self.state.after_start_began = action == "after"
         if loop is None:
             loop = self.loop
         await self.dispatch(

@@ -426,6 +426,8 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
             # What fails from here is the stop of a server that ran, not a
             # failed start (worker_serve tells the manager accordingly).
             stop.app.state.is_stopping = True
+        # The other servers stop beside this one, not after it.
+        stop.app._stop_servers(loop)
 
     for step in (
         partial(_run_shutdown_coro, loop, before_stop) if began else None,

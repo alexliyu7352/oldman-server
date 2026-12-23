@@ -701,6 +701,293 @@ def test_a_task_that_ignores_its_cancellation_is_left_behind(tmp_path):
     assert time.monotonic() - began < 10, text
 
 
+def free_ports(count: int) -> list[int]:
+    probes = [socket.socket() for _ in range(count)]
+    try:
+        for probe in probes:
+            probe.bind(("127.0.0.1", 0))
+        return [probe.getsockname()[1] for probe in probes]
+    finally:
+        for probe in probes:
+            probe.close()
+
+
+# A second application, served beside the first.
+SECOND = BACKGROUND + """
+        second = OldmanServer("Second")
+        second.add_route(index, "/")
+        second.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.5
+        second.prepare(host="127.0.0.1", port=PORT, single_process=True, access_log=False)
+
+        @second.after_server_stop
+        async def second_stopped(app):
+            print("Second stopped", flush=True)
+"""
+
+
+@pytest.mark.parametrize("how", ["stops", "fails", "is interrupted"])
+def test_every_address_and_application_is_stopped(tmp_path, how):
+    # The servers beside the first one: the second application takes longer
+    # than the others to stop, and has a task of its own.
+    ports = free_ports(3)
+    code, text = stop_single(tmp_path, BACKGROUND.replace('"background ended"', 'app.name, "background ended"') + f"""
+        second, third = OldmanServer("Second"), OldmanServer("Third")
+        second.before_server_start(begin)
+
+        @second.before_server_stop
+        async def slowly(app):
+            await asyncio.sleep(0.5)
+
+        for each in (second, third):
+            each.add_route(index, "/")
+
+            @each.after_server_stop
+            async def ended(app):
+                print(app.name, "ended", flush=True)
+
+        app.prepare(host="127.0.0.1", port={ports[0]}, single_process=True, access_log=False)
+        second.prepare(host="127.0.0.1", port={ports[1]}, single_process=True, access_log=False)
+        third.prepare(host="127.0.0.1", port={ports[2]}, single_process=True, access_log=False)
+
+        @app.after_server_start
+        async def start(app):
+            if {how == "fails"}:
+                raise RuntimeError("no database")
+            up()
+            if {how == "is interrupted"}:
+                await asyncio.Event().wait()
+        """, None if how == "fails" else b"up")
+    assert "ManagerFailures background ended" in text and "Third ended" in text, text
+    assert text.index("ManagerFailures background ended") < text.index("stopped"), text
+    assert text.index("Second background ended") < text.index("Second ended"), text
+    assert text.count("stopping") == text.count("stopped") == 2, text  # app's, at its two addresses
+    assert ("RuntimeError: no database" in text and code) if how == "fails" else code == 0, text
+
+
+@pytest.mark.parametrize("error", ["RuntimeError", "asyncio.CancelledError"])
+def test_a_second_application_stops_in_every_step(tmp_path, error):
+    # Whatever happens meanwhile: the first application is stopped again, by
+    # its task; the second's before_server_stop, which runs while its address
+    # still answers, takes its time and fails; a task of the second does not end.
+    port = str(free_ports(1)[0])
+    code, text = stop_single(tmp_path, SECOND.replace("PORT", port) + """
+        async def watchdog(app):
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.05)
+                app.stop()
+
+        async def stubborn(app):
+            while True:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    pass
+
+        @app.after_server_start
+        async def started(app):
+            app.add_task(watchdog, name="watchdog")
+            up()
+
+        @second.before_server_start
+        async def begin_second(app):
+            app.add_task(background, name="background")
+            app.add_task(stubborn, name="stubborn")
+
+        @second.before_server_stop
+        async def fail(app):
+            await asyncio.sleep(0.2)
+            _, writer = await asyncio.open_connection("127.0.0.1", PORT)
+            writer.close()
+            print("Second stopping", flush=True)
+            raise ERROR("cannot flush")
+        """.replace("PORT", port).replace("ERROR", error))
+    order = [text.find(mark) for mark in (
+        "Second stopping", "background ended", "were cancelled: stubborn", "Second stopped", "Server Stopped")]
+    assert -1 not in order and order == sorted(order), text
+    assert "Exception while Second stops" in text and "Error: cannot flush" in text, text
+    assert "never retrieved" not in text and code == 0, text
+
+
+@pytest.mark.parametrize("uvloop", [True, False])
+@pytest.mark.parametrize("path", ["/", "/slow"])
+def test_a_client_of_another_address_does_not_hold_the_stop(tmp_path, uvloop, path):
+    # Its connection stays open, idle or with a request that is not answered in
+    # time. asyncio's own server waits for it to close. (Python 3.14's closes
+    # an idle one itself, where it is stopped by cancelling serve_forever().)
+    began = time.monotonic()
+    code, text = stop_single(tmp_path, f"""
+        app.config.USE_UVLOOP = {uvloop}
+        app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.5
+        app.prepare(host="127.0.0.1", port={free_ports(1)[0]}, single_process=True, access_log=False)
+
+        async def client(app):
+            other = app.state.server_info[1].settings["port"]
+            reader, app.ctx.writer = await asyncio.open_connection("127.0.0.1", other)
+            app.ctx.writer.write(b"GET {path} HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+            print("up", await reader.readline(), flush=True)
+
+        @app.get("/slow")
+        async def slow(request):
+            print("up", flush=True)
+            await asyncio.Event().wait()
+
+        @app.after_server_start
+        async def started(app):
+            app.ctx.client = asyncio.create_task(client(app))
+        """)
+    assert ("200 OK" in text) is (path == "/") and text.count("stopped") == 2 and code == 0, text
+    assert time.monotonic() - began < 8, text
+
+
+@pytest.mark.parametrize("how", ["fails", "is interrupted"])
+def test_a_second_application_that_does_not_start_is_stopped(tmp_path, how):
+    # In the steps that pair with those of its start; the first serves on.
+    code, text = stop_single(tmp_path, SECOND.replace("PORT", str(free_ports(1)[0])) + f"""
+        second.before_server_start(begin)
+
+        @second.before_server_start
+        async def connect(app):
+            await asyncio.sleep(0.05)
+            if {how == "fails"}:
+                raise RuntimeError("no database")
+            await asyncio.Event().wait()
+
+        @second.before_server_stop
+        async def second_stopping(app):
+            print("Second stopping", flush=True)
+
+        @app.after_server_start
+        async def started(app):
+            up()
+        """)
+    assert text.index("background ended") < text.index("Second stopped"), text
+    assert "Second stopping" not in text and code == 0, text
+    if how == "fails":
+        assert "Exception while Second starts" in text and "RuntimeError: no database" in text, text
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the native host is Linux only")
+def test_the_native_host_of_a_second_application_ends_its_requests(tmp_path):
+    # Those that take longer than GRACEFUL_SHUTDOWN_TIMEOUT, on its own.
+    port = str(free_ports(1)[0])
+    code, text = stop_single(tmp_path, SECOND.replace("PORT", port) + f"""
+        app.config.NATIVE_SERVER, second.config.NATIVE_SERVER = False, True
+
+        @second.get("/slow")
+        async def slow(request):
+            print("up", flush=True)
+            try:
+                await asyncio.Event().wait()
+            finally:
+                await asyncio.sleep(0.1)
+                print("request ended", flush=True)
+
+        @app.after_server_start
+        async def started(app):
+            _, app.ctx.writer = await asyncio.open_connection("127.0.0.1", {port})
+            app.ctx.writer.write(b"GET /slow HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+        """)
+    assert "request ended" in text and "Second stopped" in text, text
+    assert text.index("request ended") < text.index("Second stopped") and code == 0, text
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["stop", "failed start"])
+@pytest.mark.parametrize("taken", ["raise ConnectionError('connection lost')", "pass"], ids=["error", "caught"])
+@pytest.mark.parametrize("listener", ["before_server_start", "after_server_start"])
+def test_a_second_application_whose_start_takes_the_cancellation_is_stopped(tmp_path, listener, taken, fails):
+    # A stop cancels it once: a start that raises another error for that, or
+    # goes on, was waited for ever.
+    code, text = stop_single(tmp_path, SECOND.replace("PORT", str(free_ports(1)[0])) + f"""
+        @second.{listener}
+        async def connect(app):
+            app.ctx.connecting = True
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                {taken}
+
+        @second.after_server_start
+        async def ready(app):
+            print("Second started", flush=True)
+
+        @second.before_server_stop
+        async def second_stopping(app):
+            print("Second stopping", flush=True)
+
+        @app.after_server_start
+        async def started(app):
+            while not hasattr(second.ctx, "connecting"):
+                await asyncio.sleep(0.01)
+            if {fails}:
+                raise RuntimeError("no database")
+            up()
+        """, None if fails else b"up")
+    assert ("Second stopping" in text) is (listener == "after_server_start"), text
+    assert ("Second started" in text) is (listener == "after_server_start" and taken == "pass"), text
+    assert text.count("Second stopped") == text.count("background ended") == 1, text
+    assert ("ConnectionError: connection lost" in text) is (taken != "pass"), text
+    assert ("RuntimeError: no database" in text and code) if fails else code == 0, text
+
+
+def test_a_second_application_that_stops_the_first_as_it_starts(tmp_path):
+    # The cancellation comes once its listener has returned: not in one of the
+    # steps of its stop.
+    code, text = stop_single(tmp_path, SECOND.replace("PORT", str(free_ports(1)[0])) + """
+        @second.before_server_start
+        async def stop(app):
+            while first.state.stage.name != "SERVING" or not hasattr(first.ctx, "up"):
+                await asyncio.sleep(0.01)
+            first.stop()
+
+        first = app
+
+        @app.after_server_start
+        async def started(app):
+            asyncio.get_running_loop().call_later(0.2, setattr, app.ctx, "up", True)
+        """, None)
+    assert "Exception while" not in text and "Second stopped" in text and code == 0, text
+
+
+def test_other_applications_stop_while_a_first_one_that_failed_does(tmp_path):
+    # As in an ordinary stop: the stop takes as long as the longest of theirs.
+    _, text = stop_single(tmp_path, SECOND.replace("PORT", str(free_ports(1)[0])) + """
+        @second.before_server_stop
+        async def second_stopping(app):
+            print("Second stopping", flush=True)
+
+        @app.after_server_start
+        async def fail(app):
+            await asyncio.sleep(0.2)
+            raise RuntimeError("no database")
+
+        @app.before_server_stop
+        async def flush(app):
+            await asyncio.sleep(0.5)
+            print("First flushed", flush=True)
+        """, None)
+    assert text.index("Second stopping") < text.index("First flushed"), text
+
+
+@pytest.mark.parametrize("how", ["fails", "is interrupted"])
+def test_a_start_that_does_not_end_stops_two_addresses_once(tmp_path, how):
+    # The server of the second address is there already, but it never served.
+    code, text = stop_single(tmp_path, f"""
+        app.prepare(host="127.0.0.1", port={free_ports(1)[0]}, single_process=True, access_log=False)
+
+        @app.before_server_start(priority=-1)
+        async def connect(app):
+            await asyncio.sleep(0.1)
+            if {how == "fails"}:
+                raise RuntimeError("no database")
+            print("up", flush=True)
+            await asyncio.Event().wait()
+        """, None if how == "fails" else b"up")
+    assert "stopping" not in text and text.count("stopped") == 1, text
+    assert ("RuntimeError: no database" in text and code) if how == "fails" else code == 0, text
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 def test_a_worker_that_fails_to_start_with_a_task_running_ends_the_service(tmp_path):
     process = start(tmp_path, BACKGROUND + """

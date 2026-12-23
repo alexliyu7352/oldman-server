@@ -7,11 +7,15 @@ from asyncio import (
     AbstractEventLoop,
     CancelledError,
     Protocol,
+    Server,
     Task,
     all_tasks,
+    current_task,
     get_event_loop,
     get_running_loop,
     new_event_loop,
+    sleep as async_sleep,
+    wait_for,
 )
 from collections.abc import Mapping
 from contextlib import suppress
@@ -1356,31 +1360,74 @@ class StartupMixin(metaclass=AppMeta):
 
     async def _run_server(
         self,
-        app: StartupMixin,
+        app: OldmanServer,
         server_info: ApplicationServerInfo,
-    ) -> None:  # no cov
-        try:
-            # We should never get to this point without a server
-            # This is primarily to keep mypy happy
-            if not server_info.server:  # no cov
-                raise RuntimeError("Could not locate AsyncioServer")
-            if app.state.stage is ServerStage.STOPPED:
-                server_info.stage = ServerStage.SERVING
-                await server_info.server.startup()
-                await server_info.server.before_start()
-                await server_info.server.after_start()
-            await server_info.server.serve_forever()
-        except CancelledError:
-            # We should never get to this point without a server
-            # This is primarily to keep mypy happy
-            if not server_info.server:  # no cov
-                raise RuntimeError("Could not locate AsyncioServer")
-            await server_info.server.before_stop()
-            await server_info.server.close()
-            await server_info.server.after_stop()
-        finally:
-            server_info.stage = ServerStage.STOPPED
-            server_info.server = None
+    ) -> None:
+        """The server of a further address or application, in a task that a
+        stop cancels. It stops in the steps of the primary's
+        (runners._run_server_forever): before_server_stop if
+        after_server_start began, the server, the application's tasks,
+        after_server_stop; each runs even if an earlier one failed.
+
+        An application starts with the first of its servers. Its stop listeners
+        run with each of them (as Sanic's do), but only once it has served."""
+        server = server_info.server
+        starts = False
+
+        async def stopping():
+            # Whether the stop has cancelled this task. It does so once, and a
+            # start listener may have taken that: caught it, or raised an error
+            # of its own instead. One still to come is raised here. (Taken by
+            # one of several listeners of an event, it does not reach the next
+            # of them, as with those of the primary: one that waits for ever
+            # then holds the stop.)
+            if current_task() in _cancelled:
+                await async_sleep(0)
+                return True
+            return False
+
+        with suppress(CancelledError):
+            try:
+                if app.state.stage is ServerStage.STOPPED:
+                    server_info.stage = ServerStage.SERVING
+                    app.state.after_start_began = False  # of an earlier run
+                    await server.startup()
+                    starts = True
+                    await server.before_start()
+                    if not await stopping():
+                        await server.after_start()
+            except Exception:  # it serves all the same, as with Sanic
+                error_logger.exception("Exception while %s starts", app.name)
+            # It serves since it was made. (serve_forever(), cancelled, would
+            # close it before the listeners run and, without uvloop, wait for
+            # the connections without a limit, in Python 3.12 and 3.13.)
+            if not await stopping():
+                await get_running_loop().create_future()
+        timeout = app.config.GRACEFUL_SHUTDOWN_TIMEOUT
+        served = app.state.after_start_began
+
+        async def close():
+            for connection in tuple(server.connections):
+                connection.close_if_idle()
+            # As the primary's. asyncio's own server waits for the connections
+            # without a limit; uvloop's does not, the native host has its own.
+            limited = isinstance(server.server, Server)
+            with suppress(TimeoutError):
+                await wait_for(server.close(), timeout if limited else None)
+
+        for step in (
+            server.before_stop if served else None,
+            close,
+            partial(app._end_tasks, timeout),
+            server.after_stop if served or starts else None,
+        ):
+            try:
+                if step:
+                    await step()
+            except (Exception, CancelledError):
+                error_logger.exception("Exception while %s stops", app.name)
+        server_info.stage = ServerStage.STOPPED
+        server_info.server = None
 
     @staticmethod
     def _cleanup_env_vars():

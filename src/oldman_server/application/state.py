@@ -58,6 +58,8 @@ class ApplicationState:
     is_running: bool = field(default=False)
     is_started: bool = field(default=False)
     is_stopping: bool = field(default=False)
+    # after_server_start has begun, so before_server_stop is due at the stop.
+    after_start_began: bool = field(default=False)
     verbosity: int = field(default=0)
     workers: int = field(default=0)
     primary: bool = field(default=True)
