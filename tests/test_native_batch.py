@@ -7,6 +7,8 @@ import contextvars
 import faulthandler
 import os
 import socket
+import subprocess
+import sys
 import time
 
 import pytest
@@ -116,10 +118,11 @@ def make_app(name="native_batch"):
 
 
 @asynccontextmanager
-async def serving(app, peers, *, backlog=64, **server):
-    """The Engine and its Batches, and `peers` connections it has accepted."""
+async def serving(app, peers, *, backlog=64, batch_time=60, **server):
+    """The Engine and its Batches, and `peers` connections it has accepted. The
+    time does not end a batch, for the sizes to be the same on a busy machine."""
     config = api.Config(shard_cpus=(sorted(os.sched_getaffinity(0))[-1],), same_thread=True,
-                        completion_batch=backlog,
+                        completion_batch=backlog, batch_time=batch_time,
                         server=api.ServerConfig(http_port=free_port(), application_dispatch_all=True, **server))
     async with serve(app, config) as engine:
         connections = [Peer(config.server.http_port) for _ in range(peers)]
@@ -175,13 +178,99 @@ def test_a_long_batch_leaves_the_loop_its_turns():
     run(scenario)
 
 
+class Turns:
+    """How many handlers run between two turns of the loop."""
+
+    def __init__(self):
+        self.between, self.loop = [0], asyncio.get_running_loop()
+        self._turn()
+
+    def _turn(self):
+        self.between.append(0)
+        self.timer = self.loop.call_soon(self._turn)
+
+    def ran(self):
+        self.between[-1] += 1
+
+    def most(self):
+        self.timer.cancel()
+        return max(self.between)
+
+
+# As many requests at a time as argv[2], for a second: half of them only wait.
+LOAD = """
+import asyncio, sys, time
+async def client(number):
+    reader, writer = await asyncio.open_connection("127.0.0.1", int(sys.argv[1]))
+    while time.monotonic() < end:
+        writer.write(b"GET /" + (b"busy", b"waits")[number % 2] + b" HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+        await reader.readuntil(b"done")
+async def main():
+    await asyncio.gather(*[client(number) for number in range(int(sys.argv[2]))])
+end = time.monotonic() + 1
+asyncio.run(main())
+"""
+
+
+@pytest.mark.parametrize("backlog", [8, 16])
+def test_the_loop_has_its_turns_while_requests_keep_coming(backlog):
+    async def scenario():
+        app = make_app(f"native_batch_load{backlog}")
+
+        @app.get("/busy")
+        async def busy(request):
+            turns.ran()
+            until = time.perf_counter() + .0002
+            while time.perf_counter() < until:
+                pass
+            return text("done")
+
+        @app.get("/waits")
+        async def waits(request):
+            turns.ran()
+            await asyncio.sleep(.002)
+            return text("done")
+
+        async with serving(app, 0, backlog=backlog) as (engine, _):
+            turns = Turns()
+            load = await asyncio.create_subprocess_exec(
+                sys.executable, "-c", LOAD, str(engine.config.server.http_port), "32", stderr=subprocess.PIPE)
+            _, errors = await load.communicate()
+            assert not load.returncode, errors
+            # Four callbacks of the Engine start requests, `backlog` at most; one
+            # that leaves none waiting may be followed by another in the same turn.
+            assert sum(turns.between) > 100 and turns.most() <= 4 * backlog
+    run(scenario)
+
+
+def test_slow_handlers_leave_the_loop_its_turns():
+    # Of handlers that hold the thread for longer than batch_time, one runs
+    # between two turns of the loop.
+    async def scenario():
+        app = make_app("native_batch_slow")
+
+        @app.get("/slow")
+        async def slow(request):
+            turns.ran()
+            time.sleep(.003)
+            return text("done")
+
+        async with serving(app, 20, batch_time=.001) as (engine, peers):
+            turns = Turns()
+            for peer in peers:
+                peer.send("/slow")
+            assert await bodies(peers) == [(200, b"done")] * 20
+            assert sum(turns.between) == 20 and turns.most() == 1
+    run(scenario)
+
+
 def test_a_request_does_not_see_the_context_of_another():
     # The answer of a request that waited is written in a callback, which also
     # starts the requests that have come: not in that request's context.
     user = contextvars.ContextVar("user", default="nobody")
 
     async def scenario():
-        app = make_app()
+        app = make_app("native_batch_context")
 
         @app.get("/as/<name>")
         async def as_user(request, name):

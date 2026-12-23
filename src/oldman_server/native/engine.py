@@ -129,6 +129,10 @@ class Config:
     # may use (empty: any).
     shard_cpus: tuple[int | tuple[int, ...], ...]
     completion_batch: int = 64
+    # Same-thread mode: seconds after which the loop has its turn before the
+    # next handler starts, however few ran. (Not for plain function handlers,
+    # which the shard calls directly as long as more requests come.)
+    batch_time: float = .001
     server: ServerConfig | None = None
     # The shards' I/O: "epoll" (or "") or "io_uring", which falls back to
     # epoll, with a warning, where the system refuses it.
@@ -433,7 +437,8 @@ class Engine:
         self._application_inline = bool(application_inline)
         self._application_settles = bool(application_settles)
         self._batch = None  # the shard's requests for the next batch (see _start)
-        self._undelivered = False  # a batch ran and _deliver_batch is scheduled
+        self._undelivered = False  # a batch ran: its connections wait for _deliver
+        self._batch_due = False  # _deliver_batch is scheduled: Python's next round is its
         # The Engine's own callbacks run in this one context, never in a copy of
         # a request's (call_soon's default, where a request's answer schedules
         # them): the requests they start take their copies of it.
@@ -764,7 +769,12 @@ class Engine:
                 no_body_statuses=self.config.server.application_dispatch_all)
             self._decision_stats["python_application_errors"] += invalid
             if self._same_thread and self._reactor_fd >= 0:
-                self._pump()  # write the responses now
+                # Write the responses now; the requests that come with that wait
+                # for the round that is due.
+                if self._batch_due and not self._closed:
+                    self._native.turn()
+                else:
+                    self._pump()
 
     def _deliver(self):
         """The connections of the batch go on: the answers are written together,
@@ -774,8 +784,17 @@ class Engine:
             self._batch_streams.clear()
         self._native.deliver(True)
 
+    def _schedule_batch(self):
+        """Python's next round comes after a turn of the loop: one, however many
+        ask for it. Until then nothing else starts requests (see _pump): the
+        loop has its turn after completion_batch of them, or batch_time."""
+        if not self._batch_due:
+            self._batch_due = True
+            self._call_soon(self._deliver_batch)
+
     def _deliver_batch(self):
-        if self._undelivered and self._reactor_fd >= 0:
+        self._batch_due = False
+        if self._reactor_fd >= 0:
             self._pump()
 
     def _inline_outcome(self, request_id, shard, request, answer, error, streamed):
@@ -1107,10 +1126,9 @@ class Engine:
         if self._files:
             self._drain_files()
         if self._same_thread:
-            if self._undelivered:
-                self._deliver()
-            self._native.poll()  # what other threads posted to the shard
-        self._take_requests()
+            self._pump()  # also what other threads posted to the shard
+        else:
+            self._take_requests()
         status = self._native.stats()
         if status["state"] == 1 and not self._ready.done():
             self._ready.set_result(None)
@@ -1153,20 +1171,22 @@ class Engine:
         # Not while the server starts: it takes no answers yet (its start
         # notifies this loop once more).
         if self._batch and self._native.serving():
-            if not self._undelivered:
-                self._undelivered = True
-                self._call_soon(self._deliver_batch)
+            self._undelivered = True
+            self._schedule_batch()
             if self._closed:
                 self._batch.refuse()
             else:
                 # (_deliver_batch comes back for those past the limit.)
                 self._batch.run(self, handler, loop, task_type if loop.get_task_factory() is None
-                                else _factory_task, stats, self.config.completion_batch)
+                                else _factory_task, stats, self.config.completion_batch, self.config.batch_time)
 
     def _pump(self):
         """Same-thread mode: run the shard's ready work, then take what it
         published. With batches the native rounds do both (Batch.pump), for
-        all but what they leave here."""
+        all but what they leave here. While _deliver_batch is due it is left
+        to that (the reactor stays readable, the loop does not wait)."""
+        if self._batch_due and not self._closed:
+            return
         if self._undelivered:
             self._deliver()
         batch, loop = self._batch, self._loop
@@ -1178,13 +1198,13 @@ class Engine:
         try:
             left = batch.pump(self._native, self, self._application_handler, loop,
                               asyncio.Task if loop.get_task_factory() is None else _factory_task,
-                              self._decision_stats, self.config.completion_batch)
+                              self._decision_stats, self.config.completion_batch, self.config.batch_time)
         finally:
             if left & _native.UNANSWERED:
                 # After a turn of the loop, in which more of them may finish;
                 # also for those past the limit, and those that came with the
                 # ones answered.
-                self._call_soon(self._deliver_batch)
+                self._schedule_batch()
             else:
                 self._undelivered = False
         if left & _native.QUEUED:

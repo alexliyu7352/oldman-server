@@ -1,6 +1,7 @@
 #include "http1.hh"
 #include "runtime.hh"
 #include "multipart.hh"
+#include <chrono>
 #include <pybind11/pybind11.h>
 #include "routes.hh"
 #include <pybind11/stl.h>
@@ -1213,12 +1214,15 @@ struct Batch {
         }
         requests.clear();
     }
+    // How long the handlers of one turn of the loop may take before the rest
+    // waits for the next, which costs a few microseconds: Config.batch_time.
+    using Time = std::chrono::duration<double>;
     bool run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
-             size_t limit);
+             size_t limit, Time time);
     // What pump() leaves to Engine._pump (bits).
     enum Left { queued = 1, unanswered = 2 };
     int pump(probe::Runtime& runtime, py::handle engine, py::handle handler, py::handle loop,
-              py::handle task_type, py::handle stats, size_t limit);
+             py::handle task_type, py::handle stats, size_t limit, Time time);
 };
 
 bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, const std::string& method,
@@ -1250,15 +1254,15 @@ bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, 
 
 // Starts a Task for each request of the batch, as Engine._take_requests does
 // for a queued one: handler(request, engine, id, shard) is its coroutine, run
-// at once up to its first suspension. The requests past `limit` wait for the
-// next batch, as do those left when an exception that is not an Exception ends
-// the loop as it would there. Returns whether every request of the batch is
-// answered: nothing is left to wait for.
+// at once up to its first suspension. The requests past `limit`, and those not
+// begun after `time`, wait for the next batch, as do those left when an
+// exception that is not an Exception ends the loop as it would there. Returns
+// whether every request of the batch is answered: nothing is left to wait for.
 bool Batch::run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
-                size_t limit) {
+                size_t limit, Time time) {
     running.swap(requests);
     ++rounds;
-    ran += std::min(running.size(), limit);
+    const auto until = std::chrono::steady_clock::now() + time;
     static PyObject* const keywords = PyTuple_Pack(2, PyUnicode_InternFromString("loop"),
                                                    PyUnicode_InternFromString("eager_start"));
     static PyObject* const done_name = PyUnicode_InternFromString("done");
@@ -1281,6 +1285,8 @@ bool Batch::run(py::handle engine, py::handle handler, py::handle loop, py::hand
         started = 0;
     };
     while (next < std::min(running.size(), limit)) {
+        if (next && std::chrono::steady_clock::now() >= until) break;
+        ++ran;
         auto request = py::reinterpret_steal<py::object>(running[next++]);
         auto* object = reinterpret_cast<RequestObject*>(request.ptr());
         // A stop has refused it: Python never sees it.
@@ -1328,21 +1334,23 @@ bool Batch::run(py::handle engine, py::handle handler, py::handle loop, py::hand
 
 // Engine._pump's rounds: the shard's turn, Python for the requests it handed
 // over, the answers written. Another round costs less than a turn of the loop,
-// which has its own once `limit` requests ran (the Engine then comes back: more
-// may have come with those just answered) or none came, or when the queue holds
-// something, which the Engine takes.
+// which has its own once `limit` requests ran or `time` is over (the Engine
+// then comes back: more may have come with those just answered) or none came.
+// The Engine takes what the queue holds, in a turn of the loop without rounds.
 int Batch::pump(probe::Runtime& runtime, py::handle engine, py::handle handler, py::handle loop,
-                py::handle task_type, py::handle stats, size_t limit) {
+                py::handle task_type, py::handle stats, size_t limit, Time time) {
     int left = 0;
-    for (size_t ran = 0; ran < limit;) {
-        if (runtime.turn()) return left | queued;
+    const auto until = std::chrono::steady_clock::now() + time;
+    const auto before = ran;
+    for (;;) {
+        const bool events = runtime.turn();
+        if (events || (!requests.empty() && !runtime.serving())) return ran == before ? queued : unanswered;
         if (requests.empty()) return left;
-        if (!runtime.serving()) return left | queued;
-        ran += requests.size();
-        if (!run(engine, handler, loop, task_type, stats, limit)) left = unanswered;
+        if (!run(engine, handler, loop, task_type, stats, limit - (ran - before), until - std::chrono::steady_clock::now()))
+            left = unanswered;
         runtime.deliver(false);
+        if (ran - before >= limit || std::chrono::steady_clock::now() >= until) return unanswered;
     }
-    return left | unanswered;
 }
 
 } // namespace
@@ -1366,10 +1374,13 @@ PYBIND11_MODULE(_native, m) {
         .def_readonly("rounds", &Batch::rounds)
         .def_readonly("ran", &Batch::ran)
         .def("refuse", &Batch::refuse)
-        .def("run", &Batch::run)
+        .def("run", [](Batch& batch, py::handle engine, py::handle handler, py::handle loop, py::handle task_type,
+                       py::handle stats, size_t limit, double time) {
+            return batch.run(engine, handler, loop, task_type, stats, limit, Batch::Time(time));
+        })
         .def("pump", [](Batch& batch, probe::Runtime& runtime, py::handle engine, py::handle handler, py::handle loop,
-                        py::handle task_type, py::handle stats, size_t limit) {
-            return batch.pump(runtime, engine, handler, loop, task_type, stats, limit);
+                        py::handle task_type, py::handle stats, size_t limit, double time) {
+            return batch.pump(runtime, engine, handler, loop, task_type, stats, limit, Batch::Time(time));
         });
     py::class_<probe::ServerConfig>(m, "ServerConfig")
         .def(py::init<>())
