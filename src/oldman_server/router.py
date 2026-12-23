@@ -29,12 +29,12 @@ class Router(BaseRouter):
     ALLOWED_METHODS = HTTP_METHODS
     # Unfinalized and reset routers must read the actual Host conservatively.
     _routing_requires_host = True
-    # The native host's cache of get(path, method, None) results by (raw path,
-    # method) while the finalized route table stands and needs no Host; None
-    # otherwise. A new one with each finalize, none after a reset.
+    # The native host's cache of what (raw path, method) leads to, as get(path,
+    # method, None) gives it, while the finalized route table stands and needs
+    # no Host; None otherwise. A new one with each finalize, none after a reset.
     _native_routes = None
     # The table in the form the native host matches itself (native.routes),
-    # made with the first request; the cache is for what that leaves to get().
+    # made with the first request, for what the cache does not hold.
     _native_table = None
 
     def _get(
