@@ -23,6 +23,7 @@ them on.
 
 Plain Python: the worker manager plans CPUs without loading the extension.
 """
+from collections.abc import Iterable
 from contextlib import suppress
 import errno
 import functools
@@ -120,16 +121,19 @@ def _quota(proc=Path("/proc/self/cgroup"), root=Path("/sys/fs/cgroup")):
     return least
 
 
-def parse_cpus(value):
+def parse_cpus(value, setting="NATIVE_SHARD_CPUS"):
     """A CPU list setting: a sequence of CPUs, "1,2", or one CPU (the
-    environment loader turns "3" into the int 3). None or "" when unset."""
-    if value is None or value == "":
-        return None
-    if isinstance(value, int):
+    environment loader turns "3" into the int 3). None when unset: nothing,
+    or False (its "false"). 0 is a CPU."""
+    if type(value) is int:
         return (value,)
-    if isinstance(value, str):
-        value = [part for part in value.split(",") if part.strip()]
-    return tuple(int(cpu) for cpu in value)
+    if not value:
+        return None
+    cpus = [part for part in value.split(",") if part.strip()] if isinstance(value, str) else value
+    try:
+        return tuple(int(cpu) for cpu in cpus)
+    except (TypeError, ValueError):
+        raise ValueError(f'{setting} needs CPU numbers, such as "2,3", not {value!r}') from None
 
 
 def _same_thread_setting(config):
@@ -138,17 +142,40 @@ def _same_thread_setting(config):
     return None if value is None else bool(value)
 
 
+def _shards(config):
+    """NATIVE_SHARDS as set, or 0."""
+    value = config.get("NATIVE_SHARDS") or 0
+    with suppress(OverflowError, TypeError, ValueError):
+        if (shards := int(value)) >= 0:
+            return shards
+    raise ValueError(f"NATIVE_SHARDS needs a number of threads, such as 2, not {value!r}")
+
+
+def _worker_groups(config):
+    """NATIVE_WORKER_CPUS as Groups, or None when unset."""
+    return _parse_groups(config.get("NATIVE_WORKER_CPUS"), _same_thread_setting(config))
+
+
 def _parse_groups(value, same=None):
-    """NATIVE_WORKER_CPUS as Groups: from a list of CPU lists, or
-    "0,1,2;3,4,5". One CPU each is the same-thread mode; `same`: the mode they
-    must be in."""
+    """Groups from a list of CPU lists, "0,1,2;3,4,5", or one CPU; None from
+    what parse_cpus takes for unset. One CPU each is the same-thread mode;
+    `same`: the mode they must be in."""
+    if type(value) is int:
+        value = [(value,)]
+    elif not value:
+        return None
+    given = value
     if isinstance(value, str):
-        value = [part.split(",") for part in value.split(";") if part.strip()]
-    groups = [tuple(int(cpu) for cpu in group) for group in value]
+        given = [group for group in value.split(";") if group.strip()]
+    elif not isinstance(value, Iterable):
+        given = [value]  # which parse_cpus refuses
+    # (A CPU where a group belongs, [0, 1]: one worker's two, or two workers'?)
+    groups = [() if type(group) is int else parse_cpus(group, "NATIVE_WORKER_CPUS") or () for group in given]
     single = bool(groups) and all(len(group) == 1 for group in groups)
     if not groups or not single and any(len(group) < 2 for group in groups):
         raise ValueError("NATIVE_WORKER_CPUS needs groups of a Python CPU and at least one shard CPU, "
-                         "or one CPU per worker (the same-thread mode)")
+                         'such as "0,1,2;3,4,5", or one CPU per worker (the same-thread mode), '
+                         f'such as "0;1", not {value!r}')
     if same is not None and same != single:
         raise ValueError("NATIVE_WORKER_CPUS needs one CPU per worker with NATIVE_SAME_THREAD"
                          if same else "NATIVE_WORKER_CPUS of one CPU each requires NATIVE_SAME_THREAD")
@@ -161,7 +188,7 @@ def fast_workers(config):
     NATIVE_SHARDS or NATIVE_SAME_THREAD = False, as many processes as the CPUs
     hold threads for."""
     cpus = len(_available())
-    shards = int(config.get("NATIVE_SHARDS") or 0)
+    shards = _shards(config)
     same = _same_thread_setting(config)
     if same or same is None and not shards:
         return cpus
@@ -179,7 +206,7 @@ def plan(config, workers):
     """(a Group for a process that no cores are held for, the Groups of cores)
     for `workers` server processes: at least as many groups as workers, or none
     where nothing is to be restricted (see the module)."""
-    asked = int(config.get("NATIVE_SHARDS") or 0)
+    asked = _shards(config)
     same = _same_thread_setting(config)
     anywhere = Group(same_thread=True)
     if same:
@@ -253,8 +280,7 @@ def worker_settings(config, workers):
     if parse_cpus(config.get("NATIVE_SHARD_CPUS")) is not None:
         raise ValueError("NATIVE_SHARD_CPUS names one process's shard CPUs; "
                          "with worker processes use NATIVE_SHARDS or NATIVE_WORKER_CPUS")
-    if config.get("NATIVE_WORKER_CPUS"):
-        groups = _parse_groups(config.NATIVE_WORKER_CPUS, _same_thread_setting(config))
+    if (groups := _worker_groups(config)) is not None:
         if workers > len(groups):
             logger.warning(f"NATIVE_WORKER_CPUS: {workers} workers share {len(groups)} CPU groups")
         return {"NATIVE_WORKER_CPUS": config.NATIVE_WORKER_CPUS}
@@ -282,8 +308,7 @@ def worker_group(config):
     number = worker_number()
     if number is None:
         return None
-    if config.get("NATIVE_WORKER_CPUS"):
-        groups = _parse_groups(config.NATIVE_WORKER_CPUS, _same_thread_setting(config))
+    if (groups := _worker_groups(config)) is not None:
         return groups[number % len(groups)]
     planned = config.get("NATIVE_WORKER_PLAN")
     return planned[min(number, len(planned) - 1)] if planned else None

@@ -209,7 +209,7 @@ class Config(dict, metaclass=DescriptorMeta):
     NATIVE_SERVER: bool | None
     NATIVE_SHARD_CPUS: str | int | Sequence[int] | None
     NATIVE_SHARDS: int | None
-    NATIVE_WORKER_CPUS: str | None
+    NATIVE_WORKER_CPUS: str | int | Sequence[Sequence[int]] | None
     NATIVE_WORKER_LISTEN: str | None
     NO_COLOR: bool
     NOISY_EXCEPTIONS: bool

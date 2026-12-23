@@ -4,6 +4,7 @@ import errno
 import json
 import math
 import multiprocessing
+import re
 import socket
 import subprocess
 import sys
@@ -446,6 +447,34 @@ def test_shard_cpus_from_the_environment(monkeypatch, value, expected):
     assert cpus.process_group(Config()).shards == expected
     with pytest.raises(ValueError, match="NATIVE_SHARD_CPUS"):
         cpus.worker_settings(Config(), 2)
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("0", [Group((0,), (0,), True)]), ("3", [Group((3,), (3,), True)]), ("0;1", [Group((0,), (0,), True), Group((1,), (1,), True)]),
+    ("0,1", [Group((0,), (1,))]), ("", None), ("false", None), ("off", None)])
+def test_worker_cpus_from_the_environment(monkeypatch, value, expected):
+    # One CPU, an int by then, was refused with a TypeError, and 0 ignored.
+    monkeypatch.setenv("OLDMAN_SERVER_NATIVE_WORKER_CPUS", value)
+    monkeypatch.delenv("OLDMAN_SERVER_NATIVE_SAME_THREAD", raising=False)
+    monkeypatch.setattr(cpus, "reserve", lambda groups, count: groups[:count])
+    settings = cpus.worker_settings(Config(), 1)
+    assert ("NATIVE_WORKER_CPUS" in settings) is (expected is not None)
+    for number, group in enumerate(expected or ()):
+        monkeypatch.setenv("OLDMAN_SERVER_WORKER_NAME", f"Oldman-Server-{number}-0")
+        assert cpus.worker_group(Config()) == group
+
+
+@pytest.mark.parametrize("setting, value", [
+    ("NATIVE_SHARD_CPUS", "0-3"), ("NATIVE_SHARD_CPUS", True), ("NATIVE_SHARD_CPUS", 1.5),
+    ("NATIVE_WORKER_CPUS", "0-3"), ("NATIVE_WORKER_CPUS", "a"), ("NATIVE_WORKER_CPUS", True),
+    ("NATIVE_WORKER_CPUS", [0, 1]),  # of one worker or of two?
+    ("NATIVE_WORKER_CPUS", ";"), ("NATIVE_WORKER_CPUS", 0.1), ("NATIVE_SHARDS", -1), ("NATIVE_SHARDS", "abc"),
+    ("NATIVE_SHARDS", float("inf"))])
+def test_a_wrong_cpu_setting_is_named(monkeypatch, setting, value):
+    monkeypatch.delenv("OLDMAN_SERVER_WORKER_NAME", raising=False)
+    choose = cpus.process_group if setting == "NATIVE_SHARD_CPUS" else lambda config: cpus.worker_settings(config, 1)
+    with pytest.raises(ValueError, match=f"{setting} .*{re.escape(repr(value))}"):
+        choose(config(**{setting: value}))
 
 
 def test_worker_listen_templates_fail_in_the_main_process():
