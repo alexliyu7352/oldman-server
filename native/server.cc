@@ -1187,6 +1187,7 @@ class Service {
             Endpoint remote;
             asio::error_code ec;
             Socket socket = listener.acceptor.accept(io, remote, ec);
+            if (ec == asio::error::connection_aborted || ec.value() == EPROTO) continue;  // that one ended
             if (ec) return;  // none left, or a failure: accepting ends with the drain anyway
             if (socket.native_handle() >= descriptor_ceiling) descriptors_low = true;
             send_at_once(socket, remote);
@@ -2346,7 +2347,10 @@ public:
                 ::close(fd);
                 throw std::system_error(ec, "adopt the listening socket");
             }
-            listener->acceptor.non_blocking(true, ec);  // for accept_one's accept
+            // For accept_one's accept. (After ECONNABORTED or EPROTO Asio waits
+            // for the next connection, blocking or not, unless they are asked for.)
+            listener->acceptor.set_option(asio::socket_base::enable_connection_aborted(true), ec);
+            if (!ec) listener->acceptor.non_blocking(true, ec);
             if (ec) throw std::system_error(ec, "adopt the listening socket");  // the acceptor closes it
             auto& adopted = *listener;
             listeners.push_back(std::move(listener));

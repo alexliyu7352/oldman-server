@@ -1378,10 +1378,10 @@ def test_io_uring_falls_back_to_epoll_without_its_build(tmp_path):
     assert "liboldman_native_uring.so" in fallback and backends == ["epoll"]
 
 
-# Refuses a system call from here on, as the seccomp profiles of containers and
-# the filters of services do.
+# Refuses a system call from here on, in every thread, as the seccomp profiles of
+# containers and the filters of services do.
 REFUSE = """
-    import ctypes, struct
+    import ctypes, platform, struct
     program = b"".join(struct.pack("HBBI", *line) for line in (
         (0x20, 0, 0, 0), (0x15, 0, 1, {number}), (0x06, 0, 0, 0x00050000 | {errno}), (0x06, 0, 0, 0x7fff0000)))
     buffer = ctypes.create_string_buffer(program, len(program))
@@ -1391,7 +1391,8 @@ REFUSE = """
 
     libc = ctypes.CDLL(None, use_errno=True)
     assert libc.prctl(38, 1, 0, 0, 0) == 0  # PR_SET_NO_NEW_PRIVS
-    assert libc.prctl(22, 2, ctypes.byref(Filter(4, ctypes.addressof(buffer))), 0, 0) == 0  # PR_SET_SECCOMP
+    seccomp = {{"x86_64": 317, "aarch64": 277}}[platform.machine()]
+    assert libc.syscall(seccomp, 1, 1, ctypes.byref(Filter(4, ctypes.addressof(buffer)))) == 0  # filter, every thread
 """
 
 
@@ -1492,6 +1493,44 @@ def test_the_native_host_serves_where_the_system_gives_no_cpus(tmp_path, serving
     lines, output = serve_planned(tmp_path, then, REFUSE.format(number=number, errno=1), **serving)
     assert lines == ["SERVES ((),) False"], output
     assert output.count(NOT_AVAILABLE) == 1
+
+
+@pytest.mark.parametrize("error", ["ECONNABORTED", "EPROTO"])
+def test_an_accept_that_fails_does_not_hold_up_the_server(error):
+    # accept(2) may return these for a connection that ended in the queue.
+    # Every accept fails here, from the first request on; the connection is
+    # still queued, as another that comes later would be.
+    import errno as numbers
+    import platform
+    number = {"x86_64": 43, "aarch64": 202}[platform.machine()]
+    refuse = textwrap.dedent(REFUSE.format(number=number, errno=getattr(numbers, error)))
+    port = free_port()
+    lines, _ = run(f'''
+        import faulthandler, time
+        faulthandler.dump_traceback_later(20, exit=True)
+        app.config.NATIVE_SERVER = True
+
+        @app.after_server_start
+        async def requests(app):
+            reader, writer = await asyncio.open_connection("127.0.0.1", {port})
+
+            async def json_status():
+                writer.write(b"GET /json HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+                await reader.readuntil(b"}}")
+            await json_status()
+            exec({refuse!r}, {{}})
+            _, other = await asyncio.open_connection("127.0.0.1", {port})
+            for _ in range(20):
+                await asyncio.sleep(.01)
+                await json_status()
+            print("ANSWERS on", flush=True)
+            other.close()
+            app.stop()
+
+        app.run(host="127.0.0.1", port={port}, single_process=True)
+        print("STOPPED normally", flush=True)
+    ''')
+    assert (lines.get("ANSWERS"), lines.get("STOPPED")) == ("on", "normally")
 
 
 def test_unknown_reactor_backend_is_refused():
