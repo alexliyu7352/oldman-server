@@ -1,5 +1,6 @@
 """Clients that leave in the middle of a response or of their request: nothing of
-their connections stays open. (No deadline ends them here: write_timeout_ms,
+their connections stays open; clients that stay without reading do not hold up a
+stop. (No deadline ends them here: write_timeout_ms,
 request_timeout_ms and decision_timeout_ms are 0 or longer than the test waits.)"""
 import asyncio
 import contextlib
@@ -79,6 +80,35 @@ async def abandon(clients, head):
         client.close()
 
 
+def stops(backend, tmp_path):
+    """Clients that read nothing of a response, and stay, while the host stops."""
+    on_backend(backend)
+    path = tmp_path / "file"
+    path.write_bytes(PIECE * 80)
+
+    async def scenario():
+        from oldman_server.native.host import serve
+        held = []
+        for kind, (head, *_) in {**DOWNLOADS, **{f"upload_{name}": sent for name, sent in UPLOADS.items()}}.items():
+            settings = dataclasses.replace(config(application_dispatch_all=True, max_body_bytes=10_000_000,
+                                                  max_response_bytes=10_000_000),
+                                           reactor_backend=backend)
+            async with serve(make_app(f"stops_{backend}_{kind}", path), settings) as engine:
+                clients = [socket.create_connection(("127.0.0.1", settings.server.http_port)) for _ in range(CLIENTS)]
+                for client in clients:
+                    client.sendall(head)
+                await asyncio.sleep(.2)  # until the responses wait for the clients to read
+                assert engine.server_stats()["connections_open"] == CLIENTS
+                stopping = asyncio.ensure_future(engine.aclose())
+                await asyncio.wait([stopping], timeout=3)
+                if not stopping.done():
+                    held.append(kind)
+                for client in clients:
+                    client.close()
+        assert not held
+    uvloop.run(scenario())
+
+
 async def end_with_data(clients, head, data):
     """The connection's end (FIN) comes with the last of their data, in one segment."""
     for client in clients:
@@ -145,6 +175,14 @@ def test_downloads_on_io_uring(tmp_path):
     leaves("io_uring", tmp_path, abandon, DOWNLOADS)
 
 
+def test_a_stop_while_clients_read_nothing(tmp_path):
+    stops("epoll", tmp_path)
+
+
+def test_a_stop_while_clients_read_nothing_on_io_uring(tmp_path):
+    stops("io_uring", tmp_path)
+
+
 # Answered before the body is read.
 UPLOADS = {name: [f"POST /{name} HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000\r\n\r\n".encode()]
            for name in ("raw", "file", "file_stream", "pieces")}
@@ -159,6 +197,8 @@ def test_uploads_on_io_uring(tmp_path):
 
 
 ENDS = {"a WebSocket's last message": [b"GET /receives" + HANDSHAKE, b"\x81\x82\0\0\0\0hi"],
+        "more messages than one read takes": [
+            b"GET /receives" + HANDSHAKE, (b"\x82\xfe" + struct.pack(">Hi", 60_000, 0) + b"m" * 60_000) * 30],
         "a part of a head": [None, b"GET /raw HTTP/1.1\r\nHos"],
         "a part of a body": [None, b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"],
         "a part of a chunk": [None, b"POST /body HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nabc"]}

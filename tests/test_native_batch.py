@@ -237,9 +237,9 @@ def test_the_loop_has_its_turns_while_requests_keep_coming(backlog):
                 sys.executable, "-c", LOAD, str(engine.config.server.http_port), "32", stderr=subprocess.PIPE)
             _, errors = await load.communicate()
             assert not load.returncode, errors
-            # Four callbacks of the Engine start requests, `backlog` at most; one
-            # that leaves none waiting may be followed by another in the same turn.
-            assert sum(turns.between) > 100 and turns.most() <= 4 * backlog
+            # `backlog` start in one callback, the shard's events or the answers
+            # to write; one that started fewer may be followed by the other.
+            assert sum(turns.between) > 100 and turns.most() < 2 * backlog
     run(scenario)
 
 
@@ -264,13 +264,46 @@ def test_slow_handlers_leave_the_loop_its_turns():
     run(scenario)
 
 
-def test_a_request_does_not_see_the_context_of_another():
+@pytest.mark.parametrize("limit", ["requests", "time"])
+def test_requests_that_come_with_the_answers_count_as_well(limit):
+    # They run without a turn of the loop after those answered (the shard has
+    # them as it writes the answers): the limits are for all of these together.
+    async def scenario():
+        app = make_app(f"native_batch_together_{limit}")
+
+        @app.get("/first")
+        async def first(request):
+            for peer in peers:
+                peer.send("/more")
+            return await more(request)
+
+        @app.get("/more")
+        async def more(request):
+            turns.ran()
+            if limit == "time":
+                time.sleep(.015)
+            return text("done")
+
+        async with serving(app, 10, **{"requests": {"backlog": 8}, "time": {"batch_time": .02}}[limit]) as (_, peers):
+            turns = Turns()
+            peers[0].send("/first")
+            assert await bodies(peers + peers[:1]) == [(200, b"done")] * 11
+            assert sum(turns.between) == 11 and turns.most() <= {"requests": 8, "time": 2}[limit]
+    run(scenario)
+
+
+@pytest.mark.parametrize("how", ["answers", "streams", "fails"])
+def test_a_request_does_not_see_the_context_of_another(how):
     # The answer of a request that waited is written in a callback, which also
     # starts the requests that have come: not in that request's context.
     user = contextvars.ContextVar("user", default="nobody")
 
     async def scenario():
-        app = make_app("native_batch_context")
+        app = make_app(f"native_batch_context_{how}")
+
+        @app.exception(LookupError)
+        async def failed(request, error):
+            return text(str(error))
 
         @app.get("/as/<name>")
         async def as_user(request, name):
@@ -278,6 +311,12 @@ def test_a_request_does_not_see_the_context_of_another():
             await asyncio.sleep(.001)
             # Runs right before the callback this answer schedules.
             asyncio.get_running_loop().call_soon(peers[1].send, "/who")
+            if how == "fails":
+                raise LookupError(name)
+            if how == "streams":
+                response = await request.respond(headers={"Content-Length": str(len(name))})
+                await response.send(name)
+                return await response.eof()
             return text(name)
 
         @app.get("/who")
