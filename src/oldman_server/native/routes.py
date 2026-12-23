@@ -26,7 +26,8 @@ def _node(node):
     if node.dynamic:
         # The generated source calls the cast by its name.
         cast = getattr(_generated, node.param.cast.__name__, None) or node.param.cast
-        kind = {nonemptystr: _TEXT, str: _ANY, int: _INTEGER}.get(cast, _CAST)
+        kind = (_TEXT if cast is nonemptystr else _ANY if cast is str
+                else _INTEGER if cast is int else _CAST)
     return kind, node.part, cast, _choices(node), [_node(child) for child in node.children.values()]
 
 

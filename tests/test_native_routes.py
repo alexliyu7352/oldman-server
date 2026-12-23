@@ -69,6 +69,29 @@ def test_an_error_of_a_parameter_type_is_raised_as_in_python():
         native_routes(app.router).get(b"/x", "GET")
 
 
+def test_a_parameter_type_that_cannot_be_hashed():
+    class OneOf:
+        __name__ = "one_of"
+
+        def __init__(self, *names):
+            self.names = names
+
+        def __eq__(self, other):
+            return self.names == other.names
+
+        def __call__(self, value):
+            if value not in self.names:
+                raise ValueError(value)
+            return value
+
+    app = new_app()
+    app.router.register_pattern("size", OneOf("small", "large"), r"^[a-z]+$")
+    app.router.add("/<a:size>", ["GET"], lambda request, a: ...)
+    app.router.finalize()
+    table = native_routes(app.router)
+    assert table.get(b"/small", "GET")[2] == {"a": "small"} and table.get(b"/other", "GET") is None
+
+
 def test_a_router_that_reads_the_host_has_no_native_routes():
     router = make(("/a", {"host": "one.example"}), ("/b", {}))
     assert native_routes(router).get(b"/b", "GET") is None
