@@ -1091,6 +1091,10 @@ bool checked_http_response(py::tuple item, size_t max_response_bytes,
 uint64_t inline_request = 0;
 bool inline_request_streamed = false;
 
+// Whether this thread holds the GIL. (PyGILState_Check() always says so once
+// the process has made a subinterpreter.)
+bool holds_gil() { return py::detail::get_thread_state_unchecked() != nullptr; }
+
 // ServerConfig::inline_call: a complete request handed to Python on its shard's
 // own thread (the same-thread mode's poll(), which holds the GIL), as
 // Engine._serve_now serves a plain function handler: the handler is called
@@ -1104,7 +1108,7 @@ bool inline_request_streamed = false;
 // reaches the shard's handler.
 int inline_call(const probe::ServerConfig& config, probe::RequestEvent& event,
                 probe::RequestDecision& decision) {
-    if (!PyGILState_Check()) return -1;  // the poller waits in a stop: the queue takes it
+    if (!holds_gil()) return -1;  // the poller waits in a stop: the queue takes it
     auto* engine = static_cast<PyObject*>(config.inline_engine);
     auto* registry = static_cast<PyObject*>(config.inline_connections);
     auto* stats = static_cast<PyObject*>(config.inline_stats);
@@ -1227,7 +1231,7 @@ struct Batch {
 
 bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, const std::string& method,
                 probe::ApplicationInput& input, std::string& body, probe::BatchSlot& slot) {
-    if (!PyGILState_Check()) return false;  // the poller waits in a stop: the queue takes it
+    if (!holds_gil()) return false;  // the poller waits in a stop: the queue takes it
     auto& requests = static_cast<Batch*>(config.batch)->requests;
     const auto before = requests.size();
     try {
