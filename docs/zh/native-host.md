@@ -87,11 +87,11 @@ TLS 由前端代理（如 nginx）终止，本包不提供 TLS 与 HTTP/3（见[
 
 ### 固定响应
 
-`app.add_fixed_response("/health", "ok")`（可选 `status`、`content_type`、`headers`）。这个路径的 GET 与 HEAD 请求（不管查询字符串）在一切之前回答：不改写路径、不路由、不跑中间件、不触发信号、没有 Request 对象、不记访问日志；带请求体的请求和其他方法照常路由，同一路径的路由收不到这两个方法。原生主机直接写出，不进 Python；asyncio 服务器按同样的规则回答（只在读到请求行之前触发的连接级信号除外）。在服务器启动之前设置。
+`app.add_fixed_response("/health", "ok")`（可选 `status`、`content_type`、`headers`）。这个路径的 GET 与 HEAD 请求（不管查询字符串与 Host）在一切之前回答：不改写路径、不路由、不跑中间件、不触发信号、没有 Request 对象、不记访问日志；带请求体的请求和其他方法照常路由，同一路径的路由收不到这两个方法。原生主机直接写出，不进 Python；asyncio 服务器按同样的规则回答（只在读到请求行之前触发的连接级信号除外）。在服务器启动之前设置。
 
 ### 原生微缓存
 
-`@native_cache(seconds)`（`from oldman_server.native import native_cache`，加在 handler 上、路由装饰器之下）。这个 handler 对 GET 的完整 200 响应，没有 Set-Cookie、Vary，Cache-Control 也允许共享缓存保存（没有 private、no-store、no-cache）时，原生主机保存 `seconds` 秒，期间同一请求目标（路径加查询字符串）的 GET 直接由它回答：不进 Python，所以中间件（包括认证）、信号、handler 都不运行，请求头也不看；带 Cookie 或 Authorization 的请求既不从缓存回答，响应也不保存。只适合公开内容。每个 shard（同线程模式即每个 worker 进程）各有一份，最多 1024 条、每条 1 MiB。asyncio 服务器忽略它。
+`@native_cache(seconds)`（`from oldman_server.native import native_cache`，加在 handler 上、路由装饰器之下）。这个 handler 对 GET 的完整 200 响应，没有 Set-Cookie、Vary，Cache-Control 也允许共享缓存保存（没有 private、no-store、no-cache）时，原生主机保存 `seconds` 秒，期间同一 Host（按原样比较）、同一请求目标（路径加查询字符串）的 GET 直接由它回答：不进 Python，所以中间件（包括认证）、信号、handler 都不运行，其他请求头也不看；带 Cookie 或 Authorization 的请求既不从缓存回答，响应也不保存。只适合公开内容；代理把 Host 换掉、应用靠转发标头（`X-Forwarded-Host`）区分网站时不要使用。每个 shard（同线程模式即每个 worker 进程）各有一份，最多 1024 条、每条 1 MiB。asyncio 服务器忽略它。
 
 ### CORS
 

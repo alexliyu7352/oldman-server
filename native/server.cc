@@ -413,7 +413,7 @@ struct Waiter {
 struct Asked {
     uint64_t id = 0;
     uint64_t since_ms = 0;  // its response deadline counts from here
-    std::string cache_target;  // see respond_application
+    std::string cache_key;  // see respond_application
     std::shared_ptr<Lease> lease;
 };
 // The memory of a connection's one pending read, kept with the connection:
@@ -864,7 +864,7 @@ class Service {
     std::string_view date() {
         return shared.config.generate_date_header ? date_line.get() : std::string_view{};
     }
-    // The response cache (ServerConfig::response_cache): by request target.
+    // The response cache (ServerConfig::response_cache): by cache_key().
     struct CachedResponse {
         uint64_t expires_ms;
         StoredResponse response;
@@ -883,9 +883,22 @@ class Service {
             if (named(name, "cookie") || named(name, "authorization")) return true;
         return false;
     }
+    // The resource a request asks for: another Host may be another site, also
+    // one in other letters, as routes and handlers compare it.
+    static std::string cache_key(const ApplicationInput& input) {
+        std::string key;
+        for (const auto& [name, value] : input.headers)
+            if (named(name, "host")) {
+                key = value;
+                break;
+            }
+        key += '\n';
+        key += input.target;
+        return key;
+    }
     // What the host answers itself to a complete request, without Python: a
-    // fixed response for its path, or a cached one for its target that has
-    // not expired; nullptr otherwise.
+    // fixed response for its path, or a cached one for its cache_key() that
+    // has not expired; nullptr otherwise.
     const StoredResponse* stored_response(const std::string& method, const ApplicationInput& input) {
         if (method != "GET" && method != "HEAD") return nullptr;
         const auto& fixed = shared.config.fixed_responses;
@@ -895,7 +908,7 @@ class Service {
                 return &found->second;
         }
         if (method != "GET" || cached_responses.empty()) return nullptr;
-        auto found = cached_responses.find(input.target);
+        auto found = cached_responses.find(cache_key(input));
         if (found == cached_responses.end()) return nullptr;
         if (found->second.expires_ms <= monotonic_ms()) {
             cached_responses.erase(found);
@@ -919,14 +932,14 @@ class Service {
         }
         return true;
     }
-    void keep_response(std::string target, const Decision& answer) {
+    void keep_response(std::string key, const Decision& answer) {
         const auto now = monotonic_ms();
         if (cached_responses.size() >= cached_entries) {
             std::erase_if(cached_responses, [now](const auto& entry) { return entry.second.expires_ms <= now; });
             if (cached_responses.size() >= cached_entries) cached_responses.clear();
         }
         cached_responses.insert_or_assign(
-            std::move(target),
+            std::move(key),
             CachedResponse{now + answer.cache_ms, {answer.code, answer.body, answer.headers, answer.cors}});
     }
     // What the peer sent next, appended to `buffer`: false at its end (EOF,
@@ -1476,7 +1489,7 @@ public:
                     // batch. (One that is not admissible is refused below.)
                     Asked asked{(++next_id << 16) | shard, request_started};
                     if (shared.config.response_cache && method == "GET" && body.empty() && !credentialed(input))
-                        asked.cache_target = input.target;
+                        asked.cache_key = cache_key(input);
                     auto& slot = connection.slot;
                     slot.state = BatchSlot::taken;
                     slot.config = &shared.config;
@@ -1525,18 +1538,18 @@ public:
                 if (complete && shared.config.inline_call && !closing) {
                     // Same-thread mode: Python is called here; an answer is
                     // written at once, without respond_application's coroutine.
-                    std::string cache_target;
+                    std::string key;
                     if (shared.config.response_cache && method == "GET" && body.empty() &&
                         !credentialed(input))
-                        cache_target = input.target;
+                        key = cache_key(input);
                     const uint64_t root = (++next_id << 16) | shard;
                     std::optional<Decision> answer;
                     const int outcome = call_inline(root, method, body, input, answer);
                     if (outcome == 1) {
                         if (draining && buffer.size() == consumed) close = true;
                         ++counts.responses;
-                        if (answer->cache_ms && !cache_target.empty() && cacheable(*answer))
-                            keep_response(std::move(cache_target), *answer);
+                        if (answer->cache_ms && !key.empty() && cacheable(*answer))
+                            keep_response(std::move(key), *answer);
                         if (!append_complete(*answer, head_request, close, output,
                                              extra_lines(answer->cors, connection.origin)))
                             co_await write_large_body(connection, *answer, output);
@@ -1779,11 +1792,11 @@ public:
             co_return;
         }
         std::optional<Decision> answer;
-        // The target a cached decision is kept for (response_cache).
-        std::string cache_target = std::move(asked.cache_target);
+        // What a cached decision is kept under (response_cache).
+        std::string key = std::move(asked.cache_key);
         if (shared.config.response_cache && method == "GET" && !streamed_id && size == 0 &&
             !asked.id && !credentialed(input))
-            cache_target = input.target;
+            key = cache_key(input);
         try {
             // (A request Python already has waits for the stop to settle it.)
             if (closing && !asked.id) { reject(error_status ? error_status : 503); co_return; }
@@ -1852,8 +1865,8 @@ public:
                                         close, output, retired);
             co_return;
         }
-        if (answer->cache_ms && !cache_target.empty() && cacheable(*answer))
-            keep_response(std::move(cache_target), *answer);
+        if (answer->cache_ms && !key.empty() && cacheable(*answer))
+            keep_response(std::move(key), *answer);
         if (!append_complete(*answer, head_request, close, output,
                              extra_lines(answer->cors, connection.origin)))
             co_await write_large_body(connection, *answer, output);

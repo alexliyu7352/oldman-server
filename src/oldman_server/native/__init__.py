@@ -25,13 +25,14 @@ def native_cache(seconds: float):
     """Let the native host keep this handler's responses for `seconds` (a
     decorator): a complete 200 to a GET, without Set-Cookie or Vary, that a
     shared cache may store (Cache-Control without private, no-store or
-    no-cache), answers GET requests for the same target (path and query)
-    until then, written by the host without running Python: no middleware
-    (authentication included), signal or handler, and the request headers are
-    not looked at, except that requests with Cookie or Authorization are
-    neither answered from it nor kept. For public content only. Each shard
-    (each worker process in the same-thread mode) keeps its own. The asyncio
-    server ignores it.
+    no-cache), answers GET requests for the same Host and target (path and
+    query) until then, written by the host without running Python: no
+    middleware (authentication included), signal or handler, and the other
+    request headers are not looked at (a proxy's X-Forwarded-Host, say),
+    except that requests with Cookie or Authorization are neither answered
+    from it nor kept. For public content only. Each shard (each worker
+    process in the same-thread mode) keeps its own. The asyncio server
+    ignores it.
 
     Examples:
         ```python

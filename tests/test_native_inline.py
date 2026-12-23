@@ -235,7 +235,7 @@ async def test_a_plain_handler_returning_a_coroutine_that_finishes_at_once():
 
 
 async def kept_answers(inline):
-    """An answer is kept unless a visitor's credentials got it."""
+    """An answer is kept for its host, unless a visitor's credentials got it."""
     seen = []
 
     def handler(req):
@@ -252,6 +252,8 @@ async def kept_answers(inline):
         for headers, answer in (({"Cookie": "user=alice"}, b"1"), ({}, b"2"), ({}, b"2"),
                                 ({"Cookie": "user=bob"}, b"3")):
             assert await asyncio.to_thread(ask, port, headers) == answer
+        for host, answer in (("a.example", b"4"), ("b.example", b"5"), ("a.example", b"4"), ("A.example", b"6")):
+            assert await asyncio.to_thread(ask, port, {"Host": host}) == answer
     await serve(handler, scenario, server={"response_cache": True}, application_inline=inline)
 
 

@@ -194,6 +194,26 @@ def test_native_cache_keeps_nothing_a_visitor_was_answered(same_thread):
     assert [result[2] for result in results] == ["1 alice", "2 bob", "3 None", "3 None", "4 carol"]
 
 
+@pytest.mark.parametrize("same_thread", [False, True])
+def test_native_cache_keeps_the_sites_apart(same_thread):
+    # By the Host as the application sees it, which may tell two spellings apart.
+    results, _ = run("native", f'''
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        calls = []
+
+        @app.get("/site")
+        @native_cache(5)
+        async def site(request):
+            calls.append(request)
+            return text(f"{{len(calls)}} {{request.host}}")
+
+        drive(PORT, [b"GET /site HTTP/1.1\\r\\nHost: " + host + b"\\r\\n\\r\\n"
+                     for host in (b"one.example", b"two.example", b"One.Example", b"two.example", b"two.example:81")])
+    ''')
+    assert [result[2] for result in results] == ["1 one.example", "2 two.example", "3 One.Example", "2 two.example",
+                                                 "4 two.example:81"]
+
+
 def test_native_cache_is_ignored_by_the_asyncio_server():
     results, _ = run("asyncio", CACHED)
     assert [result[2] for result in results][:2] == ["news 1 -", "news 2 -"]
