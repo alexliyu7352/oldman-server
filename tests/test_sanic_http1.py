@@ -291,6 +291,16 @@ def test_malformed_and_limited_requests_close_with_errors():
         assert status == expected and message in body, (status, body)
 
 
+def test_a_malformed_head_request_is_refused_without_a_body():
+    # As far as its method was read; the length is that of the error page.
+    async def head(reader, writer):
+        writer.write(b"HEAD /caf\xc3\xa9 HTTP/1.1\r\n\r\n")
+        head, _, body = (await reader.read()).partition(b"\r\n\r\n")
+        return head.split(b" ")[1], body, b"Content-Length: 0" not in head
+
+    assert run("http1_malformed_head", head) == [(b"400", b"", True)]
+
+
 def test_keep_alive_idle_and_request_deadlines():
     async def idle(reader, writer):
         writer.write(b"GET /small HTTP/1.1\r\nHost: x\r\n\r\n")

@@ -1359,7 +1359,7 @@ public:
                     ApplicationInput input{std::string(head.target), "1.1", {}, client, server,
                                            connection_key, ++sequence, unix_socket};
                     bool close = true;
-                    co_await respond_application(connection, "NONE", std::move(input), {}, false, true,
+                    co_await respond_application(connection, "NONE", std::move(input), {}, head.method == "HEAD", true,
                                                  close, output, 0,
                                                  std::format("error:{}:{}", head.error_status, head.error),
                                                  head.error_status);
