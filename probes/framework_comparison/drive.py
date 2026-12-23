@@ -40,6 +40,7 @@ UVICORN = ["-m", "uvicorn", "--log-level", "critical", "--host", "0.0.0.0", "--p
            "--workers", "{workers}", "server:app"]
 WEFT = lambda protocol: ["-m", "weft", "--log-level", "error", "--protocol", protocol, "--host", "0.0.0.0",
                          "--port", "3000", "--workers", "{workers}", "server:app"]
+BOLT = ["manage.py", "runbolt", "--host", "0.0.0.0", "--port", "3000", "--processes", "{workers}", "--workers", "1", "--no-admin"]
 # name: (group, venv or None for ours, cwd, arguments after the interpreter, engine, extra environment)
 SERVICES = {
     "oldman-server-bare": ("bare", None, HERE, [str(HERE / "bare.py"), "3000", "{workers}"], "oldman-server native host", {}),
@@ -51,6 +52,10 @@ SERVICES = {
                       "oldman-server native host, 4 same-thread workers", {}),
     "wred": ("framework", "wred", "wred", WEFT("asgi"), "weft", {}),
     "oxapy": ("framework", "oxapy", "oxapy", ["server.py"], "oxapy", {}),
+    "veil": ("framework", "veil", "veil", ["server.py"], "veil", {}),
+    "django-bolt": ("framework", "django-bolt", HERE / "django-bolt", BOLT, "django-bolt (Actix)", {}),
+    "django-bolt-sync": ("framework", "django-bolt", HERE / "django-bolt", BOLT,
+                         "django-bolt (Actix), synchronous handlers", {"BENCH_SYNC": "1"}),
     "robyn": ("framework", "robyn", "robyn",
               ["server.py", "--workers={workers}", "--processes={workers}", "--log-level=CRITICAL"], "robyn", {}),
     "emmett": ("framework", "emmett", "emmett",

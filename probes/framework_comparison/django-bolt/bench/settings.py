@@ -1,0 +1,9 @@
+SECRET_KEY = "benchmark-only"
+DEBUG = False
+ALLOWED_HOSTS = ["*"]
+ROOT_URLCONF = "bench.urls"
+INSTALLED_APPS = ["django_bolt"]
+MIDDLEWARE = []
+DATABASES = {}
+USE_TZ = True
+LOGGING_CONFIG = None
