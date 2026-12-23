@@ -175,6 +175,25 @@ def test_native_cache_answers_repeats_until_it_expires():
     assert len([entry for entry in seen if entry[0] == "middleware"]) == 7
 
 
+@pytest.mark.parametrize("same_thread", [False, True])
+def test_native_cache_keeps_nothing_a_visitor_was_answered(same_thread):
+    # Asked for with nothing kept yet, as the case above does not.
+    results, _ = run("native", f'''
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        calls = []
+
+        @app.get("/me")
+        @native_cache(5)
+        async def me(request):
+            calls.append(request)
+            return text(f"{{len(calls)}} {{request.cookies.get('user') or request.token}}")
+
+        drive(PORT, [b"GET /me HTTP/1.1\\r\\nHost: x\\r\\n" + line + b"\\r\\n" for line in (
+            b"Cookie: user=alice\\r\\n", b"authorization: Bearer bob\\r\\n", b"", b"", b"Cookie: user=carol\\r\\n")])
+    ''')
+    assert [result[2] for result in results] == ["1 alice", "2 bob", "3 None", "3 None", "4 carol"]
+
+
 def test_native_cache_is_ignored_by_the_asyncio_server():
     results, _ = run("asyncio", CACHED)
     assert [result[2] for result in results][:2] == ["news 1 -", "news 2 -"]

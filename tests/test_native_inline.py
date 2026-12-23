@@ -16,8 +16,8 @@ def config(**kwargs):
     return api.Config(shard_cpus=(sorted(os.sched_getaffinity(0))[-1],), server=server, same_thread=True)
 
 
-async def serve(handler, scenario, **options):
-    cfg = config()
+async def serve(handler, scenario, server={}, **options):
+    cfg = config(**server)
     engine = await api.Engine.open(cfg, application_handler=handler, **options)
     try:
         return await scenario(engine, cfg.server.http_port)
@@ -232,3 +232,34 @@ async def test_a_plain_handler_returning_a_coroutine_that_finishes_at_once():
         assert engine.server_stats()["pending_decisions"] == 0
     # As a wrapper around a coroutine function: the Task finishes in the call.
     await serve(lambda req: answer(req), scenario)
+
+
+async def kept_answers(inline):
+    """An answer is kept unless a visitor's credentials got it."""
+    seen = []
+
+    def handler(req):
+        seen.append(req)
+        return 200, str(len(seen)).encode(), (), api.CACHED, 5000
+
+    def ask(port, headers):
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("GET", "/me", headers=headers)
+        with connection.getresponse() as response:
+            return response.read()
+
+    async def scenario(engine, port):
+        for headers, answer in (({"Cookie": "user=alice"}, b"1"), ({}, b"2"), ({}, b"2"),
+                                ({"Cookie": "user=bob"}, b"3")):
+            assert await asyncio.to_thread(ask, port, headers) == answer
+    await serve(handler, scenario, server={"response_cache": True}, application_inline=inline)
+
+
+@pytest.mark.asyncio
+async def test_what_a_direct_call_keeps():
+    await kept_answers(inline=True)
+
+
+@pytest.mark.asyncio
+async def test_what_a_queued_call_keeps():
+    await kept_answers(inline=False)
