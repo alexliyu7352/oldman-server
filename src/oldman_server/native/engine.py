@@ -1335,7 +1335,8 @@ class Engine:
 
     @property
     def closed(self):
-        return self._close_task is not None and self._close_task.done()
+        """Whether its server has stopped (aclose, or abandon)."""
+        return self._abandoned or self._close_task is not None and self._close_task.done()
 
     async def drain_applications(self, timeout):
         """A graceful stop, as the asyncio server's within GRACEFUL_SHUTDOWN_TIMEOUT: the

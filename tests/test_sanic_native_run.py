@@ -1091,6 +1091,31 @@ def test_a_server_whose_loop_does_not_run_yet_keeps_the_native_host(same_thread)
     assert json.loads(lines["STATUS"]) == ["200", "200"]
 
 
+def test_a_server_whose_stop_was_cancelled_gives_the_native_host_back():
+    # Its address answers no more, and its loop is not closed.
+    lines, _ = run(SERVERS.format(same_thread=False) + f'''
+    async def stopped_halfway(port={free_port()}):
+        server = await start(app, port)
+        await server.startup()
+        print("STATUS " + await status(port))
+        server.close()
+        await asyncio.sleep(0)
+        stop = server.server._closing
+        stop.cancel()
+        await asyncio.wait([stop])
+        print("CANCELLED", stop.cancelled())
+
+    async def after(port={free_port()}):
+        server = await start(other, port)
+        await server.startup()
+        print("NATIVE " + json.dumps([*kinds(server), await status(port)]))
+    asyncio.new_event_loop().run_until_complete(stopped_halfway())
+    asyncio.new_event_loop().run_until_complete(after())
+    ''')
+    assert (lines["STATUS"], lines["CANCELLED"]) == ("200", "True")
+    assert json.loads(lines["NATIVE"]) == [True, "200"]
+
+
 def test_a_claim_may_be_released_where_another_is_made():
     # The garbage collector closes a start that was left halfway wherever it runs.
     lines, _ = run('''

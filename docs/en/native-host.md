@@ -43,7 +43,7 @@ Runs that start worker processes (`workers > 1`, `fast`, `auto_reload`, `dev`) a
 
 With the `fork` start method, when the parent process has already run the native host (a process starts the native runtime only once, and a forked child has its state but not its threads), the child uses the asyncio server instead and logs a warning; the default `spawn` is not affected.
 
-There is one native server per process: a second server in the same process (another address of the application, or another application's server) uses the asyncio server (a warning is logged), and both serve normally.
+There is one native server per process: a second server in the same process (another address of the application, or another application's server) uses the asyncio server (a warning is logged), and both serve normally. The first server has the native host until it has stopped or its event loop is closed.
 
 ## CPU allocation
 

@@ -1386,9 +1386,9 @@ def claim():
     waits for ever for that, once the thread the other served on has ended."""
     global _claimed
     with _claiming:
-        holds = _claimed
+        holds, serving = _claimed, _engine  # which a server without a claim may set meanwhile
         if (holds is not None and holds() is not None
-                or _engine is not None and not _engine.closed and not _engine._loop.is_closed()):
+                or serving is not None and not serving.closed and not serving._loop.is_closed()):
             return None
         mine = Claim()
         _claimed = weakref.ref(mine)
