@@ -13,6 +13,7 @@
 | 服务独占一台机器 | `fast=True`（每个逻辑 CPU 一个 worker），或 `workers` 等于物理核数 |
 | 同一台机器上还有数据库、任务队列等程序 | `workers` 等于留给本服务的核数 |
 | 容器用 `--cpus` 等配额限制 CPU | `workers` 等于配额的核数。`fast=True` 按能看到的 CPU 数启动，不看配额 |
+| 同一台机器上有多个没有 CPU 配额的容器 | 每个容器都设置 `NATIVE_CPU_AFFINITY = False`：它们互相看不到对方用了哪些核，见 [CPU 分配](native-host.md#cpu-分配) |
 | 只能有一个进程（如状态保存在内存里） | `workers=1`，网络收发自动使用另外的核 |
 
 - worker 数接近物理核数时，网络收发在各 worker 的 Python 线程上进行，不限制 CPU，每个核都能执行 Python。worker 较少时，空闲的核用于网络线程，见 [CPU 分配](native-host.md#cpu-分配)。那张表说明给定 worker 数时 CPU 如何分配，不是推荐的 worker 数。

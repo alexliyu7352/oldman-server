@@ -27,6 +27,7 @@
 | `NATIVE_SHARDS` / `NATIVE_SHARD_CPUS` | 每个进程的 shard 线程数量，或各 shard 的 CPU（后者只用于单进程）。默认按物理核数决定，1 到 3 个（见 [CPU 分配](native-host.md#cpu-分配)）。设了 `NATIVE_SHARDS` 就保留 shard 线程，不自动用同线程模式 |
 | `NATIVE_SAME_THREAD` | 同线程模式：不另开 shard 线程，进程唯一的 shard 在 Python 线程上运行，省掉两个线程之间交接请求与响应。默认不设：物理核不够每个 worker 再配一个 shard 时自动启用（包括 `fast=True`，即每个 CPU 一个 worker），除非设了 `NATIVE_SHARDS`。设 `True` / `False` 则总是 / 从不 |
 | `NATIVE_WORKER_CPUS` | 多 worker 时每个 worker 的 CPU 组，如 `"0,1,2;3,4,5"`（每组第一个给 Python，其余各给一个 shard），或每组一个 CPU（`"0;1;2;3"`，同线程模式）。worker 多于组数时共用，并记一条警告。默认由主进程自动分配（见 [CPU 分配](native-host.md#cpu-分配)） |
+| `NATIVE_CPU_AFFINITY` | 是否把线程限制在分配给它们的 CPU 上（默认 `True`）。`False`：线程数不变，可以在任何 CPU 上运行。用 `NATIVE_WORKER_CPUS` 或 `NATIVE_SHARD_CPUS` 指定的 CPU 不受这项影响 |
 | `NATIVE_GC_THRESHOLD` | 原生主机开始服务时，把 Python 垃圾回收的第一个阈值（年轻代）设为它（默认 10000），只在进程仍是 Python 自己的默认值（3.12 为 700，3.13 起为 2000）时；设 `None` 或 `0`（环境变量写 `0`）则不动。在途请求多时，默认阈值让年轻代每几毫秒回收一次、把在途请求的对象提升，很快引发扫描整个程序对象的全量回收（每次数毫秒，在途请求一起等，什么也回收不到）；调高后单进程 sleep 业务的主线程每请求少约 8%，p99 也更低。代价是循环引用的垃圾晚一些回收（最多多占约一万个对象） |
 | `NATIVE_MAX_REQUESTS` | 同时在处理的请求上限，由各 shard 平分。默认不设（`None`，与 `0` 相同），即不限制。设置后，超出的请求由原生层直接回 503，不经错误处理器，并在日志里记一条警告（每分钟最多一条）。同线程模式下，handler 占着线程期间到达的请求，等它做完才计入 |
 | `NATIVE_MAX_RESPONSE_SIZE` | 单个完整响应或流片段的上限（默认 128 MiB；从文件直接写入连接的 `file()` 不受它限制）。完整响应或流式响应的开头超出时交给错误处理器（500）；流式响应开始之后的片段超出时，连接在已送出的数据之后关闭 |

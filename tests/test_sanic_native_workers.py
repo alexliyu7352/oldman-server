@@ -119,6 +119,28 @@ def test_nothing_is_restricted_where_the_system_does_not_tell(machine):
     assert planned(2) == ([], free(3))
 
 
+@pytest.mark.parametrize("off", ["false", "0"])
+def test_nothing_is_restricted_with_the_setting_off(machine, monkeypatch, off):
+    # As many threads as with it; no cores held that other servers would avoid.
+    monkeypatch.setenv("OLDMAN_SERVER_NATIVE_CPU_AFFINITY", off)
+    monkeypatch.delenv("OLDMAN_SERVER_NATIVE_SHARDS", raising=False)
+    monkeypatch.delenv("OLDMAN_SERVER_NATIVE_SAME_THREAD", raising=False)
+    monkeypatch.delenv("OLDMAN_SERVER_WORKER_NAME", raising=False)
+    monkeypatch.setattr(cpus, "reserve", lambda groups, count: groups[:count])
+    machine([4, 4])
+    setting = Config()
+    assert cpus.plan(setting, 2) == (free(3), [])
+    assert cpus.plan(setting, 4) == (free(1), [])
+    assert cpus.plan(setting, 5) == (ANYWHERE, [])
+    assert cpus.worker_settings(setting, 2) == {"NATIVE_WORKER_PLAN": [free(3)]}
+    assert cpus.process_group(setting) == free(3)
+    # CPUs that are named are another matter.
+    setting.NATIVE_WORKER_CPUS = "0,1"
+    assert cpus.worker_settings(setting, 1) == {"NATIVE_WORKER_CPUS": "0,1"}
+    setting.NATIVE_CPU_AFFINITY = True
+    assert cpus.process_group(setting).shards == ((1, 2, 3, 9, 10, 11),) * 3
+
+
 def test_a_cpu_quota_counts_as_the_cores_and_restricts_nothing(machine):
     machine([4, 4], quota=4.0)
     assert planned(1) == ([], free(3))

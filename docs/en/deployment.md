@@ -13,6 +13,7 @@ Each worker is a process in which one thread runs Python code. The application's
 | The service has the machine to itself | `fast=True` (one worker per logical CPU), or `workers` equal to the number of physical cores |
 | A database, a task queue or other programs run on the same machine | `workers` equal to the number of cores left for the service |
 | A container with a CPU quota (such as `--cpus`) | `workers` equal to the quota in cores. `fast=True` counts the CPUs it can see, not the quota |
+| Several containers without a CPU quota on one machine | `NATIVE_CPU_AFFINITY = False` in each: they cannot see which cores the others use, see [CPU allocation](native-host.md#cpu-allocation) |
 | Only one process is possible (for example, state kept in memory) | `workers=1`; network I/O uses other cores by itself |
 
 - With about as many workers as physical cores, each worker does its network I/O on its Python thread, the CPUs are not restricted, and every core can run Python. With fewer workers, the spare cores go to network threads, see [CPU allocation](native-host.md#cpu-allocation). The table there says how CPUs are allocated for a given number of workers; it does not recommend a number.

@@ -11,7 +11,8 @@ Where the cores do not suffice for at least one shard core per process, the
 processes run same-thread: one shard, on the Python thread, on any CPU. Nothing
 is restricted either where the system does not tell its caches, under a CPU
 quota (the threads share its time wherever they run), for NATIVE_SHARDS that no
-group has room for, or while other servers hold the cores (reserve).
+group has room for, while other servers hold the cores (reserve), or with
+NATIVE_CPU_AFFINITY off.
 
 A worker process runs its Python thread, the one that serves, on its core from
 when it does (confine); the threads and child processes it starts are not
@@ -142,6 +143,12 @@ def _same_thread_setting(config):
     return None if value is None else bool(value)
 
 
+def _restricts(config):
+    """NATIVE_CPU_AFFINITY: whether plan() may restrict threads to CPUs."""
+    value = config.get("NATIVE_CPU_AFFINITY")
+    return value is None or bool(value)
+
+
 def _shards(config):
     """NATIVE_SHARDS as set, or 0."""
     value = config.get("NATIVE_SHARDS") or 0
@@ -225,7 +232,7 @@ def plan(config, workers):
         return anywhere, []
     shards = asked or max(1, size - 1)
     groups = []
-    if caches and size > shards:  # a core of its own for each thread
+    if caches and size > shards and _restricts(config):  # a core of its own for each thread
         for python, *others in _rows(caches, size):
             zone = tuple(sorted(cpu for core in others for cpu in core))
             groups.append(Group(python, (zone,) * shards))
@@ -358,7 +365,7 @@ def process_group(config):
     explicit = parse_cpus(config.get("NATIVE_SHARD_CPUS"))
     if explicit is not None:
         return Group(shards=explicit, same_thread=bool(same))
-    key = same, config.get("NATIVE_SHARDS"), tuple(_available())
+    key = same, config.get("NATIVE_SHARDS"), _restricts(config), tuple(_available())
     if key not in _single:
         anywhere, groups = plan(config, 1)
         group, *_ = *reserve(groups, 1), anywhere

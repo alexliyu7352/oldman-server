@@ -54,6 +54,7 @@ DEFAULT_CONFIG = {
     "LOG_EXTRA": _default,
     # The native host (docs/en/configuration.md): NATIVE_SERVER None serves through it
     # on Linux when the extension is installed (oldman_server.native).
+    "NATIVE_CPU_AFFINITY": True,  # False: the threads run on any CPU
     "NATIVE_MAX_MEMORY": None,  # from REQUEST_MAX_SIZE and the shard count
     "NATIVE_GC_THRESHOLD": 10000,  # the collector's first threshold while serving
     "NATIVE_MAX_REQUESTS": None,  # no limit on the requests in flight
@@ -200,6 +201,7 @@ class Config(dict, metaclass=DescriptorMeta):
     KEEP_ALIVE_TIMEOUT: int
     KEEP_ALIVE: bool
     LOG_EXTRA: Default | bool
+    NATIVE_CPU_AFFINITY: bool
     NATIVE_GC_THRESHOLD: int | None
     NATIVE_MAX_MEMORY: int | None
     NATIVE_MAX_REQUESTS: int | None
