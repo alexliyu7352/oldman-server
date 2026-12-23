@@ -181,7 +181,7 @@ class SignalRouter(BaseRouter):
                 f".{event}",
                 self.DEFAULT_METHOD,
                 self,
-                {"__params__": {}, "__matches__": {}},
+                {"__matches__": {}},
                 extra=extra,
             )
         except NotFound:
@@ -192,17 +192,12 @@ class SignalRouter(BaseRouter):
                 terms.append(extra)
             raise NotFound(message % tuple(terms))
 
-        # Regex routes evaluate and can extract params directly. They are set
-        # on param_basket["__params__"]
-        params = param_basket["__params__"]
-        if not params:
-            # If param_basket["__params__"] does not exist, we might have
-            # param_basket["__matches__"], which are indexed based matches
-            # on path segments. They should already be cast types.
-            params = {
-                param.name: param_basket["__matches__"][idx]
-                for idx, param in group.params.items()
-            }
+        # param_basket["__matches__"] are indexed based matches on path
+        # segments. They should already be cast types.
+        params = {
+            param.name: param_basket["__matches__"][idx]
+            for idx, param in group.params.items()
+        }
 
         return group, [route.handler for route in group], params
 

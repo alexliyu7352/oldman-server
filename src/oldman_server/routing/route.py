@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from warnings import warn
 
 from .exceptions import InvalidUsage, ParameterNameConflicts
-from .patterns import ParamInfo
+from .patterns import BUILTIN_PATTERNS, REGEX_TYPES, ParamInfo, embedded
 from .utils import Immutable, parts_to_path, path_to_parts
 
 
@@ -25,10 +25,12 @@ class Route:
         "methods",
         "name",
         "overloaded",
+        "own_patterns",
         "params",
         "parts",
         "path",
         "pattern",
+        "pattern_by_segment",
         "priority",
         "regex",
         "requirements",
@@ -111,6 +113,8 @@ class Route:
         self.regex = regex
         self.overloaded = overloaded
         self.pattern = None
+        self.pattern_by_segment: t.Optional[str] = None
+        self.own_patterns: t.Dict[str, t.Pattern] = {}
         self.strict: bool = strict
         self.unquote: bool = unquote
         self.labels: t.Optional[t.List[str]] = None
@@ -243,13 +247,33 @@ class Route:
 
     def _compile_regex(self):
         components = []
+        # A type that the application registered may not work as a part of
+        # this expression: its $ would be the path's end, a reference another
+        # group. A segment stands for it in a second one, tried after this,
+        # and Router.regex_matches asks the type itself in either case. Not
+        # beside two parameters that may span segments: which segment it is
+        # would be a guess, and trying them all takes the square of the time.
+        by_segment = []
+        spanning = 0
+        self.own_patterns = {}
 
         for part in self.parts:
             if part.startswith("<"):
                 name, *_, pattern, __ = self.parse_parameter_string(part)
 
                 if not isinstance(pattern, str):
-                    pattern = pattern.pattern.strip("^$")
+                    # A registered type: its cast takes all that its
+                    # expression matches, whatever groups that has.
+                    components.append(f"(?P<{name}>{embedded(pattern)})")
+                    by_segment.append(components[-1])
+                    if pattern not in BUILTIN_PATTERNS:
+                        self.own_patterns[name] = pattern
+                        by_segment[-1] = (
+                            f"(?P<{name}>[^{re.escape(self.router.delimiter)}]*)"
+                        )
+                    elif pattern == REGEX_TYPES["path"][1]:
+                        spanning += 1
+                    continue
                 compiled = re.compile(pattern)
                 if compiled.groups == 1:
                     if compiled.groupindex:
@@ -272,12 +296,31 @@ class Route:
                     raise InvalidUsage(f"Invalid matching pattern {pattern}")
                 else:
                     components.append(f"(?P<{name}>{pattern})")
+                spanning += 1
             else:
                 components.append(part)
+            by_segment.append(components[-1])
 
-        self.pattern = self.router.delimiter + self.router.delimiter.join(
-            components
-        )
+        self.pattern = self._join(components)
+        self.pattern_by_segment = None
+        if self.own_patterns:
+            if spanning < 2:
+                self.pattern_by_segment = self._join(by_segment)
+            try:
+                re.compile(self.pattern)
+            except re.error as error:
+                if self.pattern_by_segment is None:
+                    raise InvalidUsage(
+                        f"Could not compile {self.raw_path}: {error}. Beside "
+                        "two parameters that may span segments, a type's "
+                        "expression has to work as a part of the route's"
+                    ) from error
+                self.pattern = self.pattern_by_segment
+                self.pattern_by_segment = None
+
+    def _join(self, components):
+        delimiter = self.router.delimiter
+        return delimiter + delimiter.join(components)
 
     def finalize(self):
         self._finalize_params()

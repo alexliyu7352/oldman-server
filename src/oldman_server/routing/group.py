@@ -16,6 +16,7 @@ class RouteGroup:
         "parts",
         "path",
         "pattern",
+        "pattern_by_segment",
         "raw_path",
         "regex",
         "router",
@@ -32,6 +33,9 @@ class RouteGroup:
 
     #: A regex version of the :py:attr:`~oldman_server.routing.route.Route.path`
     pattern: Optional[str]
+
+    #: The one tried after it, where a type may not work as a part of that
+    pattern_by_segment: Optional[str]
 
     #: Whether the route requires regular expression evaluation
     regex: bool
@@ -67,7 +71,7 @@ class RouteGroup:
         route_list.pop()
 
         self._routes = routes
-        self.pattern_idx = 0
+        self.pattern_idx: List[int] = []
 
     def __str__(self):
         display = (

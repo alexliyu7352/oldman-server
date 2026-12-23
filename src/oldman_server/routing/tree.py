@@ -359,6 +359,29 @@ class Node:
             ]
         )
 
+    @staticmethod
+    def _regex_lines(group, matches, indent):
+        """
+        Sets `matches` to the values of the path by the first of the group's
+        expressions that takes it, or to something false.
+        """
+        lines = []
+        for turn, idx in enumerate(group.pattern_idx):
+            if turn:
+                lines.append(Line("if not matches:", indent))
+            lines += [
+                Line(
+                    f"match = router.matchers[{idx}].match(path)",
+                    indent + turn,
+                ),
+                Line(
+                    "matches = match and router.regex_matches("
+                    f"{group.segments}, match, {matches})",
+                    indent + turn,
+                ),
+            ]
+        return lines
+
     def _inject_regex(self, location, indent, group):
         """
         For any path matching that happens in the course of the tree (anything
@@ -367,18 +390,9 @@ class Node:
         """
         location.extend(
             [
-                Line(
-                    (
-                        "match = router.matchers"
-                        f"[{group.pattern_idx}].match(path)"
-                    ),
-                    indent,
-                ),
-                Line("if match:", indent),
-                Line(
-                    "basket['__params__'] = match.groupdict()",
-                    indent + 1,
-                ),
+                *self._regex_lines(group, "basket['__matches__']", indent),
+                Line("if matches:", indent),
+                Line("basket['__matches__'] = matches", indent + 1),
             ]
         )
 

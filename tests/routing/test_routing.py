@@ -549,3 +549,50 @@ def test_strict_root_with_another_slash_is_not_found():
     assert router.get("/", "GET")
     with pytest.raises(NotFound):
         router.get("//", "GET")
+
+
+# Routes that the tree tries before a <name:path>, up to a segment they lack.
+NEIGHBOURS = ("/u/<a:int>/x/y", "/u/<b>/<c>/z", "/<d>/<e:int>/<f>/q")
+UUID = "726a7d33-4bd5-46a3-a02d-37da7b4b029b"
+
+
+@pytest.mark.parametrize("neighbours", ((), NEIGHBOURS), ids=("alone", "with others"))
+@pytest.mark.parametrize(
+    "path, url, expected",
+    (
+        ("/u/<id:int>/<rest:path>", "/u/7/a/b", {"id": 7, "rest": "a/b"}),
+        ("/u/<id:uuid>/<rest:path>", f"/u/{UUID}/a/b", {"id": uuid.UUID(UUID), "rest": "a/b"}),
+        ("/u/<day:ymd>/<rest:path>", "/u/2026-12-23/a/b", {"day": date(2026, 12, 23), "rest": "a/b"}),
+        ("/u/<file:ext>/<rest:path>", "/u/x.jpg/a/b", {"file": "x", "ext": "jpg", "rest": "a/b"}),
+        ("/u/<file:ext=jpg>/<rest:path>", "/u/x.png/a/b", None),
+        ("/u/<name>/<rest:path>", "/u/7/a/b", {"name": "7", "rest": "a/b"}),
+        ("/u/<id:[0-9]>/<rest:path>", "/u/7/a/b", {"id": "7", "rest": "a/b"}),
+        ("/u/<id:(?P<id>7)?>/<rest:path>", "/u//a/b", {"id": None, "rest": "a/b"}),
+    ),
+)
+def test_the_parameters_beside_a_path_have_their_types(handler, neighbours, path, url, expected):
+    # They were strings for the route alone, and with others what the tree
+    # had left of those: 7 for a <name>.
+    router = Router()
+    for each in (*neighbours, path):
+        router.add(each, handler)
+    router.finalize()
+
+    if expected is None:
+        with pytest.raises(NotFound):
+            router.get(url, "BASE")
+    else:
+        assert router.get(url, "BASE")[2] == expected
+
+
+@pytest.mark.parametrize("label", ("path", "[a-z/]+", "[a-z]+", "int"))
+def test_the_routes_of_one_path_name_their_parameters(handler, label):
+    # A handler got the names of the route added first.
+    router = Router()
+    router.add(f"/f/<one:{label}>", handler, methods=["GET"])
+    router.add(f"/f/<two:{label}>", handler, methods=["POST"])
+    router.finalize()
+
+    url = "/f/7" if label == "int" else "/f/xy"
+    assert list(router.get(url, "GET")[2]) == ["one"]
+    assert list(router.get(url, "POST")[2]) == ["two"]

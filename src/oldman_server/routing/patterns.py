@@ -208,3 +208,29 @@ REGEX_TYPES: REGEX_TYPES_ANNOTATION = {
         ParamInfo,
     ),
 }
+
+# These mean the same as a part of a route's expression.
+BUILTIN_PATTERNS = frozenset(pattern for _, pattern, _ in REGEX_TYPES.values())
+REGEX_GROUP_NAME = re.compile(r"\(\?P<\w+>")
+REGEX_LEADING_FLAGS = re.compile(r"^\(\?[aimsux]+\)")
+REGEX_ENDS = re.compile(r"^\^+|(?<!\\)\$+$")
+INLINE_FLAGS = (
+    (re.ASCII, "a"),
+    (re.IGNORECASE, "i"),
+    (re.MULTILINE, "m"),
+    (re.DOTALL, "s"),
+    (re.VERBOSE, "x"),
+)
+
+
+def embedded(pattern: Pattern) -> str:
+    """A registered type's expression as a part of a route's. Its groups are
+    not named, as the route's parameters are."""
+    source = REGEX_LEADING_FLAGS.sub("", pattern.pattern)
+    source = REGEX_GROUP_NAME.sub("(", REGEX_ENDS.sub("", source))
+    flags = "".join(
+        letter for flag, letter in INLINE_FLAGS if pattern.flags & flag
+    )
+    if pattern.flags & re.VERBOSE:
+        source += "\n"  # ends a comment, which would take in what follows
+    return f"(?{flags}:{source})" if flags else source

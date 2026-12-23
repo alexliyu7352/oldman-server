@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from warnings import warn
 
 from oldman_server.routing.group import RouteGroup
-from oldman_server.routing.patterns import ParamInfo
+from oldman_server.routing.patterns import ExtParamInfo, ParamInfo
 
 from .exceptions import (
     BadMethod,
@@ -85,7 +85,7 @@ class BaseRouter(ABC):
                 path,
                 method,
                 self,
-                {"__params__": {}, "__matches__": {}},
+                {"__matches__": {}},
                 extra,
             )
         except (NotFound, NoMethod) as e:
@@ -110,27 +110,16 @@ class BaseRouter(ABC):
                     allowed_methods=route.methods,
                 )
 
-        # Convert matched values to parameters
-        params = param_basket["__params__"]
-        if not params or param_basket["__matches__"]:
-            # If param_basket["__params__"] does not exist, we might have
-            # param_basket["__matches__"], which are indexed based matches
-            # on path segments. They should already be cast types.
-            for idx, param in route.params.items():
-                # If the param index does not exist, then rely upon
-                # the __params__
-                try:
-                    value = param_basket["__matches__"][idx]
-                except KeyError:
-                    continue
-
-                # Apply if tuple (from ext) or if it is not a regex matcher
-                if isinstance(value, tuple):
-                    param.process(params, value)
-                elif not route.regex or (
-                    route.regex and param.cast is not str
-                ):
-                    params[param.name] = value
+        # Convert matched values, by path segment and of their types, to
+        # the parameters of the route chosen
+        params: t.Dict[str, t.Any] = {}
+        matches = param_basket["__matches__"]
+        for idx, param in route.params.items():
+            # An ext parameter's value is a tuple of the name's parts
+            if isinstance(matches[idx], tuple):
+                param.process(params, matches[idx])
+            else:
+                params[param.name] = matches[idx]
 
         # The route's own option: a node of the generated matcher is shared by
         # routes that may differ in it, so it is applied to the route chosen.
@@ -449,9 +438,15 @@ class BaseRouter(ABC):
                 reverse=True,
             )
             delayed.append(Line("matchers = [", 0))
-            for idx, group in enumerate(routes):
-                group.pattern_idx = idx
-                delayed.append(Line(f"re.compile(r'^{group.pattern}$'),", 1))
+            count = 0
+            for group in routes:
+                group.pattern_idx = []
+                for pattern in (group.pattern, group.pattern_by_segment):
+                    if pattern is None:
+                        continue
+                    group.pattern_idx.append(count)
+                    count += 1
+                    delayed.append(Line(f"re.compile({f'^{pattern}$'!r}),", 1))
             delayed.append(Line("]", 0))
 
         # Generate all the dynamic code
@@ -477,16 +472,12 @@ class BaseRouter(ABC):
 
             src.extend(
                 [
-                    Line(
-                        (
-                            "match = router.matchers"
-                            f"[{group.pattern_idx}].match(path)"
-                        ),
-                        1,
-                    ),
-                    Line("if match:", 1),
+                    # Not what the tree left in __matches__: those are the
+                    # segments of the routes it tried.
+                    *Node._regex_lines(group, "{}", 1),
+                    Line("if matches:", 1),
                     *holder,
-                    Line("basket['__params__'] = match.groupdict()", 2),
+                    Line("basket['__matches__'] = matches", 2),
                     Line(
                         (
                             f"return router.{route_container}"
@@ -543,6 +534,41 @@ class BaseRouter(ABC):
             exec(compiled_src, None, ctx)
             self._find_route = ctx["find_route"]
             self._matchers = ctx.get("matchers")
+
+    def regex_matches(self, segments, match, matches):
+        """The parameters' values, by segment, of a route whose regular
+        expression matched. `matches`: those the tree converted on the way to
+        it; none for a route matched as a whole path (one with a
+        <name:path>), whose values are converted here. None when a type
+        refuses its value."""
+        values = dict(matches)
+        # The group's expression names them as its first route does; the
+        # others' names may differ (resolve).
+        route = self.regex_routes[segments][0]
+        for name, pattern in route.own_patterns.items():
+            if not pattern.fullmatch(match[name]):
+                return None
+        for idx, param in route.params.items():
+            value = match[param.name]
+            if param.cast is str:
+                # As the expression gives it: None for an optional group
+                # that is not there
+                values[idx] = value
+                continue
+            if idx in matches:
+                continue
+            try:
+                value = param.cast(value)
+            except ValueError:
+                return None
+            if (
+                isinstance(param, ExtParamInfo)
+                and param.constrained
+                and not param.matches(value)
+            ):
+                return None
+            values[idx] = value
+        return values
 
     @property
     def find_route(self):
