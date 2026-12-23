@@ -18,11 +18,23 @@ from oldman_server.compat import (
     stat_async,
 )
 from oldman_server.constants import DEFAULT_HTTP_CONTENT_TYPE
-from oldman_server.helpers import Default, _default
+from oldman_server.helpers import (
+    Default,
+    OPT_NON_STR_KEYS,
+    _default,
+    json_default,
+    json_dumps,
+    orjson_dumps,
+)
 from oldman_server.log import logger
 from oldman_server.models.protocol_types import HTMLProtocol, Range
 
-from .types import FileResponse, HTTPResponse, JSONResponse, ResponseStream
+from .types import BaseHTTPResponse, FileResponse, HTTPResponse, JSONResponse, ResponseStream
+
+
+# Set by the native host: the constructors of a plain response and of a JSON
+# response without headers, natively.
+native_plain = native_json = None
 
 
 def empty(
@@ -63,6 +75,9 @@ def json(
     """  # noqa: E501
     if kwargs:
         return JSONResponse(body, status, headers, content_type, dumps, **kwargs)
+    if native_json and not headers and not dumps and BaseHTTPResponse._dumps is json_dumps:
+        # json_dumps without its Python frame, as JSONResponse calls it.
+        return native_json(body, orjson_dumps(body, json_default, OPT_NON_STR_KEYS), status, content_type)
     return JSONResponse(body, status, headers, content_type, dumps)
 
 
@@ -86,6 +101,8 @@ def text(
     Raises:
         TypeError: If the body is not a string.
     """  # noqa: E501
+    if native_plain and not headers and type(body) is str:
+        return native_plain(body, status, content_type)
     if not isinstance(body, str):
         raise TypeError(
             f"Bad body type. Expected str, got {type(body).__name__})"
@@ -111,6 +128,8 @@ def raw(
     Returns:
         HTTPResponse: A response object without encoding the body.
     """  # noqa: E501
+    if native_plain and not headers and type(body) in (bytes, str):
+        return native_plain(body, status, content_type)
     return HTTPResponse(body, status, headers, content_type)
 
 
@@ -137,6 +156,8 @@ def html(
         elif hasattr(body, "_repr_html_"):
             body = body._repr_html_()
 
+    if native_plain and not headers and type(body) in (bytes, str):
+        return native_plain(body, status, "text/html; charset=utf-8")
     return HTTPResponse(
         body,
         status=status,

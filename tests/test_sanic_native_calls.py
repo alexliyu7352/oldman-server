@@ -4,7 +4,7 @@ import types
 
 import pytest
 from oldman_server import Blueprint, OldmanServer
-from oldman_server.exceptions import URITooLong
+from oldman_server.exceptions import BadURL, URITooLong
 from oldman_server.http.constants import Stage
 from oldman_server.response import HTTPResponse, empty, html, json, raw, redirect, text
 import uvloop
@@ -13,7 +13,7 @@ from oldman_server.native import _native
 from oldman_server.native.engine import ApplicationRequest, Engine
 from oldman_server.native.host import NativeApplication, _BufferedExchange, _sent_content_type
 from oldman_server.request import Request
-from oldman_server.request.types import _PARSED_URLS
+from oldman_server.request.types import _PARSED_URLS, _PARSED_URL_MAX
 
 _UNSET = object()
 
@@ -56,11 +56,11 @@ def test_sanic_prepare_assigns_what_the_python_path_assigns(method, target, body
     app, max_body, request_max_size = object(), 1 << 20, float("inf")
     _PARSED_URLS.pop(target, None)
     first = native(method, target, body)
-    # Not parsed yet: the Python path parses (and caches) it.
-    assert first.sanic_prepare(app, max_body, request_max_size) is None
-    expected, expected_exchange = python_prepare(first, app, max_body, request_max_size)
     second = native(method, target, body)
+    # Not parsed yet: parsed here, and kept for the next request.
     made, exchange, token = second.sanic_prepare(app, max_body, request_max_size)
+    assert (target in _PARSED_URLS) is (len(target) <= _PARSED_URL_MAX)
+    expected, expected_exchange = python_prepare(first, app, max_body, request_max_size)
     assert type(made) is Request and type(exchange) is _BufferedExchange
     assert Request._current.get() is made  # set as the Python path sets it
     Request._current.reset(token)
@@ -91,12 +91,24 @@ def test_sanic_prepare_assigns_what_the_python_path_assigns(method, target, body
         expected.path, expected.query_string, expected.headers["host"])
 
 
+def test_sanic_prepare_keeps_a_bounded_number_of_parsed_targets():
+    _PARSED_URLS.clear()
+    for number in range(1100):
+        *_, token = native("GET", b"/kept/%d" % number).sanic_prepare(None, 1, 1)
+        Request._current.reset(token)
+    assert len(_PARSED_URLS) == 1100 - 1024 and b"/kept/1099" in _PARSED_URLS
+
+
 def test_sanic_prepare_leaves_a_refused_request_to_the_python_path():
     app = object()
     long_target = b"/" + b"a" * 65535
     request = native("GET", long_target)
     assert request.sanic_prepare(app, 1, 1) is None
     with pytest.raises(URITooLong):
+        python_prepare(request, app, 1, 1)
+    request = native("GET", b"no url")
+    assert request.sanic_prepare(app, 1, 1) is None and b"no url" not in _PARSED_URLS
+    with pytest.raises(BadURL):
         python_prepare(request, app, 1, 1)
     # Metadata the adapter requires: the same error either way.
     request = native("GET", b"/", http_version="")

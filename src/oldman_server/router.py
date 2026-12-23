@@ -33,6 +33,9 @@ class Router(BaseRouter):
     # method) while the finalized route table stands and needs no Host; None
     # otherwise. A new one with each finalize, none after a reset.
     _native_routes = None
+    # The table in the form the native host matches itself (native.routes),
+    # made with the first request; the cache is for what that leaves to get().
+    _native_table = None
 
     def _get(
         self, path: str, method: str, host: str | None
@@ -351,10 +354,11 @@ class Router(BaseRouter):
 
         self._routing_requires_host = any(route.requirements for route in self.routes)
         self._native_routes = None if self._routing_requires_host else {}
+        self._native_table = None
 
     def reset(self) -> None:
         self._routing_requires_host = True
-        self._native_routes = None
+        self._native_routes = self._native_table = None
         super().reset()
 
     def _normalize(self, uri: str, handler: RouteHandler) -> str:

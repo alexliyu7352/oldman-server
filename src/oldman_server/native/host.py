@@ -12,6 +12,7 @@ from inspect import isawaitable
 from time import perf_counter
 from types import CoroutineType
 
+from httptools import parse_url
 from oldman_server import OldmanServer
 from oldman_server.application.constants import ServerStage
 from oldman_server.application.state import ApplicationServerInfo
@@ -20,7 +21,7 @@ from oldman_server.compat import Header
 from oldman_server.cors import compile as cors_compile
 from oldman_server.exceptions import (BadRequest, ExpectationFailed, PayloadTooLarge, RequestCancelled,
                               OldmanServerException, RequestTimeout, ServerError, ServiceUnavailable)
-from oldman_server.helpers import has_message_body
+from oldman_server.helpers import has_message_body, json_dumps
 from oldman_server.http import http1 as _http1
 from oldman_server.http.constants import Stage
 from oldman_server.log import access_logger, error_logger, server_logger, websockets_logger
@@ -29,6 +30,7 @@ from oldman_server.models import server_types
 from oldman_server.request import Request
 from oldman_server.request.types import _NATIVE_UNSET, _PARSED_URLS
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, JSONResponse, ResponseStream
+from oldman_server.response import convenience as _convenience
 from oldman_server.response.types import HEADER_TRANSLATION_TABLE, _SentContentType
 from oldman_server.router import Router
 from oldman_server.signals import RESERVED_NAMESPACES
@@ -40,6 +42,7 @@ from . import _native
 from .cpus import confine, parse_cpus, process_group
 from .engine import (BodyError, CACHED, Config, Engine, ServerConfig, STREAM_DATA, STREAM_END,
                      STREAM_START)
+from .routes import native_routes
 from oldman_server.request import form as _form
 
 from websockets.protocol import State as _WSState
@@ -1010,8 +1013,7 @@ class NativeApplication:
             app = self.app
             started = perf_counter() if self._access_log else 0.0
             # The Request and its exchange made, and Request._current set, natively
-            # in one call; None until the target's parse is cached (or for a
-            # target refused below).
+            # in one call; None for a target refused below.
             prepared = native.sanic_prepare(app, self.max_response_bytes, self.request_max_size)
             if prepared is not None:
                 request, exchange, token = prepared
@@ -1048,18 +1050,25 @@ class NativeApplication:
                             and await app._cors_table.preflight(app, request)):
                         raise _Answered
                     router = app.router
-                    # Host-free router.get() results, kept by the router while its
-                    # route table stands (None: the Host is read).
+                    # While its route table stands, and unless a route names a
+                    # Host, the router keeps its routes in native form; and for
+                    # what those leave to it, the results of router.get().
                     routes = router._native_routes
                     if (self._standard_router and routes is not None
                             and request._headers is _NATIVE_UNSET):
-                        key = (request._parsed_url.path, request.method)
-                        found = routes.get(key)
+                        path = request._parsed_url.path
+                        table = router._native_table
+                        if table is None:
+                            table = router._native_table = native_routes(router)
+                        found = table.get(path, request.method)
                         if found is None:
-                            found = router.get(request.path, request.method, None)
-                            if len(routes) >= 1024:
-                                routes.clear()
-                            routes[key] = found
+                            key = (path, request.method)
+                            found = routes.get(key)
+                            if found is None:
+                                found = router.get(request.path, request.method, None)
+                                if len(routes) >= 1024:
+                                    routes.clear()
+                                routes[key] = found
                         route, handler, kwargs = found
                     else:
                         route, handler, kwargs = router.get(
@@ -1600,4 +1609,6 @@ async def serve(app, config):
 # sanic_finish handle them.
 _native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER, _PARSED_URLS,
                         Request._current, HTTPResponse, JSONResponse, Stage.IDLE, _SENT_CONTENT_TYPES,
-                        _sent_content_type)
+                        _sent_content_type, parse_url, json_dumps)
+# json(), text(), raw() and html() make their responses natively.
+_convenience.native_plain, _convenience.native_json = _native.plain_response, _native.json_response

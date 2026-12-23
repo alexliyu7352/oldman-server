@@ -170,3 +170,45 @@ def test_subclass_listing_headers_in_its_slots_keeps_lazy_headers():
     assert (b"x-b", b"2") in list(plain.processed_headers)
     plain.add_cookie("c", "v")
     assert "c=v" in str(plain.headers["set-cookie"])
+
+
+def test_the_helpers_make_natively_what_the_classes_make(monkeypatch):
+    import oldman_server.native.host  # noqa: F401  (sets the native constructors)
+    from oldman_server.response import BaseHTTPResponse, JSONResponse, convenience, html, json, raw, text
+
+    def state(response):
+        names = [name for kind in type(response).__mro__ for name in getattr(kind, "__slots__", ())]
+        return type(response), {name: getattr(response, name) for name in names}
+
+    class Text(str):
+        pass
+
+    plain = "text/plain; charset=utf-8"
+    value = {"a": [1, None], 2: "é"}
+    for made, same in (
+        (json(value), JSONResponse(value)), (json(value, 201, {}, "a/b"), JSONResponse(value, 201, None, "a/b")),
+        (json(value, headers={"a": "b"}), JSONResponse(value, headers={"a": "b"})),
+        (json(value, dumps=repr), JSONResponse(value, dumps=repr)), (json([1], option=2), JSONResponse([1], option=2)),
+        (text("é"), HTTPResponse("é", content_type=plain)), (text(Text("t")), HTTPResponse("t", content_type=plain)),
+        (text("t", 201, {"a": "b"}), HTTPResponse("t", 201, {"a": "b"}, plain)),
+        (raw(b"r"), HTTPResponse(b"r", content_type="application/octet-stream")),
+        (raw("r"), HTTPResponse(b"r", content_type="application/octet-stream")),
+        (raw(None), HTTPResponse(None, content_type="application/octet-stream")),
+        (html("<p>"), HTTPResponse("<p>", content_type="text/html; charset=utf-8")),
+    ):
+        assert state(made) == state(same)
+    response = json([1])
+    response.append(2)
+    assert (response.body, response.raw_body) == (b"[1,2]", [1, 2])
+    response.body = b"own"
+    with pytest.raises(Exception, match="manually set"):
+        response.raw_body
+    with pytest.raises(TypeError, match="Bad body type"):
+        text(b"bytes")
+    with pytest.raises(TypeError):
+        json(object())
+    with pytest.raises(UnicodeEncodeError):
+        text("\udcff")
+    # An application's own encoder.
+    monkeypatch.setattr(BaseHTTPResponse, "_dumps", staticmethod(lambda value: "own"))
+    assert json(value).body == b"own" and convenience.native_json is not None

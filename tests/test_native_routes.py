@@ -1,0 +1,121 @@
+"""The native route matcher (native/routes.hh) answers as the Python router does."""
+import gc
+from itertools import count
+import random
+import weakref
+
+import pytest
+
+from oldman_server import OldmanServer
+from oldman_server.exceptions import NotFound
+from oldman_server.native.routes import native_routes
+
+
+numbers = count()
+
+
+def new_app():
+    return OldmanServer(f"native_routes_{next(numbers)}", configure_logging=False)
+
+
+def make(*routes):
+    app = new_app()
+    for path, options in routes:
+        app.router.add(path, handler=lambda request, **params: ..., name=path + str(options.get("methods")),
+                       **{"methods": ["GET"], **options})
+    app.router.finalize()
+    return app.router
+
+
+def outcome(router, path, method):
+    try:
+        return router._get(path, method, None)
+    except Exception as error:
+        return type(error)
+
+
+def test_what_it_finds_and_what_it_leaves_to_python():
+    router = make(("/", {}), ("/user/me", {}), ("/user/<id>", {}), ("/user/<id>", {"methods": ["POST"]}),
+                  ("/user/<id>/posts", {}), ("/n/<n:int>", {}), ("/n/<n:str>", {}), ("/f/<f:float>/<u:uuid>", {}),
+                  ("/file/<path:path>", {}), ("/x/<name:ext>", {}), ("/q/<text>", {"unquote": True}),
+                  ("/any/<text:strorempty>", {}))
+    table = native_routes(router)
+    uuid = "12345678-1234-5678-1234-567812345678"
+    for path, params in {
+        "/": {}, "/user/me": {}, "/user/7": {"id": "7"}, "/user/a%20b": {"id": "a%20b"}, "/user/7/posts": {"id": "7"},
+        "/n/12": {"n": 12}, "/n/-5": {"n": -5}, "/n/1_0": {"n": 10}, "/n/" + "9" * 25: {"n": int("9" * 25)},
+        "/n/x1": {"n": "x1"}, "/q/plain": {"text": "plain"}, "/any/": {"text": ""},
+    }.items():
+        found = table.get(path.encode(), "GET")
+        assert found[2] == params and found == outcome(router, path, "GET"), path
+    found = table.get(f"/f/1.5/{uuid}".encode(), "GET")
+    assert found == outcome(router, f"/f/1.5/{uuid}", "GET") and str(found[2]["u"]) == uuid
+    assert table.get(b"/user/7", "POST")[0] is not table.get(b"/user/7", "GET")[0]
+    for path, method in (("/user/7/", "GET"), ("/user/7", "PUT"), ("/user/me", "HEAD"), ("/user//posts", "GET"),
+                         ("/file/a/b", "GET"), ("/x/a.js", "GET"), ("/q/a%20b", "GET"), ("/user/\u00e9", "GET"),
+                         ("/none", "GET"), ("", "GET"), ("*", "OPTIONS"), ("/" + "a/" * 40, "GET")):
+        assert table.get(path.encode(), method) is None, path
+
+
+def test_an_error_of_a_parameter_type_is_raised_as_in_python():
+    def broken(value):
+        raise RuntimeError(value)
+
+    app = new_app()
+    app.router.register_pattern("broken", broken, r"^.*$")
+    app.router.add("/<a:broken>", ["GET"], lambda request, a: ...)
+    app.router.finalize()
+    with pytest.raises(RuntimeError, match="^x$"):
+        native_routes(app.router).get(b"/x", "GET")
+
+
+def test_a_router_that_reads_the_host_has_no_native_routes():
+    router = make(("/a", {"host": "one.example"}), ("/b", {}))
+    assert native_routes(router).get(b"/b", "GET") is None
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_random_tables(seed):
+    choose = random.Random(seed)
+    literals = ["a", "b", "me", "1"]
+    types = ["", "", "", ":int", ":int", ":float", ":slug", ":alpha", ":strorempty", ":ext", ":path", ":[a-z]{2}"]
+    segments = [*literals, "0", "-1", "1_0", "", "x.js", "1.5", "ab", "\u00e9", "%31", "2020-01-02"]
+    answered = 0
+    for _ in range(60):
+        app = new_app()
+        for index in range(choose.randint(1, 12)):
+            path = "/".join(choose.choice(literals) if choose.random() < .5 else f"<p{part}{choose.choice(types)}>"
+                            for part in range(choose.randint(0, 4)))
+            try:
+                app.router.add("/" + path + choose.choice(["", "", "/"]), choose.sample(["GET", "POST", "HEAD"], 2),
+                               lambda request, **params: ..., name=str(index), strict_slashes=choose.random() < .2,
+                               unquote=choose.random() < .3)
+            except Exception:
+                pass  # the same route twice
+        try:
+            app.router.finalize()
+        except Exception:
+            continue  # two parameters of one name in a route
+        table = native_routes(app.router)
+        paths = [route.path.split("/") for route in app.router.routes]
+        for _ in range(60):
+            path = "/" + "/".join(choose.choice(segments) if part.startswith("<") or choose.random() < .1 else part
+                                  for part in choose.choice(paths)) + choose.choice(["", "", "/", "/a"])
+            method = choose.choice(["GET", "POST", "HEAD", "OPTIONS"])
+            found = table.get(path.encode(), method)
+            if found is not None:
+                expected = outcome(app.router, path, method)
+                assert found == expected and list(map(type, found[2].values())) == \
+                    list(map(type, expected[2].values())), (path, app.router.routes)
+                answered += 1
+    assert answered > 300
+
+
+def test_a_table_goes_with_its_router():
+    router = make(("/a/<b>", {}))
+    router._native_table = native_routes(router)
+    gone = weakref.ref(router)
+    router.ctx.app.router = None
+    del router
+    gc.collect()
+    assert gone() is None
