@@ -6,6 +6,7 @@
 #include "routes.hh"
 #include <pybind11/stl.h>
 #include <limits>
+#include <mutex>
 #include <string_view>
 #include <variant>
 namespace py = pybind11;
@@ -1095,6 +1096,25 @@ bool inline_request_streamed = false;
 // the process has made a subinterpreter.)
 bool holds_gil() { return py::detail::get_thread_state_unchecked() != nullptr; }
 
+// The same-thread mode's shard for this thread to run (Runtime::running). It
+// waits without the GIL: the other thread's shard may be in a handler.
+std::unique_lock<std::recursive_mutex> take_shard(probe::Runtime& runtime) {
+    std::unique_lock turn(runtime.running(), std::try_to_lock);
+    if (!turn.owns_lock()) {
+        py::gil_scoped_release release;
+        turn.lock();
+    }
+    return turn;
+}
+bool shard_turn(probe::Runtime& runtime) {
+    const auto turn = take_shard(runtime);
+    return runtime.turn();
+}
+void shard_deliver(probe::Runtime& runtime, bool unanswered) {
+    const auto turn = take_shard(runtime);
+    runtime.deliver(unanswered);
+}
+
 // ServerConfig::inline_call: a complete request handed to Python on its shard's
 // own thread (the same-thread mode's poll(), which holds the GIL), as
 // Engine._serve_now serves a plain function handler: the handler is called
@@ -1211,7 +1231,10 @@ struct Batch {
         for (auto* request : requests) Py_DECREF(request);
     }
     // The Engine is closing: each request is answered 503, as a queued one.
-    void refuse() {
+    // (The stop goes over the same slots, on a thread without the GIL when the
+    // program ends meanwhile.)
+    void refuse(probe::Runtime& runtime) {
+        const auto turn = take_shard(runtime);
         for (auto* request : requests) {
             if (auto* slot = reinterpret_cast<RequestObject*>(request)->slot) slot->state = probe::BatchSlot::refused;
             Py_DECREF(request);
@@ -1347,12 +1370,12 @@ int Batch::pump(probe::Runtime& runtime, py::handle engine, py::handle handler, 
     const auto until = std::chrono::steady_clock::now() + time;
     const auto before = ran;
     for (;;) {
-        const bool events = runtime.turn();
+        const bool events = shard_turn(runtime);
         if (events || (!requests.empty() && !runtime.serving())) return ran == before ? queued : unanswered;
         if (requests.empty()) return left;
         if (!run(engine, handler, loop, task_type, stats, limit - (ran - before), until - std::chrono::steady_clock::now()))
             left = unanswered;
-        runtime.deliver(false);
+        shard_deliver(runtime, false);
         if (ran - before >= limit || std::chrono::steady_clock::now() >= until) return unanswered;
     }
 }
@@ -1764,13 +1787,20 @@ PYBIND11_MODULE(_native, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("stop", &probe::Runtime::stop, py::call_guard<py::gil_scoped_release>())
         .def("join", &probe::Runtime::join, py::call_guard<py::gil_scoped_release>())
-        .def("close_fd", &probe::Runtime::close_fd)
+        .def("close_fd", [](probe::Runtime& r) {
+            const auto turn = take_shard(r);  // a loop may poll still
+            r.close_fd();
+        })
         // The shard's work runs on this thread, holding the GIL: it touches no
         // Python object.
-        .def("poll", &probe::Runtime::poll)
-        .def("turn", &probe::Runtime::turn)
+        .def("poll", [](probe::Runtime& r) {
+            const auto turn = take_shard(r);
+            return r.poll();
+        })
+        .def("poll_here", &probe::Runtime::poll_here)
+        .def("turn", &shard_turn)
         // Same-thread mode: the batch's connections go on.
-        .def("deliver", &probe::Runtime::deliver)
+        .def("deliver", &shard_deliver)
         .def("serving", &probe::Runtime::serving)
         .def("reactor_fd", &probe::Runtime::reactor_fd);
 }

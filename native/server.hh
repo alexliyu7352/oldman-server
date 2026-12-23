@@ -5,6 +5,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <string_view>
@@ -284,6 +285,21 @@ using Offload = std::function<void(std::function<void()>)>;
 struct alignas(64) ShardIds {
     uint64_t request = 0, connection = 0;
 };
+// Who runs the same-thread mode's one shard, which has no thread.
+struct Poller {
+    // The thread that polls it: the last to have done so (first the one that
+    // made the runtime). It also runs the shard while it waits for it.
+    std::atomic<std::thread::id> thread;
+    // Held by the thread that runs the shard. Two may want to: an event loop's
+    // thread, and the one that gives its server up or ends the process.
+    std::recursive_mutex running;
+    bool here() const { return std::this_thread::get_id() == thread.load(std::memory_order_relaxed); }
+    void set_here() {
+        if (!here()) thread = std::this_thread::get_id();
+    }
+    // A step of its wait: the number of handlers that ran, within 1 ms.
+    std::size_t run_one(asio::io_context& shard);
+};
 // The framework HTTP/1.1 host on the runtime's shards: one io_context each,
 // each run by its own thread. start, stop and the graceful drain block until
 // every shard has done its part: call them from a thread that is no shard's.
@@ -295,9 +311,9 @@ private:
 public:
     // ids: one entry for each shard, which outlive this.
     // poller: the thread that polls the one shard and calls resolve_batch and
-    // drain (Runtime's same-thread mode); none otherwise.
+    // drain (Runtime's same-thread mode; it outlives this); null otherwise.
     NetworkServer(ServerConfig config, std::vector<asio::io_context*> shards, ShardIds* ids,
-                  std::function<void()> notify, Offload offload, std::thread::id poller = {});
+                  std::function<void()> notify, Offload offload, Poller* poller = nullptr);
     ~NetworkServer();
     void start();
     void stop();

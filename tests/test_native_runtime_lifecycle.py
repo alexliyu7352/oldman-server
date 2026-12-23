@@ -236,6 +236,161 @@ def test_a_late_answer_reaches_no_request_of_a_server_on_another_thread():
     assert "b'second'" in out, out
 
 
+@pytest.mark.parametrize("poller", ["its maker", "another thread"])
+@pytest.mark.parametrize("call", ["start_server", "drain_server"])
+def test_the_polling_thread_stops_the_server_another_thread_is_at(call, poller):
+    # The other thread's call waits for the shard, and so for this one, which
+    # waited for that call to end: both for ever.
+    out = run_same_thread(f'''
+        import threading
+        runtime = n.Runtime([cpus[-1]], n.ServerConfig(), "epoll", True)
+
+        def scenario():
+            until(runtime, 1)
+            runtime.poll()  # this thread's from here on
+            argument = server_config()
+            if "{call}" == "drain_server":
+                argument = runtime.start_server(argument)
+            other = threading.Thread(target=runtime.{call}, args=(argument,), daemon=True)
+            other.start()
+            time.sleep(.2)  # it waits for the shard
+            if "{call}" == "drain_server":
+                runtime.stop_server(argument)
+            runtime.stop()
+            other.join()
+            until(runtime, 3)
+            runtime.join()
+            runtime.close_fd()
+            print("stopped")
+
+        if "{poller}" == "its maker":
+            scenario()
+        else:
+            thread = threading.Thread(target=scenario)
+            thread.start()
+            thread.join()
+    ''')
+    assert "stopped" in out, out
+
+
+SERVED = '''
+    import asyncio, socket, threading, uvloop
+    from oldman_server import OldmanServer
+    from oldman_server.response import text
+    app = OldmanServer("cancelled", configure_logging=False)
+    app.config.NATIVE_SAME_THREAD = True
+
+    @app.get("/")
+    async def answer(request):
+        return text("ok")
+
+    async def lifecycle_call():
+        # One is under way, on its thread.
+        while not any(thread.name == "native-lifecycle" for thread in threading.enumerate()):
+            await asyncio.sleep(0)
+'''
+
+
+@pytest.mark.parametrize("on", ["the main thread", "another thread"])
+def test_a_start_cancelled_as_the_loop_ends_lets_the_process_exit(on):
+    # The server's start comes to wait for the shard when no loop polls it any
+    # more: the exit does.
+    out = run(textwrap.dedent(SERVED) + textwrap.dedent(f'''
+        start_server = n.Runtime.start_server
+        n.Runtime.start_server = lambda *args: (time.sleep(.2), start_server(*args))[1]
+
+        async def main():
+            start = asyncio.ensure_future(app.create_server("127.0.0.1", {free_port()}, return_asyncio_server=True))
+            await lifecycle_call()
+            print("ends")
+
+        if "{on}" == "the main thread":
+            uvloop.run(main())
+        else:
+            thread = threading.Thread(target=uvloop.run, args=(main(),))
+            thread.start()
+            thread.join()
+        time.sleep(.4)
+    '''))
+    assert "ends" in out
+
+
+@pytest.mark.parametrize("call", ["engine._native.drain_server()", "api._native.Batch().refuse(engine._native)"])
+def test_one_thread_at_a_time_runs_the_shard(call):
+    # A program ends while its server's loop still polls, on another thread:
+    # the calls of the exit run the shard as well, and have to wait until that
+    # thread is out of it, here out of a function that it calls. So has what
+    # refuses the requests of a batch, whose connections the shard may end.
+    out = run(f'''
+        import asyncio, socket, threading
+        from oldman_server.native import engine as api
+        inside, port = threading.Event(), {free_port()}
+
+        def handler(request):
+            inside.set()
+            time.sleep(.5)
+            print("answered", flush=True)
+            return 200, b"", ()
+
+        async def main():
+            global engine
+            engine = await api.Engine.open(
+                api.Config(shard_cpus=(cpus[-1],), same_thread=True,
+                           server=api.ServerConfig(http_port=port, application_dispatch_all=True)),
+                application_handler=handler, persistent=True)
+            client = socket.create_connection(("127.0.0.1", port))
+            client.sendall(b"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+            await asyncio.sleep(60)
+
+        threading.Thread(target=asyncio.run, args=(main(),), daemon=True).start()
+        inside.wait()
+        engine._native.poll_here()
+        {call}
+        print("called", flush=True)
+    ''')
+    assert out.split() == ["answered", "called"], out
+
+
+@pytest.mark.parametrize("subinterpreter", [False, True])
+def test_an_engine_abandoned_as_it_drains_with_requests_unread(subinterpreter):
+    # What a close that is cancelled does.
+    # The shard runs while this thread waits without the GIL, and must not hand
+    # Python the requests it finds: PyGILState_Check() says that a thread has
+    # the GIL, whatever the case, once the process has made a subinterpreter.
+    out = run(textwrap.dedent(SERVED) + textwrap.dedent(f'''
+        if {subinterpreter}:
+            try:
+                import _interpreters
+            except ImportError:  # Python 3.12
+                import _xxsubinterpreters as _interpreters
+            made = _interpreters.create()
+
+        async def main():
+            loop, port = asyncio.get_running_loop(), {free_port()}
+            server = await app.create_server("127.0.0.1", port, return_asyncio_server=True)
+            await server.startup()
+            clients, request = [], b"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"
+            for _ in range(40):
+                client = socket.create_connection(("127.0.0.1", port))
+                client.setblocking(False)
+                clients.append(client)
+                await loop.sock_sendall(client, request)
+                await loop.sock_recv(client, 999)
+            server.server.close()
+            await lifecycle_call()
+            for client in clients:
+                client.send(request)
+            time.sleep(.1)
+            server.server._engine.abandon()
+            print("abandoned", flush=True)
+            if {subinterpreter}:
+                _interpreters.destroy(made)  # Python 3.12 does not end with it
+
+        uvloop.run(main())
+    '''))
+    assert "abandoned" in out
+
+
 @pytest.mark.parametrize("backend", ["epoll", "io_uring"])
 def test_a_same_thread_runtime_serves_on_either_backend(backend):
     # The poller waits on the reactor's descriptor: the epoll set, or the

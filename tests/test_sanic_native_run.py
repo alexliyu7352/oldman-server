@@ -927,12 +927,12 @@ def test_servers_that_start_at_once(same_thread):
     assert json.loads(lines["STATUS"]) == ["200", "200"]
 
 
-@pytest.mark.parametrize("same_thread, ended", ((True, False), (False, False), (False, True)),
-                         ids=("same-thread-running", "shard-threads-running", "shard-threads-ended"))
+@pytest.mark.parametrize("same_thread, ended", ((True, False), (True, True), (False, False), (False, True)),
+                         ids=("same-thread-running", "same-thread-ended", "shard-threads-running",
+                              "shard-threads-ended"))
 def test_a_server_while_another_thread_has_one(same_thread, ended):
     # One that serves on another thread's loop keeps the native host; one whose
-    # thread has ended without closing it gives way (not tried in same-thread
-    # mode, where the new server waits for ever for that thread).
+    # thread has ended without closing it gives way.
     first, second = free_port(), free_port()
     lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
     import threading
@@ -1092,9 +1092,10 @@ def test_a_server_whose_loop_does_not_run_yet_keeps_the_native_host(same_thread)
 
 
 @pytest.mark.parametrize("turns", (0, 1), ids=("at-once", "under-way"))
-def test_a_server_whose_stop_was_cancelled_gives_the_native_host_back(turns):
+@pytest.mark.parametrize("same_thread", (True, False), ids=("same-thread", "shard-threads"))
+def test_a_server_whose_stop_was_cancelled_gives_the_native_host_back(same_thread, turns):
     # Its address answers no more, and its loop is not closed.
-    lines, _ = run(SERVERS.format(same_thread=False) + f'''
+    lines, _ = run(SERVERS.format(same_thread=same_thread) + f'''
     async def stopped_halfway(port={free_port()}):
         server = await start(app, port)
         await server.startup()

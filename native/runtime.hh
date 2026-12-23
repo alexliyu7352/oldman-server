@@ -54,6 +54,8 @@ public:
     virtual void join() = 0;
     virtual void close_fd() = 0;
     virtual std::size_t poll() = 0;
+    virtual void poll_here() = 0;
+    virtual std::recursive_mutex& running() = 0;
     virtual bool turn() = 0;
     virtual void deliver(bool unanswered) = 0;
     virtual bool serving() const = 0;
@@ -111,6 +113,12 @@ public:
     // how many handlers ran. Call it when reactor_fd() is readable, after
     // clear_notification(), and after resolve_requests(); then drain_requests.
     std::size_t poll() { return p->poll(); }
+    // Same-thread mode: this thread polls from here on (as from any poll());
+    // the one that did no longer does.
+    void poll_here() { p->poll_here(); }
+    // Same-thread mode: to be held around poll(), turn(), deliver() and
+    // close_fd() (Poller::running).
+    std::recursive_mutex& running() { return p->running(); }
     // Same-thread mode, when reactor_fd() is readable: as poll(), but asks the
     // reactor once (what it reports next keeps the descriptor readable), and
     // returns whether there are requests to drain.

@@ -542,10 +542,10 @@ struct NetworkServer::Impl : std::enable_shared_from_this<NetworkServer::Impl> {
     std::vector<std::unique_ptr<Service>> services;  // services[i] lives on shard i
     bool started = false, stopped = false;
     std::mutex lifecycle;
-    std::thread::id poller;  // same-thread mode
+    Poller* const poller;  // same-thread mode
     Impl(ServerConfig c, std::vector<asio::io_context*> shards, ShardIds* last, std::function<void()> wake,
-         Offload files, std::thread::id polling)
-        : shared(std::move(c), unsigned(shards.size()), std::move(wake), polling != std::thread::id{}),
+         Offload files, Poller* polling)
+        : shared(std::move(c), unsigned(shards.size()), std::move(wake), polling),
           contexts(std::move(shards)), ids(last), offload(std::move(files)), services(contexts.size()),
           poller(polling) {}
     // A post from another thread reaches a same-thread shard's poller through
@@ -556,8 +556,8 @@ struct NetworkServer::Impl : std::enable_shared_from_this<NetworkServer::Impl> {
     // Waits for what on_all posted; the poller itself waiting (Engine.abandon
     // stops the server from its thread) runs the shard meanwhile.
     void await_shards(std::latch& done) {
-        if (shared.same_thread && std::this_thread::get_id() == poller) {
-            while (!done.try_wait()) contexts.front()->run_one_for(std::chrono::milliseconds(1));
+        if (poller && poller->here()) {
+            while (!done.try_wait()) poller->run_one(*contexts.front());
         } else {
             done.wait();
         }
@@ -2590,8 +2590,12 @@ void NetworkServer::Impl::close_idle() {
         });
 }
 
+std::size_t Poller::run_one(asio::io_context& shard) {
+    std::lock_guard turn(running);
+    return shard.run_one_for(std::chrono::milliseconds(1));
+}
 NetworkServer::NetworkServer(ServerConfig c, std::vector<asio::io_context*> shards, ShardIds* ids,
-                             std::function<void()> wake, Offload offload, std::thread::id poller)
+                             std::function<void()> wake, Offload offload, Poller* poller)
     : p(std::make_shared<Impl>(std::move(c), std::move(shards), ids, std::move(wake), std::move(offload),
                                poller)) {}
 NetworkServer::~NetworkServer() = default;

@@ -1382,8 +1382,7 @@ def claim():
     """The Claim of a server that is to start; None while another has the
     native host: it has claimed it, or serves, on a loop that may yet run (its
     own thread's, say). One whose loop has been closed without it gives way:
-    the new server closes it first (see open_engine). In same-thread mode it
-    waits for ever for that, once the thread the other served on has ended."""
+    the new server closes it first (see open_engine)."""
     global _claimed
     with _claiming:
         holds, serving = _claimed, _engine  # which a server without a claim may set meanwhile

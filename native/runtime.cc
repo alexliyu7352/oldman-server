@@ -264,10 +264,10 @@ struct Impl {
     std::vector<std::vector<int>> cpus;  // each shard's
     std::vector<ShardIds> ids = std::vector<ShardIds>(cpus.size());
     ServerConfig server_config;
-    // No shard thread: the thread that made the runtime polls the one shard's
-    // io_context (Runtime::poll) when its reactor's descriptor is readable.
+    // No shard thread: a loop's thread polls the one shard's io_context
+    // (Runtime::poll) when its reactor's descriptor is readable.
     const bool same_thread;
-    std::thread::id poller;  // the thread that made the runtime, in that mode
+    Poller poller;  // in that mode
     int reactor_descriptor = -1;
     std::atomic<bool> pollable{false};
     // One io_context per shard, each run by its own thread on its CPUs.
@@ -316,7 +316,7 @@ struct Impl {
                 keep_running.push_back(asio::make_work_guard(*contexts.back()));
             }
             if (same_thread) {
-                poller = std::this_thread::get_id();
+                poller.set_here();
                 reactor_descriptor = reactor_descriptor_of(*contexts.front());
                 pollable = true;
             }
@@ -328,6 +328,18 @@ struct Impl {
         }
     }
     ~Impl() { if (notify_fd >= 0) ::close(notify_fd); }
+    // Takes `lifecycle`. The thread that polls the same-thread mode's shard
+    // runs it while it waits: the call that holds the lock may wait for that
+    // (NetworkServer::Impl::await_shards).
+    std::unique_lock<std::mutex> hold_lifecycle() {
+        if (!same_thread || !poller.here()) return std::unique_lock(lifecycle);
+        std::unique_lock life(lifecycle, std::try_to_lock);
+        while (!life.owns_lock()) {
+            if (!poller.run_one(*contexts.front())) std::this_thread::yield();
+            (void)life.try_lock();
+        }
+        return life;
+    }
     void notify() noexcept {
         if (coalesce.load(std::memory_order_relaxed) &&
             notify_pending.exchange(true, std::memory_order_acq_rel)) return;
@@ -348,7 +360,7 @@ struct Impl {
                 if (same_thread) files->post([this, job = std::move(job)] { job(); notify(); });
                 else files->post(std::move(job));
             },
-            poller);
+            same_thread ? &poller : nullptr);
     }
     // The shards: each pinned to its CPUs and reporting its thread before it runs.
     void start_shards() {
@@ -471,6 +483,8 @@ public:
     void join() override;
     void close_fd() override;
     std::size_t poll() override;
+    void poll_here() override { p->poller.set_here(); }
+    std::recursive_mutex& running() override { return p->poller.running; }
     bool turn() override;
     void deliver(bool unanswered) override;
     bool serving() const override;
@@ -565,7 +579,7 @@ ServerSnapshot AsioRuntime::server_stats() const {
 }
 uint64_t AsioRuntime::start_server(ServerConfig config) {
     validate_server(config);
-    std::lock_guard life(p->lifecycle);
+    const auto life = p->hold_lifecycle();
     {
         std::lock_guard lock(p->mutex);
         if (p->status.state != 1) throw std::runtime_error("runtime is not running");
@@ -597,7 +611,7 @@ uint64_t AsioRuntime::start_server(ServerConfig config) {
     return generation;
 }
 void AsioRuntime::drain_server(uint64_t generation) {
-    std::lock_guard life(p->lifecycle);
+    const auto life = p->hold_lifecycle();
     NetworkServer* network;
     {
         std::lock_guard lock(p->mutex);
@@ -608,7 +622,7 @@ void AsioRuntime::drain_server(uint64_t generation) {
     if (network) network->drain();  // a no-op once it stops
 }
 void AsioRuntime::stop_server(uint64_t generation) {
-    std::lock_guard life(p->lifecycle);
+    const auto life = p->hold_lifecycle();
     NetworkServer* network;
     {
         std::lock_guard lock(p->mutex);
@@ -621,7 +635,7 @@ void AsioRuntime::stop_server(uint64_t generation) {
     if (network) network->stop();
 }
 void AsioRuntime::stop() {
-    std::lock_guard life(p->lifecycle);
+    const auto life = p->hold_lifecycle();
     std::lock_guard lock(p->mutex);
     if (p->status.state >= 2) return;
     if (p->status.state != 1) throw std::runtime_error("stop requires a ready runtime");
@@ -632,10 +646,12 @@ void AsioRuntime::stop() {
 void AsioRuntime::join() { if (p->thread.joinable()) p->thread.join(); }
 std::size_t AsioRuntime::poll() {
     if (!p->same_thread) throw std::logic_error("poll() is the same-thread mode's");
+    p->poller.set_here();
     return p->pollable.load(std::memory_order_acquire) ? p->contexts.front()->poll() : 0;
 }
 bool AsioRuntime::turn() {
     if (!p->same_thread) throw std::logic_error("turn() is the same-thread mode's");
+    p->poller.set_here();
     if (p->pollable.load(std::memory_order_acquire)) {
         ReactorAside reactor(*p->contexts.front());
         reactor.handlers();

@@ -41,9 +41,9 @@ class Batches:
         self.runs.append(len(self.batch))
         return self.batch.run(*args)
 
-    def refuse(self):
+    def refuse(self, native):
         self.refused += len(self.batch)
-        self.batch.refuse()
+        self.batch.refuse(native)
 
 
 class Peer:

@@ -220,6 +220,8 @@ def _stop_persistent_runtime():
     while runtime.stats()["state"] == 0:
         poll()
         time.sleep(.001)
+    if same_thread:
+        runtime.poll_here()  # stop() may have to
     if runtime.stats()["state"] == 1:
         runtime.stop()
     while runtime.stats()["state"] < 3:
@@ -542,6 +544,8 @@ class Engine:
             if self._same_thread:
                 self._loop.add_reader(runtime.reactor_fd(), self._pump)
                 self._reactor_fd = runtime.reactor_fd()
+                # Not a thread that has ended: _off_loop's may get its id.
+                runtime.poll_here()
             if created:
                 await self._ready  # the runtime reports running through the notification fd
             if self._opened is not None:
@@ -1192,7 +1196,7 @@ class Engine:
             self._undelivered = True
             self._schedule_batch()
             if self._closed:
-                self._batch.refuse()
+                self._batch.refuse(self._native)
             else:
                 # (_deliver_batch comes back for those past the limit.)
                 self._batch.run(self, handler, loop, task_type if loop.get_task_factory() is None
@@ -1328,6 +1332,8 @@ class Engine:
             pass  # the loop may already be closed
         self._reader_registered, self._reactor_fd = False, -1
         if self._persistent:
+            if self._same_thread and not self._loop.is_running():
+                self._native.poll_here()  # its loop, maybe another thread's, does no longer
             self._native.stop_server(self._server_generation)
             self._abandoned = True
             self._release_connections()
