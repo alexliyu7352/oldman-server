@@ -4,6 +4,7 @@ written together (Engine's _batch). One native runtime per test process."""
 import asyncio
 from contextlib import asynccontextmanager
 import contextvars
+import faulthandler
 import os
 import socket
 import time
@@ -410,6 +411,77 @@ def test_a_stop_with_requests_in_a_batch(when):
                 assert replies[2][0::2] == (200, b"y")
             # Refused, or the connection had closed already.
             assert all(reply is None or reply[0] == 503 for reply in replies[:2]), replies
+    run(scenario)
+
+
+@pytest.fixture
+def ends():
+    """A stop that waits for ever holds the loop's thread: no timeout of the loop ends it."""
+    faulthandler.dump_traceback_later(20, exit=True)
+    yield
+    faulthandler.cancel_dump_traceback_later()
+
+
+def test_a_closing_engine_refuses_the_batch():
+    async def scenario():
+        app = make_app("native_batch_closed")
+        async with serving(app, 2) as (engine, peers):
+            for peer in peers:
+                peer.send("/now/late")
+            time.sleep(.02)  # the shard finds both, once the Engine closes
+            engine._closed = True
+            engine._pump()
+            engine._closed = False
+            replies = [await peer.response() for peer in peers]
+            assert [reply[0] for reply in replies] == [503, 503] and not app.ctx.seen
+            if WATCHED:
+                assert engine._batch.refused == 2
+            assert engine.server_stats()["active_requests"] == 0
+            peers[0].send("/now/on")  # refused, not cut off
+            assert await bodies(peers[:1]) == [(200, b"on")]
+    run(scenario)
+
+
+@pytest.mark.parametrize("state", ["taken", "running"])
+def test_a_stop_settles_what_a_batch_holds(state, ends):
+    # The shard stops between taking the requests and going on with their
+    # connections: Python has not begun them, or their handlers wait.
+    async def scenario():
+        app = make_app(f"native_batch_{state}")
+        async with serving(app, 2) as (engine, peers):
+            for peer in peers:
+                peer.send("/later/x")
+            time.sleep(.02)
+            if state == "taken":
+                engine._native.poll()
+            else:
+                engine._pump()
+            assert len(app.ctx.seen) == (0 if state == "taken" else 2)
+            assert engine.server_stats()["active_requests"] == 2
+            started = time.monotonic()
+            engine._native.stop_server(engine._server_generation)
+            assert time.monotonic() - started < 1  # not their deadlines
+            stats = engine.server_stats()
+            assert stats["connections_open"] == stats["pending_decisions"] == 0
+            assert [await peer.response() for peer in peers] == [None, None]
+            async with asyncio.timeout(5):
+                while engine.server_stats()["active_requests"]:
+                    await asyncio.sleep(.001)
+            assert len(app.ctx.seen) == (0 if state == "taken" else 2)
+    run(scenario)
+
+
+def test_an_answer_of_a_batch_while_the_server_drains():
+    async def scenario():
+        app = make_app("native_batch_drain")
+        async with serving(app, 1) as (engine, [peer]):
+            peer.send("/now/last")
+            time.sleep(.02)
+            engine._native.poll()  # taken: the drain leaves the connection open
+            engine._native.drain_server(engine._server_generation)
+            status, headers, body = await peer.response()
+            assert (status, body) == (200, b"last") and ("connection", "close") in headers
+            assert await peer.response() is None
     run(scenario)
 
 
