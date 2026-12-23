@@ -19,7 +19,7 @@ struct ApplicationRequest {
     // These are ordinary owned allocations, never reactor objects or a RequestEvent
     // reservation. Python bytes/tuples are created only when a property is read.
     std::string method, target;
-    std::vector<std::pair<std::string, std::string>> headers;
+    probe::HeaderFields headers;
     std::string body;
     std::string http_version;
     std::pair<std::string, unsigned> client, server;
@@ -68,13 +68,12 @@ struct ApplicationRequest {
         method = py::cast<std::string>(method_value);
         target.assign(PyBytes_AS_STRING(target_value.ptr()), PyBytes_GET_SIZE(target_value.ptr()));
         body.assign(PyBytes_AS_STRING(body_value.ptr()), PyBytes_GET_SIZE(body_value.ptr()));
-        headers.reserve(static_cast<size_t>(count));
         for (Py_ssize_t i = 0; i < count; ++i) {
             auto* pair = PyTuple_GET_ITEM(header_values.ptr(), i);
             auto* name = PyTuple_GET_ITEM(pair, 0);
             auto* value = PyTuple_GET_ITEM(pair, 1);
-            headers.emplace_back(std::string(PyBytes_AS_STRING(name), PyBytes_GET_SIZE(name)),
-                                 std::string(PyBytes_AS_STRING(value), PyBytes_GET_SIZE(value)));
+            headers.emplace_back({PyBytes_AS_STRING(name), static_cast<size_t>(PyBytes_GET_SIZE(name))},
+                                 {PyBytes_AS_STRING(value), static_cast<size_t>(PyBytes_GET_SIZE(value))});
         }
     }
 
@@ -92,7 +91,7 @@ struct ApplicationRequest {
         py::list out(headers.size());
         std::string lower;
         for (size_t i = 0; i < headers.size(); ++i) {
-            const auto& [name, value] = headers[i];
+            const auto [name, value] = headers[i];
             lower.assign(name);
             for (auto& c : lower)
                 if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + ('a' - 'A'));
@@ -123,33 +122,33 @@ struct ApplicationRequest {
     // The values of the headers named `name` (ASCII case-insensitively), in
     // order; with `first`, only the first. A non-ASCII name raises
     // UnicodeEncodeError (no header can have it).
-    std::vector<const std::string*> find_headers(py::handle name, bool first) const {
+    std::vector<std::string_view> find_headers(py::handle name, bool first) const {
         if (!PyUnicode_Check(name.ptr())) throw py::type_error("header name must be str");
         auto* encoded = PyUnicode_AsASCIIString(name.ptr());
         if (!encoded) throw py::error_already_set();
         auto key = py::reinterpret_steal<py::bytes>(encoded);
         const std::string_view sought(PyBytes_AS_STRING(key.ptr()), PyBytes_GET_SIZE(key.ptr()));
         auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
-        std::vector<const std::string*> found;
+        std::vector<std::string_view> found;
         for (const auto& [header_name, value] : headers) {
             if (header_name.size() != sought.size()) continue;
             size_t i = 0;
             while (i < sought.size() && lower(header_name[i]) == lower(sought[i])) ++i;
             if (i == sought.size()) {
-                found.push_back(&value);
+                found.push_back(value);
                 if (first) break;
             }
         }
         return found;
     }
 
-    const std::string* find_header(py::handle name) const {
+    std::optional<std::string_view> find_header(py::handle name) const {
         const auto found = find_headers(name, true);
-        return found.empty() ? nullptr : found.front();
+        return found.empty() ? std::nullopt : std::optional(found.front());
     }
 
     // A header value as sanic_headers() decodes it.
-    static py::object sanic_value(const std::string& value) {
+    static py::object sanic_value(std::string_view value) {
         auto text = py::reinterpret_steal<py::object>(PyUnicode_DecodeUTF8(
             value.data(), static_cast<Py_ssize_t>(value.size()), "surrogateescape"));
         if (!text) throw py::error_already_set();
@@ -158,23 +157,23 @@ struct ApplicationRequest {
 
     // NativeHeaders lookups: the first value, or all values, of a header.
     py::object sanic_header(py::handle name, py::object fallback) const {
-        const auto* value = find_header(name);
+        const auto value = find_header(name);
         return value ? sanic_value(*value) : fallback;
     }
 
     py::list sanic_header_all(py::handle name) const {
         py::list out;
-        for (const auto* value : find_headers(name, false)) out.append(sanic_value(*value));
+        for (const auto value : find_headers(name, false)) out.append(sanic_value(value));
         return out;
     }
 
     py::object header(py::handle name, py::object fallback) const {
-        const auto* value = find_header(name);
+        const auto value = find_header(name);
         return value ? py::object(decode_latin1(*value)) : fallback;
     }
 
     py::object header_bytes(py::handle name, py::object fallback) const {
-        const auto* value = find_header(name);
+        const auto value = find_header(name);
         return value ? py::object(py::bytes(*value)) : fallback;
     }
 

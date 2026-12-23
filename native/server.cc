@@ -857,9 +857,9 @@ class Service {
     // A request whose answer may depend on who sends it: the response cache
     // neither answers it nor keeps its response.
     static bool credentialed(const ApplicationInput& input) {
-        return std::ranges::any_of(input.headers, [](const auto& header) {
-            return named(header.first, "cookie") || named(header.first, "authorization");
-        });
+        for (const auto& [name, value] : input.headers)
+            if (named(name, "cookie") || named(name, "authorization")) return true;
+        return false;
     }
     // What the host answers itself to a complete request, without Python: a
     // fixed response for its path, or a cached one for its target that has
@@ -1321,7 +1321,7 @@ public:
                 std::string method(head.method);
                 ApplicationInput input{std::string(head.target), std::string(head.version.substr(5)),
                                        {}, client, server, connection_key, ++sequence, unix_socket};
-                input.headers.reserve(head.headers.size());
+                input.headers.reserve(head.headers.size(), head.size);
                 for (const auto& [name, value] : head.headers) input.headers.emplace_back(name, value);
                 if (cors_on) {
                     cors_method.clear();

@@ -6,6 +6,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -48,11 +49,44 @@ struct BatchSlot {
     alignas(void*) unsigned char handler[2 * sizeof(void*)];
     void (*resume)(BatchSlot&) = nullptr;
 };
+// A request's header fields in order, copied into one block (a browser sends
+// about fifteen: a string each for names and values is an allocation for most).
+class HeaderFields {
+    struct Field { uint32_t name, value, end; };  // offsets in text_
+    std::vector<Field> fields_;
+    std::string text_;
+public:
+    using value_type = std::pair<std::string_view, std::string_view>;
+    void reserve(size_t count, size_t bytes) {
+        fields_.reserve(count);
+        text_.reserve(bytes);
+    }
+    void emplace_back(std::string_view name, std::string_view value) {
+        const auto at = static_cast<uint32_t>(text_.size());
+        text_.append(name).append(value);
+        fields_.push_back({at, at + static_cast<uint32_t>(name.size()), static_cast<uint32_t>(text_.size())});
+    }
+    size_t size() const { return fields_.size(); }
+    value_type operator[](size_t i) const {
+        const auto& field = fields_[i];
+        const std::string_view text(text_);
+        return {text.substr(field.name, field.value - field.name), text.substr(field.value, field.end - field.value)};
+    }
+    struct Iterator {
+        const HeaderFields* fields;
+        size_t i;
+        value_type operator*() const { return (*fields)[i]; }
+        Iterator& operator++() { ++i; return *this; }
+        bool operator==(const Iterator& other) const { return i == other.i; }
+    };
+    Iterator begin() const { return {this, 0}; }
+    Iterator end() const { return {this, size()}; }
+};
 // A framework request's fields, owned and independent of the HTTP
 // implementation that parsed them.
 struct ApplicationInput {
     std::string target, http_version;
-    std::vector<std::pair<std::string, std::string>> headers;
+    HeaderFields headers;
     std::pair<std::string, unsigned> client, server;
     uint64_t connection = 0;
     unsigned sequence = 0;
@@ -191,7 +225,7 @@ struct RequestEvent {
     // The reservation contains atomics only and may be released on that thread.
     std::shared_ptr<void> reservation;
     std::string target;
-    std::vector<std::pair<std::string, std::string>> headers;
+    HeaderFields headers;
     std::string http_version;
     std::pair<std::string, unsigned> client, server;
     // Framework requests: the connection ((id << 16) | shard) and the request's
