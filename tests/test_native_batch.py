@@ -237,8 +237,11 @@ def test_the_loop_has_its_turns_while_requests_keep_coming(backlog):
                 sys.executable, "-c", LOAD, str(engine.config.server.http_port), "32", stderr=subprocess.PIPE)
             _, errors = await load.communicate()
             assert not load.returncode, errors
-            # `backlog` start in one callback, the shard's events or the answers
-            # to write; one that started fewer may be followed by the other.
+            # `backlog` start in one callback at most. One that started fewer
+            # may be followed by another (three in all: the round that was due,
+            # the answers to write, the shard's events); under this load what
+            # they start stays below twice that, which it is when a round that
+            # is due does not hold the others back.
             assert sum(turns.between) > 100 and turns.most() < 2 * backlog
     run(scenario)
 
