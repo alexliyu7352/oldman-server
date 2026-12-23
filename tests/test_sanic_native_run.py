@@ -853,10 +853,8 @@ TWO = textwrap.dedent('''
 
     def drive():
         print("ANSWERS " + get(first) + " " + get(second), flush=True)
-        os.kill(os.getpid(), signal.SIGINT)
 
     if __name__ == "__main__":
-        import os, signal
         threading.Thread(target=drive, daemon=True).start()
         how_many = {"workers": workers} if workers else {"single_process": True}
         main.prepare(host="127.0.0.1", port=first, access_log=False, **how_many)
@@ -872,9 +870,19 @@ def test_two_addresses_both_answer(tmp_path, apps, workers):
     # took the native host, and was closed as the first then opened its own.
     script = tmp_path / "two.py"
     script.write_text(TWO)
-    result = subprocess.run([sys.executable, str(script), str(free_port()), str(free_port()), apps, str(workers)],
-                            capture_output=True, text=True, timeout=60, cwd=ROOT)
-    assert f"ANSWERS main {'main' if apps == 'one' else 'other'}\n" in result.stdout, result.stdout + result.stderr[-3000:]
+    process = subprocess.Popen([sys.executable, str(script), str(free_port()), str(free_port()), apps, str(workers)],
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, cwd=ROOT,
+                               start_new_session=True)
+    output = []
+    try:
+        for line in process.stdout:
+            output.append(line)
+            if line.startswith("ANSWERS "):
+                break
+    finally:  # how it stops is not what this looks at
+        os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+    assert output[-1:] == [f"ANSWERS main {'main' if apps == 'one' else 'other'}\n"], "".join(output)
 
 
 SERVERS = """
