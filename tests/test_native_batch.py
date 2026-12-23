@@ -239,9 +239,9 @@ def test_the_loop_has_its_turns_while_requests_keep_coming(backlog):
             assert not load.returncode, errors
             # `backlog` start in one callback at most. One that started fewer
             # may be followed by another (three in all: the round that was due,
-            # the answers to write, the shard's events); under this load what
-            # they start stays below twice that, which it is when a round that
-            # is due does not hold the others back.
+            # the answers to write, the shard's events). Under this load what
+            # they start stays below twice that; it reaches three times that
+            # where a round that is due does not hold the others back.
             assert sum(turns.between) > 100 and turns.most() < 2 * backlog
     run(scenario)
 

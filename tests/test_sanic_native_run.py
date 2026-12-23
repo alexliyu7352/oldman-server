@@ -1135,8 +1135,10 @@ def test_a_child_forked_while_the_native_host_serves_is_told_why_it_has_none():
         from oldman_server.server.runners import _claim_native
         pid = os.fork()
         if pid == 0:
-            print("REASON", _claim_native()[1], flush=True)
-            os._exit(0)
+            try:
+                print("REASON", _claim_native()[1], flush=True)
+            finally:
+                os._exit(0)
         os.waitpid(pid, 0)
         app.stop()
     app.run(host="127.0.0.1", port={free_port()}, single_process=True)
@@ -1154,13 +1156,41 @@ def test_a_child_forked_while_a_server_starts_has_the_native_host():
             asyncio._set_running_loop(None)
             async def main():
                 print("NATIVE " + json.dumps(kinds(await start(other, {free_port()}))), flush=True)
-            asyncio.new_event_loop().run_until_complete(main())
-            os._exit(0)
+            try:
+                asyncio.new_event_loop().run_until_complete(main())
+            finally:
+                os._exit(0)
         os.waitpid(pid, 0)
         app.stop()
     app.run(host="127.0.0.1", port={free_port()}, single_process=True)
     ''')
     assert json.loads(lines["NATIVE"]) == [True]
+
+
+def test_a_child_forked_while_another_thread_makes_a_claim_can_make_one():
+    # That thread, which holds the lock, is not in the child.
+    lines, _ = run('''
+    import signal, threading
+    from oldman_server.native import host
+    holds, forked = threading.Event(), threading.Event()
+
+    def claims():
+        with host._claiming:
+            holds.set()
+            forked.wait()
+    threading.Thread(target=claims).start()
+    holds.wait()
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(10)  # instead of waiting for ever
+        try:
+            print("CLAIMED", host.claim() is not None, flush=True)
+        finally:
+            os._exit(0)
+    os.waitpid(pid, 0)
+    forked.set()
+    ''')
+    assert lines.get("CLAIMED") == "True"
 
 
 def test_tcp_run_serves_on_sanics_socket():

@@ -39,7 +39,7 @@ TLS 由前端代理（如 nginx）终止，本包不提供 TLS 与 HTTP/3（见[
 会启动 worker 进程的运行（`workers > 1`、`fast`、`auto_reload`、`dev`）与 asyncio 服务器一样由 worker manager 管理（重启、扩缩、`app.m` 都相同），每个 worker 进程各自运行原生主机：
 
 - 主进程为每个 worker 分配 CPU（见下一节），重启的 worker 接着用原来的（按 worker 编号；编号见 [`NATIVE_WORKER_LISTEN`](configuration.md#原生主机的设置)）。
-- 物理核不够每个 worker 再配一个 shard 时，shard 在 worker 的 Python 线程上运行（同线程模式，`NATIVE_SAME_THREAD`）：同样的核上跑 Python 的进程多了一倍，也省掉线程之间的交接。同时到达的请求一起解析，handler 依次执行，响应再一起写出。执行约 64 个，或者累计执行满 1 ms，就轮到事件循环，所以请求不断到来时，定时器和正在等待（例如等数据库）的请求也能继续；单个 handler 计算得更久，就会占用这么久，与任何 asyncio 服务器相同。请求体是 chunked 编码或还在到达的请求，以及不走[快速路径](#快速路径)的应用的请求，不在这样的批次里执行：已就绪的各执行一次，再轮到事件循环，与 asyncio 服务器相同。4 个核上，同一个空文本路由至少 31.4 万 RPS（已到压测客户端的上限），2 个 worker × (1 + 1) 为 20.1 万；handler 自己花 25 µs CPU 时 11.0 万对 6.9 万（原版 Sanic 4 worker 13.2 万、7.1 万）。
+- 物理核不够每个 worker 再配一个 shard 时，shard 在 worker 的 Python 线程上运行（同线程模式，`NATIVE_SAME_THREAD`）：同样的核上跑 Python 的进程多了一倍，也省掉线程之间的交接。同时到达的请求一起解析，handler 依次执行，响应再一起写出。执行约 64 个，或者累计执行满 1 ms，就轮到事件循环，所以请求不断到来时，定时器和正在等待（例如等数据库）的请求也能继续；单个 handler 计算得更久，就会占用这么久，与任何 asyncio 服务器相同。请求体是 chunked 编码或还在到达的请求，以及用 `app.run()` 启动、不走[快速路径](#快速路径)的应用的请求，不在这样的批次里执行：已就绪的各执行一次，再轮到事件循环，与 asyncio 服务器相同。4 个核上，同一个空文本路由至少 31.4 万 RPS（已到压测客户端的上限），2 个 worker × (1 + 1) 为 20.1 万；handler 自己花 25 µs CPU 时 11.0 万对 6.9 万（原版 Sanic 4 worker 13.2 万、7.1 万）。
 
 用 `fork` 启动方式、且父进程已经运行过原生主机时（一个进程只启动一次原生运行时，fork 出的子进程有它的状态却没有它的线程），子进程改用 asyncio 服务器并记一条警告；默认的 `spawn` 不受影响。
 
