@@ -39,7 +39,7 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 ## Environment
 
 - Machine: AMD Ryzen 7 3800X (8 cores, 16 threads), 32 GB of memory, Ubuntu 20.04.6, Linux 5.15.
-- CPython 3.14.7 (regular GIL build); both sides run on uvloop 0.22.1 (the comparison driver checks every window). oldman-server is as fast with uvloop 0.24.0, the current version: 10.4 µs of CPU per request through the framework with either.
+- CPython 3.14.7 (regular GIL build); both sides run on uvloop 0.22.1 (the comparison driver checks every window). oldman-server is as fast with uvloop 0.24.0, the current version: within 2% in same-thread mode and with shard threads, for handlers that answer directly, suspend once or wait a 1 ms timer.
 - oldman-server 0.1.1, the native host on the default epoll, with io_uring measured as well. Stock Sanic 25.12.1 (the archive in `upstream/sanic.json`, checked file by file before comparing).
 - `json()` uses each side's default: orjson 3.13.0 for oldman-server, ujson 6.0.0 for stock Sanic.
 - Server, client and driver are each pinned to different physical cores. The machine was idle while measuring: other processes used 0 of the server cores in every window of the paired comparison, and at most 0.18 cores in the wrk runs.
@@ -55,7 +55,7 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
   - Echo: POST a 1 KiB request body; the response carries it back.
   - 1 ms timer: the handler returns small JSON after `await asyncio.sleep(0.001)`, standing for I/O-bound work that waits on a database or another service, without the client library's own cost (that part is the same for any framework).
 - Single process: the server has 3 cores. oldman-server runs 1 process (1 Python thread + 2 shard threads), stock Sanic 3 workers. The client has 3 cores and 128 connections (512 for the 1 ms timer).
-- Multiple workers: the server has 4 cores. oldman-server runs 4 workers (the default same-thread layout, one CPU per worker), stock Sanic 4 workers. The client has 3 cores and 256 connections (1024 for the 1 ms timer).
+- Multiple workers: the server has 4 cores. oldman-server runs 4 workers (as many as cores, so each runs in same-thread mode), stock Sanic 4 workers. The client has 3 cores and 256 connections (1024 for the 1 ms timer).
 - CPU per request: the CPU time used by the server's process tree divided by the number of requests. Latency: the p50 / p99 of every request as recorded by the client; in a closed-loop measurement it is mostly queueing (connections ÷ throughput).
 
 **wrk reference** (`probes/wrk_comparison/run.py`):
@@ -64,8 +64,8 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 - The server has 4 cores, wrk another 3. wrk does not check content; it only counts non-2xx responses (all 0).
 - Each cell has 2 rounds in alternating order, each round 3 seconds of warm-up and 10 seconds of measurement, averaged.
 - Services:
-  - oldman-server, 4 workers (the default same-thread layout);
-  - oldman-server, 2 workers × (1 Python thread + 1 shard);
+  - oldman-server, 4 workers (as many as cores, so each runs in same-thread mode);
+  - oldman-server, 2 workers × (1 Python thread + 1 shard), the default for 2 workers on 4 cores;
   - bare function: one Python function attached directly to the native host without the framework, i.e. the native host's own ceiling, measured in both layouts;
   - stock Sanic, 4 workers.
 
@@ -107,7 +107,7 @@ Every pair leads stock Sanic. Both sides use all 4 server cores. The client uses
 
 | Service | 64 connections | 256 connections | 512 connections | CPU per request µs (256) | p99 ms (256) |
 |---|---:|---:|---:|---:|---:|
-| oldman-server, 4 workers (default) | 317,913* | 314,201* | 311,074* | 12.4 | 0.83 |
+| oldman-server, 4 workers | 317,913* | 314,201* | 311,074* | 12.4 | 0.83 |
 | oldman-server, 4 workers, io_uring | 305,081* | 309,861* | 306,222* | 12.8 | 0.87 |
 | oldman-server, 2 × (1 + 1) | 199,918 | 201,051 | 200,546 | 16.0 | 1.34 |
 | Bare function, 4 processes | 316,962* | 316,095* | 317,701* | 9.9 | 0.79 |
@@ -120,7 +120,7 @@ The framework layer (routing, Request, Response, a Task per request) costs about
 
 | Service | RPS | CPU per request µs | p99 ms |
 |---|---:|---:|---:|
-| oldman-server, 4 workers (default) | 110,441 | 35.9 | 3.62 |
+| oldman-server, 4 workers | 110,441 | 35.9 | 3.62 |
 | oldman-server, 2 × (1 + 1) | **68,603 ↓** | 44.2 | 3.76 |
 | Stock Sanic, 4 workers | 71,128 | 55.7 | 6.99 |
 
@@ -130,7 +130,7 @@ The heavier the work itself, the smaller the share the framework saves. 2 × (1 
 
 | Service | 32 concurrent | 256 concurrent | CPU per request µs (256) | p99 ms (256) |
 |---|---:|---:|---:|---:|
-| oldman-server, 4 workers (default) | 53,515* | 53,757* | 57.5 | 4.06 |
+| oldman-server, 4 workers | 53,515* | 53,757* | 57.5 | 4.06 |
 | oldman-server, 4 workers, io_uring | 55,451* | 55,706* | 52.0 | 3.96 |
 | oldman-server, 2 × (1 + 1) | 22,704 | 34,639 | 64.9 | 14.23 |
 | Bare function, 4 processes | 53,775* | 54,077* | 54.2 | 4.13 |
@@ -142,12 +142,12 @@ Setting up and closing a connection (mostly the kernel's TCP cost) is far more e
 
 | Service | 4 KiB, 256 connections | CPU per request µs | 256 KiB, 64 connections | CPU per request µs |
 |---|---:|---:|---:|---:|
-| oldman-server, 4 workers (default) | 26,285 | 150.1 | 9,916 | 386.2 |
+| oldman-server, 4 workers | 26,285 | 150.1 | 9,916 | 386.2 |
 | oldman-server, 4 workers, io_uring | 26,389 | 149.7 | 9,961 | 385.3 |
 | oldman-server, 2 × (1 + 1) | 19,076 | 145.8 | 9,033 | 375.8 |
 | Stock Sanic, 4 workers | 12,029 | 327.6 | 7,286 | 537.5 |
 
-Before `378f09e`, `file()` (which `app.static` also uses) read the whole file into Python bytes and the native host copied it again to write it out: the file contents were copied in memory several times, and large blocks of memory were allocated anew for every response (page faults and allocation took about 30% of the CPU in the profile). The 256 KiB file was therefore 14% slower than stock Sanic in the default layout (6,092 vs 7,057, CPU per request 655.5 vs 555.9 µs). Now files of 128 KiB and more bypass Python: the native host's file thread reads them and the shard writes them directly to the connection (the same as `file_stream()`), which made it 1.42 times stock Sanic right after that change. Reading smaller files into the response is actually cheaper (compared size by size, the two approaches break even at about 100 KiB), so that stays.
+Before `378f09e`, `file()` (which `app.static` also uses) read the whole file into Python bytes and the native host copied it again to write it out: the file contents were copied in memory several times, and large blocks of memory were allocated anew for every response (page faults and allocation took about 30% of the CPU in the profile). The 256 KiB file was therefore 14% slower than stock Sanic with 4 workers (6,092 vs 7,057, CPU per request 655.5 vs 555.9 µs). Now files of 128 KiB and more bypass Python: the native host's file thread reads them and the shard writes them directly to the connection (the same as `file_stream()`), which made it 1.42 times stock Sanic right after that change. Reading smaller files into the response is actually cheaper (compared size by size, the two approaches break even at about 100 KiB), so that stays.
 
 ## Other Python frameworks (wrk)
 
