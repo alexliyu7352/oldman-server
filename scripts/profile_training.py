@@ -24,8 +24,6 @@ sys.path.insert(0, str(ROOT / "src"))
 # A process starts one native runtime, so each mode has its own.
 MODES = {"same-thread": {"NATIVE_SAME_THREAD": True},
          "shard": {"NATIVE_SAME_THREAD": False, "NATIVE_SHARDS": 1},
-         # Where the system refuses io_uring (many containers), epoll again:
-         # that runtime is then optimized without a profile.
          "io_uring": {"NATIVE_SAME_THREAD": False, "NATIVE_SHARDS": 1, "NATIVE_REACTOR_BACKEND": "io_uring"}}
 CONNECTIONS = 64
 
@@ -80,6 +78,11 @@ def serve(mode, port):
     async def delete(request, name):
         return empty()
 
+    @app.get("/fallback")
+    async def fallback(request):
+        from oldman_server.native import host
+        return text(host._engine._native.fallback())
+
     app.static("/file", __file__)
     app.run(host="127.0.0.1", port=port, single_process=True)
 
@@ -119,9 +122,10 @@ def connect(port):
 def answer(sock, method, expected):
     response = http.client.HTTPResponse(sock, method=method)
     response.begin()
-    response.read()
+    body = response.read()
     if response.status != expected:
         raise RuntimeError(f"{method}: {response.status}, not {expected}")
+    return body
 
 
 def train(port, rounds):
@@ -151,12 +155,18 @@ def main(rounds):
         try:
             for attempt in range(300):
                 try:
-                    connect(port).close()
+                    sock = connect(port)
                     break
                 except OSError:
                     if server.poll() is not None or attempt == 299:
                         raise RuntimeError(f"the {mode} server did not start") from None
                     time.sleep(.1)
+            # Where the system refuses io_uring (many containers) the host uses
+            # epoll: that runtime would be built without a profile.
+            with sock:
+                sock.sendall(request("GET /fallback")[0])
+                if refused := answer(sock, "GET", 200):
+                    raise RuntimeError(f"the training run needs io_uring: {refused.decode()}")
             train(port, rounds)
             server.send_signal(signal.SIGTERM)
             if server.wait(30):  # its counts are written as it exits

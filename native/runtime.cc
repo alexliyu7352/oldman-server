@@ -314,10 +314,13 @@ struct Impl {
             for (size_t i = 0; i < cpus.size(); ++i) {
                 contexts.push_back(make_context());
                 keep_running.push_back(asio::make_work_guard(*contexts.back()));
+                // Makes the reactor: Asio does with the context's first socket,
+                // as the server starts, when nothing falls back any more.
+                const int descriptor = reactor_descriptor_of(*contexts.back());
+                if (same_thread) reactor_descriptor = descriptor;
             }
             if (same_thread) {
                 poller.set_here();
-                reactor_descriptor = reactor_descriptor_of(*contexts.front());
                 pollable = true;
             }
         } catch (...) {

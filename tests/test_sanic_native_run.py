@@ -1378,6 +1378,48 @@ def test_io_uring_falls_back_to_epoll_without_its_build(tmp_path):
     assert "liboldman_native_uring.so" in fallback and backends == ["epoll"]
 
 
+# Refuses io_uring_setup (425 on x86_64 and aarch64) from here on, as the seccomp
+# profiles of containers do.
+REFUSE_IO_URING = """
+    import ctypes, struct
+    program = b"".join(struct.pack("HBBI", *line) for line in (
+        (0x20, 0, 0, 0), (0x15, 0, 1, 425), (0x06, 0, 0, 0x00050000 | {errno}), (0x06, 0, 0, 0x7fff0000)))
+    buffer = ctypes.create_string_buffer(program, len(program))
+
+    class Filter(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ushort), ("filter", ctypes.c_void_p)]
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    assert libc.prctl(38, 1, 0, 0, 0) == 0  # PR_SET_NO_NEW_PRIVS
+    assert libc.prctl(22, 2, ctypes.byref(Filter(4, ctypes.addressof(buffer))), 0, 0) == 0  # PR_SET_SECCOMP
+"""
+
+
+@pytest.mark.parametrize("errno", ["EPERM", "ENOSYS"])
+@pytest.mark.parametrize("same_thread", [True, False], ids=["same-thread", "shard-threads"])
+def test_io_uring_falls_back_to_epoll_where_the_system_refuses_it(same_thread, errno):
+    # With shard threads the refusal came as the server started, when nothing
+    # falls back any more: it did not start.
+    import errno as numbers
+    port = free_port()
+    lines, result = run(textwrap.dedent(REFUSE_IO_URING.format(errno=getattr(numbers, errno))) + textwrap.dedent(f'''
+        from oldman_server.native import host
+        app.config.NATIVE_SERVER = True
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        app.config.NATIVE_REACTOR_BACKEND = "io_uring"
+
+        @app.after_server_start
+        async def native(app):
+            print("NATIVE " + json.dumps(host._engine is not None), flush=True)
+
+        drive({port})
+        app.run(host="127.0.0.1", port={port})
+    '''))
+    assert json.loads(lines["NATIVE"]) is True
+    assert [status for status, _ in json.loads(lines["RESULTS"])] == ["200", "200"]
+    assert (result.stdout + result.stderr).count("io_uring is unavailable") == 1
+
+
 def test_unknown_reactor_backend_is_refused():
     from oldman_server.native import _native
     with pytest.raises(ValueError, match="epoll or io_uring"):
