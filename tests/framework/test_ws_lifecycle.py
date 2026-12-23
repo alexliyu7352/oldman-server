@@ -15,6 +15,7 @@ import pytest
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedOK
+from websockets.protocol import State
 
 from oldman_server import OldmanServer
 
@@ -210,7 +211,10 @@ async def test_a_reset_loses_no_message_that_came_before():
     async with app.async_test_client as client:
         ws = await connect(f"ws://127.0.0.1:{client.port}/slow")
         for index in range(100):
-            await ws.send(str(index))
+            ws.protocol.send_text(str(index).encode())
+        # At once, for the server to read them all: the kernel drops what a
+        # reset finds unread.
+        ws.transport.write(b"".join(ws.protocol.data_to_send()))
         await asyncio.sleep(0.1)
         reset(ws)
         assert await until(lambda: app.ctx.events), len(app.ctx.received)
@@ -219,16 +223,23 @@ async def test_a_reset_loses_no_message_that_came_before():
     assert app.ctx.events == ["ConnectionClosedError"]
 
 
-async def test_a_reset_ends_a_send_that_waits_for_the_peer():
+@pytest.mark.parametrize("closing", [False, True], ids=["open", "closing"])
+async def test_a_reset_ends_a_send_that_waits_for_the_peer(closing):
     # The handler has messages to read, but it waits in send() for a client
-    # that reads nothing: the reset ends that wait.
+    # that reads nothing: the reset ends that wait, also once the server has
+    # given the client up, which answered no ping, and closes the connection.
     app = OldmanServer("WsResetWhileSending")
+    if closing:
+        app.config.WEBSOCKET_PING_INTERVAL = app.config.WEBSOCKET_PING_TIMEOUT = 0.4
     app.config.NATIVE_MAX_RESPONSE_SIZE = 100_000  # a message goes in pieces
     app.ctx.events = []
 
     @app.websocket("/flood")
     async def flood(request, ws):
+        app.ctx.ws = ws
         await ws.recv()
+        if closing:
+            await asyncio.sleep(0.5)  # past the ping, which a send would hold back
         try:
             while True:
                 app.ctx.sending = time.monotonic()
@@ -242,11 +253,14 @@ async def test_a_reset_ends_a_send_that_waits_for_the_peer():
         app.ctx.events.append(f"exception {type(exception).__name__}")
 
     async with app.async_test_client as client:
-        ws = await connect(f"ws://127.0.0.1:{client.port}/flood", max_queue=1)
+        ws = await connect(f"ws://127.0.0.1:{client.port}/flood")
+        ws.transport.pause_reading()
         for message in MESSAGES:
             await ws.send(message)
         waits = lambda: time.monotonic() - getattr(app.ctx, "sending", time.monotonic()) > 0.3
         assert await until(waits)
+        if closing:
+            assert await until(lambda: app.ctx.ws.ws_proto.state is not State.OPEN)
         reset(ws)
         assert await until(lambda: app.ctx.events)
         assert await until(lambda: not websocket_tasks()), websocket_tasks()

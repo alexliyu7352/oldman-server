@@ -654,8 +654,19 @@ class Engine:
 
     def stream_end(self, request_id, shard):
         """End a stream without waiting (a transport's synchronous close)."""
-        if self._application_streams.pop(request_id, None) is not None:
+        if self._close_stream(request_id):
             self._queue_stream_item((request_id, shard, 0, b"", (), STREAM_END))
+
+    def _close_stream(self, request_id):
+        """Forget a stream that takes no more data; a stream_send that waits
+        for its peer waits no more. Whether there was one."""
+        stream = self._application_streams.pop(request_id, None)
+        if stream is None:
+            return False
+        stream.unacked = 0
+        if stream.waiter is not None and not stream.waiter.done():
+            stream.waiter.set_result(None)
+        return True
 
     def open_tunnel(self, request_id, protocol):
         """Deliver the peer's bytes after a 101 to `protocol` (data_received,
@@ -680,11 +691,7 @@ class Engine:
     def _tunnel_lost(self, request_id):
         protocol = self._application_tunnels.pop(request_id, None)
         if protocol is not None:
-            stream = self._application_streams.pop(request_id, None)
-            if stream is not None:
-                stream.unacked = 0  # a send that waits for the peer waits no more
-                if stream.waiter is not None and not stream.waiter.done():
-                    stream.waiter.set_result(None)
+            self._close_stream(request_id)
             protocol.connection_lost(None)
 
     def stream_file(self, request_id, shard, path, offset, length, chunk_size):
@@ -744,7 +751,7 @@ class Engine:
     def stream_abort(self, request_id, shard):
         """End a streamed response that cannot be completed; the shard closes
         the connection without terminating the response."""
-        self._application_streams.pop(request_id, None)
+        self._close_stream(request_id)
         self._queue_stream_item((request_id, shard, 0, b"", (), STREAM_ABORT))
 
     def _queue_stream_item(self, item):

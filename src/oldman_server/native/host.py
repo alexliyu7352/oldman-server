@@ -235,7 +235,7 @@ class _NativeTunnel:
         self.exchange, self.request, self.loop = exchange, request, loop
         # Its own Engine, not the module's current one: a late call (the
         # WebSocket's close timeout aborts 10 s later) must not reach the
-        # server of a later serve in this process, whose request ids repeat.
+        # server of a later serve in this process.
         self.engine = _engine
         native = exchange.native
         self.request_id, self.shard = native.request_id, native.shard
