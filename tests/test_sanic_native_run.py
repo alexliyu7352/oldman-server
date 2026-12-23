@@ -1091,7 +1091,8 @@ def test_a_server_whose_loop_does_not_run_yet_keeps_the_native_host(same_thread)
     assert json.loads(lines["STATUS"]) == ["200", "200"]
 
 
-def test_a_server_whose_stop_was_cancelled_gives_the_native_host_back():
+@pytest.mark.parametrize("turns", (0, 1), ids=("at-once", "under-way"))
+def test_a_server_whose_stop_was_cancelled_gives_the_native_host_back(turns):
     # Its address answers no more, and its loop is not closed.
     lines, _ = run(SERVERS.format(same_thread=False) + f'''
     async def stopped_halfway(port={free_port()}):
@@ -1099,7 +1100,8 @@ def test_a_server_whose_stop_was_cancelled_gives_the_native_host_back():
         await server.startup()
         print("STATUS " + await status(port))
         server.close()
-        await asyncio.sleep(0)
+        for _ in range({turns}):
+            await asyncio.sleep(0)
         stop = server.server._closing
         stop.cancel()
         await asyncio.wait([stop])

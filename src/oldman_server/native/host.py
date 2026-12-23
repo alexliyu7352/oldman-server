@@ -1533,6 +1533,7 @@ class NativeServer:
         """Stop serving; wait_closed() waits for the drain and the native stop."""
         if self._closing is None:
             self._closing = self._loop.create_task(self._shutdown())
+            self._closing.add_done_callback(self._stopped)
             if self._forever is not None and not self._forever.done():
                 self._forever.cancel()
 
@@ -1541,10 +1542,15 @@ class NativeServer:
             await self._engine.drain_applications(self._app.config.GRACEFUL_SHUTDOWN_TIMEOUT)
             await self._engine.aclose()
         finally:
-            if not self._engine.closed:
-                self._engine.abandon()
-            for sock in self._sockets:
-                sock.close()
+            self._stopped()
+
+    def _stopped(self, _=None):
+        # Called at the Task's end too: cancelled before its first step, it
+        # has not run at all.
+        if not self._engine.closed:
+            self._engine.abandon()
+        for sock in self._sockets:
+            sock.close()
 
     async def wait_closed(self):
         if self._closing is not None:
