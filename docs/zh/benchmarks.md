@@ -323,7 +323,7 @@ tcmalloc 在每一轮都最快，服务端每请求少约 9–11%；前一天另
 
 ## 复现
 
-先按[开发](development.md#开发环境)准备开发环境（`bash scripts/bootstrap.sh`，再 `source scripts/env.sh`），把 `upstream/sanic.json` 的归档解压到 `build/sanic-upstream/`。公开的数字用与 wheel 相同方式构建的扩展（`bash scripts/build_profiled.sh`）。每组之前最好等机器安静（桌面程序会占核）：
+先按[开发](development.md#开发环境)准备开发环境（`bash scripts/bootstrap.sh`，再 `source scripts/env.sh`），把 `upstream/sanic.json` 的归档解压到 `build/sanic-upstream/`。公开的数字用与 wheel 相同方式构建的扩展，`scripts/build_profiled.sh` 的完整命令见[开发](development.md#开发环境)。每组之前最好等机器安静（桌面程序会占核）：
 
 ```sh
 python probes/sanic_comparison/run.py --python-only --out build/gate-single                              # 单进程 3 核

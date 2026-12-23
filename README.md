@@ -4,7 +4,7 @@ English | [简体中文](https://github.com/alexliyu7352/oldman-server/blob/main
 
 `oldman-server` (import name `oldman_server`) is a Python web framework with a native C++ HTTP/1.1 host built on Asio. It is made mainly for [oldman](https://github.com/alexliyu7352/oldman) and also works on its own. The framework layer is forked from Sanic 25.12.1 (MIT).
 
-On Linux the native host serves by default: native shards do the network I/O, HTTP parsing and writing, while routing, middleware, exception handling, the lifecycle and your code still run in Python, each request in its own Task as before. In a single process the shards are separate threads, and the Python side is one process with one regular GIL interpreter and one uvloop event loop. With several workers, each worker gets one CPU by default and runs its shard on its Python thread (same-thread mode).
+On Linux the native host serves by default: native shards do the network I/O, HTTP parsing and writing, while routing, middleware, exception handling, the lifecycle and your code still run in Python, each request in its own Task as before. In a single process the shards are separate threads, and the Python side is one process with one regular GIL interpreter and one uvloop event loop. With several workers, each worker gets a share of the physical cores: its shards run on cores of their own while there are enough, otherwise on its Python thread (same-thread mode), see [CPU allocation](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/native-host.md#cpu-allocation).
 
 ## Performance
 

@@ -4,7 +4,7 @@
 
 `oldman-server`（import 名 `oldman_server`）是带 C++ 原生 HTTP/1.1 主机（基于 Asio）的 Python Web 框架，主要配合 [oldman](https://github.com/alexliyu7352/oldman) 使用，也可单独使用。框架层从 Sanic 25.12.1 分叉而来（MIT）。
 
-在 Linux 上默认由原生主机服务：网络 IO、HTTP 解析与写出由原生 shard 承担，路由、中间件、异常处理、生命周期和业务代码仍在 Python 中执行，每个请求照旧在自己的 Task 里运行。单进程时 shard 是另外的线程，Python 端只有一个进程、一个普通 GIL 解释器和一个 uvloop 事件循环；多 worker 时默认每个 worker 一个 CPU，shard 就在它的 Python 线程上运行（同线程模式）。
+在 Linux 上默认由原生主机服务：网络 IO、HTTP 解析与写出由原生 shard 承担，路由、中间件、异常处理、生命周期和业务代码仍在 Python 中执行，每个请求照旧在自己的 Task 里运行。单进程时 shard 是另外的线程，Python 端只有一个进程、一个普通 GIL 解释器和一个 uvloop 事件循环；多 worker 时按物理核分配：核够用时 shard 有自己的核，不够时在 worker 的 Python 线程上运行（同线程模式），见 [CPU 分配](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/native-host.md#cpu-分配)。
 
 ## 性能
 

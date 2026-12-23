@@ -323,7 +323,7 @@ Throughput went up in every cell. The marked rises in main thread µs are not sl
 
 ## Reproducing
 
-First prepare the development environment as in [Development](development.md#development-environment) (`bash scripts/bootstrap.sh`, then `source scripts/env.sh`), and extract the archive in `upstream/sanic.json` to `build/sanic-upstream/`. The published numbers use an extension built like the wheels (`bash scripts/build_profiled.sh`). Before each set it is best to wait until the machine is quiet (desktop programs take cores):
+First prepare the development environment as in [Development](development.md#development-environment) (`bash scripts/bootstrap.sh`, then `source scripts/env.sh`), and extract the archive in `upstream/sanic.json` to `build/sanic-upstream/`. The published numbers use an extension built like the wheels, with the `scripts/build_profiled.sh` command in [Development](development.md#development-environment). Before each set it is best to wait until the machine is quiet (desktop programs take cores):
 
 ```sh
 python probes/sanic_comparison/run.py --python-only --out build/gate-single                              # single process, 3 cores
