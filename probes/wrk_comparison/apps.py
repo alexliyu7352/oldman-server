@@ -47,6 +47,11 @@ def make_app(stock=False):
     async def user(request):
         return text("")
 
+    @app.route("/yield")
+    async def yielding(request):
+        await asyncio.sleep(0)
+        return text("")
+
     @app.route("/work")
     async def work(request):
         end = time.perf_counter() + 25e-6
