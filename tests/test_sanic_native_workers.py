@@ -257,7 +257,7 @@ def test_a_process_without_workers_restricts_its_shards_only(machine, monkeypatc
 
 
 CHILDREN = """
-import asyncio, concurrent.futures, json, multiprocessing, os, subprocess, sys, threading, uvloop
+import _thread, asyncio, concurrent.futures, json, multiprocessing, os, subprocess, sys, threading, uvloop
 from oldman_server.native.cpus import confine
 
 def count():
@@ -268,6 +268,9 @@ EXIT = [sys.executable, "-c", "import os; os._exit(len(os.sched_getaffinity(0)))
 
 def code(status):
     return os.waitstatus_to_exitcode(status)
+
+def pools():  # their default sizes
+    return [concurrent.futures.ThreadPoolExecutor()._max_workers, concurrent.futures.ProcessPoolExecutor()._max_workers]
 
 def forked(fork):
     pid = fork()
@@ -298,6 +301,7 @@ if __name__ == "__main__":
     cpu = min(os.sched_getaffinity(0))
     earlier = concurrent.futures.ThreadPoolExecutor(1)
     earlier.submit(count).result()
+    sizes = pools()
     confine((cpu,))
     children = {
         "subprocess": asked(), "os.fork": forked(os.fork), "os.forkpty": forked(os.forkpty),
@@ -310,27 +314,40 @@ if __name__ == "__main__":
     for method in ("spawn", "fork", "forkserver"):
         with concurrent.futures.ProcessPoolExecutor(1, multiprocessing.get_context(method)) as pool:
             children[f"multiprocessing, {method}"] = pool.submit(count).result()
-    # (fewest and most CPUs of the children, this thread's, a thread's it started)
+    # (fewest and most CPUs of the children, this thread's, asyncio.to_thread's)
     loops = {"asyncio": asyncio.run(by_loop()), "uvloop": uvloop.run(by_loop())}
     confine((cpu,))  # serving again
-    threads = {"earlier": earlier.submit(count).result(), "earlier's child": earlier.submit(asked).result()}
-    print(json.dumps([every, count(), children, loops, threads]))
+    seen = []
+    thread = threading.Thread(target=lambda: seen.append(count()))
+    thread.start()
+    thread.join()
+    done = _thread.allocate_lock()
+    done.acquire()
+    _thread.start_new_thread(lambda: (seen.append(count()), done.release()), ())
+    done.acquire()
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        # A thread's own threads and children, and those of one started before.
+        inner = pool.submit(lambda: (count(), asked(), concurrent.futures.ThreadPoolExecutor(1).submit(count).result()))
+        threads = {"Thread, _thread": seen, "pool": inner.result(),
+                   "earlier": [earlier.submit(count).result(), earlier.submit(asked).result()]}
+    print(json.dumps([every, count(), children, loops, threads, [sizes, pools()]]))
 """
 
 
 @pytest.mark.skipif(len(cpus._available()) < 2, reason="one CPU")
-def test_the_children_of_a_confined_thread_may_use_every_cpu(tmp_path):
-    # Python's core is for the thread that serves (and the threads it starts):
-    # the programs an application runs had it to themselves, all on one core.
+def test_what_a_confined_thread_starts_may_use_every_cpu(tmp_path):
+    # Python's core is for the thread that serves: the threads and programs of
+    # the application all shared it.
     script = tmp_path / "children.py"  # a file: multiprocessing imports it in the child
     script.write_text(CHILDREN)
     done = subprocess.run([sys.executable, "-W", "ignore", str(script)], capture_output=True, text=True, timeout=50)
     assert done.returncode == 0, done.stderr[-3000:]
-    every, here, children, loops, threads = json.loads(done.stdout)
+    every, here, children, loops, threads, (sizes, sizes_after) = json.loads(done.stdout)
     assert here == 1 and every > 1
     assert children == dict.fromkeys(children, every)
-    assert loops == {"asyncio": [every, every, 1, 1], "uvloop": [every, every, 1, 1]}
-    assert threads == {"earlier": every, "earlier's child": every}  # started before: not confined
+    assert loops == {"asyncio": [every, every, 1, every], "uvloop": [every, every, 1, every]}
+    assert threads == {"Thread, _thread": [every] * 2, "pool": [every] * 3, "earlier": [every] * 2}
+    assert sizes_after == sizes
 
 
 @pytest.mark.skipif(len(cpus._available()) < 2, reason="one CPU")

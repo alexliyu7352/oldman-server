@@ -63,7 +63,7 @@ On a machine with 8 physical cores in two L3 groups:
 
 - Several services on one machine take different cores and release them when they stop. When the remaining cores are not enough, the service started later is not restricted. Services in different containers cannot see each other: for several containers without a CPU quota on one machine, separate them with `--cpuset-cpus` or `NATIVE_WORKER_CPUS`.
 - Under a CPU quota (cgroups, such as a container's `--cpus`), the quota decides the number of threads and the CPUs are not restricted. They are not restricted either where the system does not describe its caches and physical cores (some virtual machines).
-- A worker's Python thread stays on its core from when it starts serving, and so do the threads it creates after that. The child processes it starts (`subprocess`, `multiprocessing`, `os.fork` and so on) are not restricted and may use every CPU.
+- In a worker, only the thread that runs the event loop stays on Python's core. The threads the application creates (`asyncio.to_thread`, thread pools, `threading.Thread`) and the child processes it starts (`subprocess`, `multiprocessing`, `os.fork` and so on) are not restricted and may use every CPU. Threads and processes that a C extension creates by itself take the CPUs of the thread that creates them.
 - Workers added by scaling beyond the `workers` count at startup are not restricted.
 - Runs without worker processes (`single_process=True`, the default `workers=1`, `app.create_server()`) restrict the shard threads only: the Python thread belongs to the application's own program.
 - When the number asked for with `NATIVE_SHARDS` cannot get a physical core each, that many shards start and the CPUs are not restricted.

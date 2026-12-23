@@ -63,7 +63,7 @@ TLS 由前端代理（如 nginx）终止，本包不提供 TLS 与 HTTP/3（见[
 
 - 同一台机器上的几个服务各自占用不同的核，停止后释放。剩下的核不够时，后启动的服务不限制 CPU。不同容器里的服务互相看不到：没有 CPU 配额的多个容器放在同一台机器上时，用 `--cpuset-cpus` 或 `NATIVE_WORKER_CPUS` 分开。
 - 有 CPU 配额（cgroup，如容器的 `--cpus`）时按配额计算线程数，不限制 CPU。系统没有提供缓存与物理核的信息时（部分虚拟机）也不限制。
-- worker 的 Python 线程从开始服务起固定在自己的核上，之后由它创建的线程也在这个核上。它启动的子进程（`subprocess`、`multiprocessing`、`os.fork` 等）不受限制，可以使用所有 CPU。
+- 固定在 Python 那个核上的只有 worker 里运行事件循环的线程。应用创建的线程（`asyncio.to_thread`、线程池、`threading.Thread`）与启动的子进程（`subprocess`、`multiprocessing`、`os.fork` 等）不受限制，可以使用所有 CPU。C 扩展自行创建的线程与进程沿用创建者的 CPU。
 - 扩容超出启动时 `workers` 数的 worker 不限制 CPU。
 - 没有 worker 进程的运行（`single_process=True`、默认的 `workers=1`、`app.create_server()`）只限制 shard 线程，Python 线程属于应用自己的程序，不受限制。
 - `NATIVE_SHARDS` 指定的数量分不到各自的物理核时，照指定的数量启动，不限制 CPU。

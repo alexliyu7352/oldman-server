@@ -13,8 +13,9 @@ is restricted either where the system does not tell its caches, under a CPU
 quota (the threads share its time wherever they run), for NATIVE_SHARDS that no
 group has room for, or while other servers hold the cores (reserve).
 
-A worker process runs its Python thread on its core from when it serves
-(confine); the child processes it starts are not restricted.
+A worker process runs its Python thread, the one that serves, on its core from
+when it does (confine); the threads and child processes it starts are not
+restricted.
 
 NATIVE_WORKER_CPUS and NATIVE_SHARD_CPUS name the CPUs instead, one for each
 thread. The main process plans the groups for its worker processes and passes
@@ -313,11 +314,11 @@ _zone = _everywhere = None  # confine's CPUs, and those the thread had before
 
 
 def confine(cpus):
-    """Runs the calling thread, and the threads it starts from now on, on
-    `cpus`. The programs and processes they start may use every CPU this
-    thread could: a child inherits the CPUs of the thread that starts it, and
-    Linux has no way to exclude them from that, so the thread gets them back
-    while it starts one."""
+    """Runs the calling thread on `cpus`. The threads and processes it starts
+    may use every CPU it could: Linux passes a thread's CPUs on to what it
+    starts, with no way to exclude them from that, so the thread gets them all
+    back while it starts one. (Threads and processes that a C library starts
+    by itself do inherit `cpus`.)"""
     global _zone, _everywhere
     installed = _zone is not None
     if not installed:
@@ -325,11 +326,11 @@ def confine(cpus):
     _zone = set(cpus)
     os.sched_setaffinity(0, _zone)
     if not installed:
-        _release_children()
+        _release_started()
 
 
 def _release():
-    """Before a child starts: whether the calling thread was confined (one
+    """Before a thread or a child starts: whether the calling thread was confined (one
     that the application gave CPUs of its own passes those on)."""
     confined = os.sched_getaffinity(0) == _zone
     if confined:
@@ -369,16 +370,26 @@ def _releasing_loop(start):
     return starting
 
 
-def _release_children():
-    """Every way Python starts a process: subprocess, multiprocessing and what
-    builds on them (_posixsubprocess), os.fork, os.forkpty, os.posix_spawn,
-    os.system, and uvloop's own."""
+def _release_started():
+    """Every way Python starts a thread, and a process: subprocess,
+    multiprocessing and what builds on them (_posixsubprocess), os.fork,
+    os.forkpty, os.posix_spawn, os.system, and uvloop's own."""
     import _posixsubprocess
+    import _thread
     import subprocess
+    for name in ("start_new_thread", "start_joinable_thread"):  # the latter from Python 3.13 on
+        if start := getattr(_thread, name, None):
+            setattr(_thread, name, _releasing(start))
+            if hasattr(threading, f"_{name}"):
+                setattr(threading, f"_{name}", getattr(_thread, name))
     _posixsubprocess.fork_exec = _releasing(_posixsubprocess.fork_exec)
     subprocess._fork_exec = _posixsubprocess.fork_exec
     for name in ("posix_spawn", "posix_spawnp", "system"):
         setattr(os, name, _releasing(getattr(os, name)))
+    # From Python 3.13 on, pools take their default size from the CPUs of the
+    # thread that creates them; theirs are those that they may use.
+    if hasattr(os, "process_cpu_count"):
+        os.process_cpu_count = _releasing(os.process_cpu_count)
     forking = threading.local()
 
     def before():
