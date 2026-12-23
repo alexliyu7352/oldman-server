@@ -1652,10 +1652,6 @@ public:
                     forwarded.set();
                 });
                 while (!responding_done) co_await responded.wait();
-                if (responding_failure) {
-                    while (!forwarding_done) co_await forwarded.wait();
-                    std::rethrow_exception(responding_failure);
-                }
                 // The handler is done with the body: the rest is read past (as
                 // the asyncio server does after a response), or not at all if the connection
                 // ends now.
@@ -1664,17 +1660,19 @@ public:
                     // The response goes out now, as the asyncio server sends it, not once the
                     // rest of the body has come (forward_body does not write).
                     try {
-                        co_await flush_output(connection, output);
+                        if (!responding_failure) co_await flush_output(connection, output);
                     } catch (...) {
                         close = true;
                     }
+                    if (responding_failure) close = true;
                     if (close) {
                         flow.stopped = true;
                         connection.shut_input();
                     }
                 }
-                flow.wake();
+                flow.wake();  // Python no longer does
                 while (!forwarding_done) co_await forwarded.wait();
+                if (responding_failure) std::rethrow_exception(responding_failure);
                 if (!body_ok) {
                     expired = Wait::none;  // the response already reported it
                     close = true;

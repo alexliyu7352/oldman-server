@@ -1,6 +1,7 @@
 """Clients that leave in the middle of a response or an upload: nothing of their
 connections stays open. (write_timeout_ms is 0 here: no limit ends them later.)"""
 import asyncio
+import contextlib
 import dataclasses
 import socket
 import struct
@@ -55,7 +56,7 @@ def heads(kind):
     method, _, target = kind.partition(" ")
     if method == "GET":
         return f"GET /{target} HTTP/1.1\r\nHost: x\r\n\r\n".encode()
-    return f"POST /{target} HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000\r\n\r\n".encode() + PIECE
+    return f"POST /{target} HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000\r\n\r\n".encode()
 
 
 def leaves(backend, tmp_path, *kinds):
@@ -67,7 +68,8 @@ def leaves(backend, tmp_path, *kinds):
     async def scenario():
         from oldman_server.native.host import serve
         app = make_app(f"abandoned_{backend}", path)
-        settings = dataclasses.replace(config(application_dispatch_all=True, max_body_bytes=100_000_000),
+        settings = dataclasses.replace(config(application_dispatch_all=True, max_body_bytes=10_000_000,
+                                              max_response_bytes=10_000_000),
                                        reactor_backend=backend)
         loop, stays = asyncio.get_running_loop(), {}
         async with serve(app, settings) as engine:
@@ -77,6 +79,12 @@ def leaves(backend, tmp_path, *kinds):
                     client.setblocking(False)
                     client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                     await loop.sock_sendall(client, heads(kind))
+                if kind.startswith("POST"):
+                    for client in clients:  # more than the host takes while the handler does not read
+                        for _ in range(10):
+                            await asyncio.sleep(.01)
+                            with contextlib.suppress(BlockingIOError):
+                                client.send(PIECE)
                 await asyncio.sleep(.2)  # until the responses wait for the clients to read
                 for client in clients:
                     client.close()
@@ -89,6 +97,7 @@ def leaves(backend, tmp_path, *kinds):
     uvloop.run(scenario())
 
 
+UPLOADS = ["POST raw", "POST file", "POST file_stream", "POST pieces"]
 DOWNLOADS = ["GET raw", "GET file", "GET file_stream", "GET pieces", "socket"]
 
 
@@ -98,3 +107,11 @@ def test_downloads(tmp_path):
 
 def test_downloads_on_io_uring(tmp_path):
     leaves("io_uring", tmp_path, *DOWNLOADS)
+
+
+def test_uploads(tmp_path):
+    leaves("epoll", tmp_path, *UPLOADS)
+
+
+def test_uploads_on_io_uring(tmp_path):
+    leaves("io_uring", tmp_path, *UPLOADS)
