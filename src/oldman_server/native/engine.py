@@ -762,13 +762,12 @@ class Engine:
                 self._pump()  # write the responses now
 
     def _deliver(self):
-        """The connections of the batch go on, first thing in the next poll: the
-        answers are written together, and requests without one yet wait as
-        queued ones do."""
+        """The connections of the batch go on: the answers are written together,
+        and requests without one yet wait as queued ones do."""
         self._undelivered = False
         if self._batch_streams:
             self._batch_streams.clear()
-        self._native.deliver()
+        self._native.deliver(True)
 
     def _deliver_batch(self):
         if self._undelivered and self._reactor_fd >= 0:
@@ -1160,11 +1159,31 @@ class Engine:
                                 else _factory_task, stats, self.config.completion_batch)
 
     def _pump(self):
-        """Same-thread mode: run the shard's ready work, then take what it published."""
+        """Same-thread mode: run the shard's ready work, then take what it
+        published. With batches the native rounds do both (Batch.pump), for
+        all but what they leave here."""
         if self._undelivered:
             self._deliver()
-        self._native.poll()
-        self._take_requests()
+        batch, loop = self._batch, self._loop
+        if batch is None or self._closed:
+            self._native.poll()
+            return self._take_requests()
+        self._undelivered = True  # while they run (see _queue_stream_item)
+        left = _native.UNANSWERED  # also when an exception ends it
+        try:
+            left = batch.pump(self._native, self, self._application_handler, loop,
+                              asyncio.Task if loop.get_task_factory() is None else _factory_task,
+                              self._decision_stats, self.config.completion_batch)
+        finally:
+            if left & _native.UNANSWERED:
+                # After a turn of the loop, in which more of them may finish;
+                # also for those past the limit, and those that came with the
+                # ones answered.
+                loop.call_soon(self._deliver_batch)
+            else:
+                self._undelivered = False
+        if left & _native.QUEUED:
+            self._take_requests()
 
     def _remove_readers(self):
         if self._reader_registered:

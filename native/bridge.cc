@@ -1142,6 +1142,7 @@ Defer(F) -> Defer<F>;
 // polls the shard.
 struct Batch {
     std::vector<PyObject*> requests, running;
+    uint64_t rounds = 0, ran = 0;  // calls of run(), and the requests they started
     ~Batch() {
         for (auto* request : requests) Py_DECREF(request);
     }
@@ -1153,8 +1154,12 @@ struct Batch {
         }
         requests.clear();
     }
-    void run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
+    bool run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
              size_t limit);
+    // What pump() leaves to Engine._pump (bits).
+    enum Left { queued = 1, unanswered = 2 };
+    int pump(probe::Runtime& runtime, py::handle engine, py::handle handler, py::handle loop,
+              py::handle task_type, py::handle stats, size_t limit);
 };
 
 bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, const std::string& method,
@@ -1188,16 +1193,20 @@ bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, 
 // for a queued one: handler(request, engine, id, shard) is its coroutine, run
 // at once up to its first suspension. The requests past `limit` wait for the
 // next batch, as do those left when an exception that is not an Exception ends
-// the loop as it would there.
-void Batch::run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
+// the loop as it would there. Returns whether every request of the batch is
+// answered: nothing is left to wait for.
+bool Batch::run(py::handle engine, py::handle handler, py::handle loop, py::handle task_type, py::handle stats,
                 size_t limit) {
     running.swap(requests);
+    ++rounds;
+    ran += std::min(running.size(), limit);
     static PyObject* const keywords = PyTuple_Pack(2, PyUnicode_InternFromString("loop"),
                                                    PyUnicode_InternFromString("eager_start"));
     static PyObject* const done_name = PyUnicode_InternFromString("done");
     static PyObject* const started_name = PyUnicode_InternFromString("python_application_started");
     size_t next = 0;
     long started = 0;
+    bool answered = true;
     Defer rest{[&]() noexcept {
         // (None were taken meanwhile: the shard is not polled here.)
         running.erase(running.begin(), running.begin() + static_cast<std::ptrdiff_t>(next));
@@ -1237,6 +1246,7 @@ void Batch::run(py::handle engine, py::handle handler, py::handle loop, py::hand
             ++started;
             // Answered: its coroutine ends without another suspension.
             if (object->slot && object->slot->state == probe::BatchSlot::answered) continue;
+            answered = false;
             auto done = py::reinterpret_steal<py::object>(PyObject_CallMethodNoArgs(task.ptr(), done_name));
             if (!done) throw py::error_already_set();
             if (done.ptr() != Py_True) engine.attr("_register_application")(task, id, shard);
@@ -1250,9 +1260,30 @@ void Batch::run(py::handle engine, py::handle handler, py::handle loop, py::hand
             add_started();
             throw error;
         }
+        answered = false;
         engine.attr("_application_not_started")(id, shard);
     }
     add_started();
+    return answered && next == running.size();
+}
+
+// Engine._pump's rounds: the shard's turn, Python for the requests it handed
+// over, the answers written. Another round costs less than a turn of the loop,
+// which has its own once `limit` requests ran (the Engine then comes back: more
+// may have come with those just answered) or none came, or when the queue holds
+// something, which the Engine takes.
+int Batch::pump(probe::Runtime& runtime, py::handle engine, py::handle handler, py::handle loop,
+                py::handle task_type, py::handle stats, size_t limit) {
+    int left = 0;
+    for (size_t ran = 0; ran < limit;) {
+        if (runtime.turn()) return left | queued;
+        if (requests.empty()) return left;
+        if (!runtime.serving()) return left | queued;
+        ran += requests.size();
+        if (!run(engine, handler, loop, task_type, stats, limit)) left = unanswered;
+        runtime.deliver(false);
+    }
+    return left | unanswered;
 }
 
 } // namespace
@@ -1267,11 +1298,19 @@ PYBIND11_MODULE(_native, m) {
     m.def("inline_streamed", [](uint64_t request_id) {
         if (inline_request && request_id == inline_request) inline_request_streamed = true;
     });
+    m.attr("QUEUED") = int(Batch::queued);
+    m.attr("UNANSWERED") = int(Batch::unanswered);
     py::class_<Batch>(m, "Batch")
         .def(py::init<>())
         .def("__len__", [](const Batch& batch) { return batch.requests.size(); })
+        .def_readonly("rounds", &Batch::rounds)
+        .def_readonly("ran", &Batch::ran)
         .def("refuse", &Batch::refuse)
-        .def("run", &Batch::run);
+        .def("run", &Batch::run)
+        .def("pump", [](Batch& batch, probe::Runtime& runtime, py::handle engine, py::handle handler, py::handle loop,
+                        py::handle task_type, py::handle stats, size_t limit) {
+            return batch.pump(runtime, engine, handler, loop, task_type, stats, limit);
+        });
     py::class_<probe::ServerConfig>(m, "ServerConfig")
         .def(py::init<>())
         .def_readwrite("http_port", &probe::ServerConfig::http_port)
@@ -1654,7 +1693,8 @@ PYBIND11_MODULE(_native, m) {
         // The shard's work runs on this thread, holding the GIL: it touches no
         // Python object.
         .def("poll", &probe::Runtime::poll)
-        // Same-thread mode: the batch's connections go on with the next poll().
+        .def("turn", &probe::Runtime::turn)
+        // Same-thread mode: the batch's connections go on.
         .def("deliver", &probe::Runtime::deliver)
         .def("serving", &probe::Runtime::serving)
         .def("reactor_fd", &probe::Runtime::reactor_fd);

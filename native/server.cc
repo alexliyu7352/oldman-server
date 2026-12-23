@@ -2264,11 +2264,11 @@ public:
 public:
     // Resumes the connections of a batch Python has run: called by a handler
     // of the io_context, not by a coroutine.
-    void deliver() {
+    void deliver(bool unanswered) {
         delivering.swap(batch);
         // Those taken since Python ran the batch wait for the next one.
-        std::erase_if(delivering, [this](BatchSlot* slot) {
-            if (slot->state != BatchSlot::taken) return false;
+        std::erase_if(delivering, [this, unanswered](BatchSlot* slot) {
+            if (slot->state != BatchSlot::taken && (unanswered || slot->state != BatchSlot::running)) return false;
             batch.push_back(slot);
             return true;
         });
@@ -2462,7 +2462,7 @@ public:
         if (!batch.empty()) {
             for (auto* slot : batch)
                 if (slot->state == BatchSlot::taken) slot->state = BatchSlot::refused;
-            asio::post(io, [this] { deliver(); });
+            asio::post(io, [this] { deliver(true); });
         }
         for (auto& [id, waiter] : waiters) {
             if (!waiter.replied) {
@@ -2632,10 +2632,10 @@ void NetworkServer::resolve_batch(std::vector<RequestDecision> decisions) {
     }
 }
 bool NetworkServer::running() const { return p->shared.running; }
-void NetworkServer::deliver() {
+void NetworkServer::deliver(bool unanswered) {
     if (!p->shared.running) return;  // stop() resumes them
-    asio::post(*p->contexts.front(), [impl = p] {
-        if (auto& service = impl->services.front()) service->deliver();
+    asio::post(*p->contexts.front(), [impl = p, unanswered] {
+        if (auto& service = impl->services.front()) service->deliver(unanswered);
     });
 }
 ServerSnapshot NetworkServer::snapshot() const {

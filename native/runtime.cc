@@ -41,6 +41,20 @@ struct Expose {
 struct ReactorMember {
     friend auto member(ReactorMember);
 };
+// The scheduler's queue of ready handlers and its marker in it for "ask the
+// reactor" (ReactorAside).
+struct QueueMember {
+    friend auto member(QueueMember);
+};
+struct MarkerMember {
+    friend auto member(MarkerMember);
+};
+struct MutexMember {
+    friend auto member(MutexMember);
+};
+template struct Expose<&asio::detail::scheduler::op_queue_, QueueMember>;
+template struct Expose<&asio::detail::scheduler::task_operation_, MarkerMember>;
+template struct Expose<&asio::detail::scheduler::mutex_, MutexMember>;
 #ifdef OLDMAN_NATIVE_URING
 template struct Expose<&asio::detail::io_uring_service::rings_, ReactorMember>;
 int reactor_descriptor_of(asio::io_context& context) {
@@ -69,6 +83,50 @@ std::unique_ptr<asio::io_context> make_context() {
     return std::make_unique<asio::io_context>(asio::config_from_string(
         "scheduler.concurrency_hint=1\nreactor.io_uring_ring_size=1024\nreactor.reset_edge_on_partial_read=1"));
 }
+// Same-thread mode: while this lives, the context's poll() runs the ready
+// handlers only, and its reactor is asked by ask(). (Asio's own poll() asks the
+// reactor before the handlers posted since the last time, and again after
+// every round of handlers until it reports nothing: three system calls for a
+// request that arrives alone, where one does. Asking io_uring is a look at
+// memory it shares with the kernel: that build leaves it to poll().)
+class ReactorAside {
+    asio::io_context& context_;
+    asio::detail::scheduler& scheduler_ = asio::use_service<asio::detail::scheduler>(context_);
+    decltype(auto) queue() { return (scheduler_.*member(QueueMember{})); }
+    auto lock() { return std::unique_lock(scheduler_.*member(MutexMember{})); }
+    bool aside_;
+public:
+    explicit ReactorAside(asio::io_context& context) : context_(context) {
+#ifdef OLDMAN_NATIVE_URING
+        aside_ = false;
+#else
+        auto held = lock();
+        // Where poll() leaves it; elsewhere (after another kind of run) this
+        // turn is poll()'s.
+        aside_ = queue().front() == &(scheduler_.*member(MarkerMember{}));
+        if (aside_) queue().pop();
+#endif
+    }
+    ~ReactorAside() {
+        if (!aside_) return;
+        auto held = lock();
+        queue().push(&(scheduler_.*member(MarkerMember{})));
+    }
+    ReactorAside(const ReactorAside&) = delete;
+    ReactorAside& operator=(const ReactorAside&) = delete;
+    std::size_t handlers() { return context_.poll(); }
+    std::size_t ask() {
+#ifndef OLDMAN_NATIVE_URING
+        asio::detail::op_queue<asio::detail::scheduler::operation> ready;
+        if (aside_) asio::use_service<asio::detail::epoll_reactor>(context_).run(0, ready);
+        if (!ready.empty()) {
+            scheduler_.post_deferred_completions(ready);
+            return context_.poll();
+        }
+#endif
+        return 0;
+    }
+};
 // Signals go to Python's main thread: the runtime's threads take none.
 void block_signals() {
     sigset_t all;
@@ -412,7 +470,8 @@ public:
     void join() override;
     void close_fd() override;
     std::size_t poll() override;
-    void deliver() override;
+    bool turn() override;
+    void deliver(bool unanswered) override;
     bool serving() const override;
     int reactor_fd() const override;
 };
@@ -574,9 +633,23 @@ std::size_t AsioRuntime::poll() {
     if (!p->same_thread) throw std::logic_error("poll() is the same-thread mode's");
     return p->pollable.load(std::memory_order_acquire) ? p->contexts.front()->poll() : 0;
 }
-void AsioRuntime::deliver() {
+bool AsioRuntime::turn() {
+    if (!p->same_thread) throw std::logic_error("turn() is the same-thread mode's");
+    if (p->pollable.load(std::memory_order_acquire)) {
+        ReactorAside reactor(*p->contexts.front());
+        reactor.handlers();
+        reactor.ask();
+    }
     std::lock_guard lock(p->mutex);
-    if (p->server) p->server->deliver();
+    return p->server && p->server->has_events();
+}
+void AsioRuntime::deliver(bool unanswered) {
+    {
+        std::lock_guard lock(p->mutex);
+        if (!p->server) return;
+        p->server->deliver(unanswered);
+    }
+    if (p->pollable.load(std::memory_order_acquire)) ReactorAside(*p->contexts.front()).handlers();
 }
 bool AsioRuntime::serving() const {
     std::lock_guard lock(p->mutex);

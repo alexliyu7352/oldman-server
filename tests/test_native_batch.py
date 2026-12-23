@@ -11,7 +11,7 @@ import pytest
 import uvloop
 
 from oldman_server import OldmanServer
-from oldman_server.native import engine as api, native_cache
+from oldman_server.native import _native, engine as api, native_cache
 from oldman_server.native.host import serve
 from oldman_server.response import empty, json, raw, text
 from test_http import free_port
@@ -28,9 +28,14 @@ class Batches:
     def __len__(self):
         return len(self.batch)
 
+    def pump(self, native, *args):
+        # The native rounds (Batch.pump) left to the Engine's own code.
+        native.turn()
+        return _native.QUEUED
+
     def run(self, *args):
         self.runs.append(len(self.batch))
-        self.batch.run(*args)
+        return self.batch.run(*args)
 
     def refuse(self):
         self.refused += len(self.batch)
@@ -71,8 +76,27 @@ class Peer:
         return bool(data)
 
 
+@pytest.fixture(params=["native", "engine"], autouse=True)
+def rounds(request, monkeypatch):
+    """Whose rounds run the batches: the native ones, or the Engine's."""
+    monkeypatch.setattr("test_native_batch.WATCHED", request.param == "engine")
+
+
+WATCHED = False
+
+
+def ran(engine, sizes, requests=None):
+    """Whether the batches had these sizes when they ran, and how many requests
+    were started if not all."""
+    batch = engine._batch
+    if WATCHED:
+        assert batch.runs == sizes
+        batch = batch.batch
+    return (batch.rounds, batch.ran) == (len(sizes), sum(sizes) if requests is None else requests)
+
+
 def make_app(name="native_batch"):
-    app = OldmanServer(name, configure_logging=False)
+    app = OldmanServer(f"{name}_{'engine' if WATCHED else 'native'}", configure_logging=False)
     app.config.ACCESS_LOG = False
     app.ctx.seen, app.ctx.release = [], asyncio.Event()
 
@@ -100,7 +124,8 @@ async def serving(app, peers, *, backlog=64, **server):
         async with asyncio.timeout(5):
             while engine.server_stats()["connections_open"] < peers:
                 await asyncio.sleep(.001)
-        engine._batch = Batches(engine._batch)
+        if WATCHED:
+            engine._batch = Batches(engine._batch)
         try:
             yield engine, connections
         finally:
@@ -127,7 +152,7 @@ def test_requests_of_one_poll_run_together():
             for i, peer in enumerate(peers):
                 peer.send(f"/now/{i}")
             assert await bodies(peers) == [(200, b"0"), (200, b"1"), (200, b"2")]
-            assert engine._batch.runs == [3] and sorted(app.ctx.seen) == ["0", "1", "2"]
+            assert ran(engine, [3]) and sorted(app.ctx.seen) == ["0", "1", "2"]
             stats = engine.server_stats()
             assert stats["decision_return_items"] == before  # answered without the queue
             assert stats["python_application_started"] == stats["python_application_finished"] == 3
@@ -144,7 +169,7 @@ def test_a_long_batch_leaves_the_loop_its_turns():
             for i, peer in enumerate(peers):
                 peer.send(f"/now/{i}")
             assert await bodies(peers) == [(200, str(i).encode()) for i in range(5)]
-            assert engine._batch.runs == [5, 3, 1]
+            assert ran(engine, [5, 3, 1], 5)
     run(scenario)
 
 
@@ -159,7 +184,7 @@ def test_the_limits_hold_within_a_batch(limit):
                 for i, peer in enumerate(peers):
                     peer.send(f"/now/{i}")
                 assert sorted(status for status, _ in await bodies(peers)) == [200, 503]
-            assert engine._batch.runs == [1, 1]
+            assert ran(engine, [1, 1])
             # A request that waits for its answer holds its place as well.
             peers[0].send("/later/held")
             while app.ctx.seen[-1] != "held":
@@ -200,9 +225,33 @@ def test_pipelined_requests_and_handlers_that_suspend_keep_their_order():
             peers[0].send("/now/a", "/later/b", "/now/c")
             peers[1].send("/now/d", "/now/e")
             assert await bodies(peers[1:] * 2) == [(200, b"d"), (200, b"e")]
-            assert app.ctx.seen == ["a", "d", "b", "e"] and engine._batch.runs == [2, 2]
+            assert app.ctx.seen == ["a", "d", "b", "e"] and ran(engine, [2, 2])
             app.ctx.release.set()
             assert await bodies(peers[:1] * 3) == [(200, b"a"), (200, b"b"), (200, b"c")]
+    run(scenario)
+
+
+@pytest.mark.parametrize("backlog", [1, 2, 3, 64])
+def test_what_follows_on_a_connection_is_served_whatever_the_limit(backlog):
+    # The next request of a connection is read as the answer before it is
+    # written: nothing else tells the loop of it.
+    async def scenario():
+        app = make_app(f"native_batch_{backlog}")
+
+        @app.post("/body")
+        async def body(request):  # through the queue: its body comes later
+            return raw(request.body)
+
+        async with serving(app, 2, backlog=backlog) as (engine, peers):
+            for peer in peers:
+                peer.send(*(f"/now/{i}" for i in range(7)))
+            for i in range(7):
+                assert await bodies(peers) == [(200, str(i).encode())] * 2
+            peers[0].sock.sendall(GET.format("/now/a").encode() +
+                                  b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab")
+            assert await bodies(peers[:1]) == [(200, b"a")]
+            peers[0].sock.sendall(b"cd" + GET.format("/now/b").encode())
+            assert await bodies(peers[:1] * 2) == [(200, b"abcd"), (200, b"b")]
     run(scenario)
 
 
@@ -248,7 +297,7 @@ def test_every_kind_of_answer():
             assert others[2][0::2] == (200, b"abcd")
             assert others[3][0] == 500
             assert others[4][0::2] == (200, b"last")
-            assert engine._batch.runs == [6]
+            assert ran(engine, [6])
             # Of these only the large, the streamed ones took the queue: the
             # answers with headers of their own do not.
             before = engine.server_stats()["decision_return_items"]
@@ -329,7 +378,7 @@ def test_a_stop_with_requests_in_a_batch(when):
             await asyncio.wait_for(closing[0], 5)
             assert not engine._application_tasks
             if when == "during":
-                assert engine._batch.runs == [3]
+                assert ran(engine, [3])
                 assert replies[2][0::2] == (200, b"y")
             # Refused, or the connection had closed already.
             assert all(reply is None or reply[0] == 503 for reply in replies[:2]), replies
@@ -375,6 +424,6 @@ def test_a_loop_s_task_factory_makes_the_tasks():
                 assert await bodies(peers) == [(200, b"0"), (200, b"1")]
             finally:
                 loop.set_task_factory(None)
-            assert engine._batch.runs == [2] and len(made) >= 2
+            assert ran(engine, [2]) and len(made) >= 2
             assert not engine._application_tasks
     run(scenario)

@@ -299,7 +299,7 @@ public:
     std::vector<RequestEvent> drain(size_t count);
     void resolve_batch(std::vector<RequestDecision> decisions);
     // Resumes the connections of the batch Python has run (BatchSlot).
-    void deliver();
+    void deliver(bool unanswered);
     bool has_events() const;
     bool running() const;
     ServerSnapshot snapshot() const;
