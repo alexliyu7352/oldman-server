@@ -107,12 +107,6 @@ class Node:
         return src + delayed, final
 
     def to_src(self) -> t.Tuple[t.List[Line], t.List[Line], t.List[Line]]:
-        siblings = self.parent.children if self.parent else {}
-        first_sibling: t.Optional[Node] = None
-
-        if not self.first:
-            first_sibling = next(iter(siblings.values()))
-
         self.base_indent = (
             bool(self.level >= 1 or self.first) + self.parent.base_indent
             if self.parent
@@ -161,14 +155,6 @@ class Node:
             indent += 1
 
         else:
-            if (
-                not self.equality_check
-                and self.groups
-                and not self.first
-                and first_sibling
-            ):
-                self.equality_check = first_sibling.equality_check
-
             # Maybe try and sneak an equality check in?
             if_stmt = "if"
             len_check = (

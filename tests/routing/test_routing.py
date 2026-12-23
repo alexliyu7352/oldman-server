@@ -523,3 +523,27 @@ def test_identical_path_routes_with_different_methods_similar_urls(uri):
     _, handler, params = router.get(f"/constant/{uri}/tracker/events", "POST")
     assert params == {"foo": f"{uri}"}
     assert handler() == "handler3"
+
+
+def test_a_shorter_route_does_not_take_a_longer_path():
+    # Two literals after a parameter: the first ends there, the second goes on.
+    router = Router()
+    for path in ("/<a:str>/x", "/<a:str>/y", "/<a:str>/y/z", "/<a:str>/<b:str>/end"):
+        router.add(path, lambda: ..., methods=["GET"], name=path)
+    router.finalize()
+
+    assert router.get("/1/y", "GET")[0].name == "/<a:str>/y"
+    assert router.get("/1/y/z", "GET")[0].name == "/<a:str>/y/z"
+    assert router.get("/1/y/end", "GET")[0].name == "/<a:str>/<b:str>/end"
+    with pytest.raises(NotFound):
+        router.get("/1/y/other", "GET")
+
+
+def test_strict_root_with_another_slash_is_not_found():
+    router = Router()
+    router.add("/", lambda: ..., methods=["GET"], strict=True)
+    router.finalize()
+
+    assert router.get("/", "GET")
+    with pytest.raises(NotFound):
+        router.get("//", "GET")

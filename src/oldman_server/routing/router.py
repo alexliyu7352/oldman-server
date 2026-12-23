@@ -142,7 +142,7 @@ class BaseRouter(ABC):
 
         # Double check that if we made a match it is not a false positive
         # because of strict_slashes
-        if route.strict and orig and orig[-1] != route.path[-1]:
+        if route.strict and orig and orig[-1:] != route.path[-1:]:
             raise self.exception("Path not found", path=path)
 
         if method not in route.methods:
