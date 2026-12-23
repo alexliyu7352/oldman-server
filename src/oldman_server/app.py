@@ -67,7 +67,7 @@ from oldman_server.log import LOGGING_CONFIG_DEFAULTS, error_logger, logger
 from oldman_server.logging.deprecation import deprecation
 from oldman_server.middleware import Middleware, MiddlewareLocation
 from oldman_server.mixins.listeners import ListenerEvent
-from oldman_server.mixins.startup import StartupMixin
+from oldman_server.mixins.startup import StartupMixin, cancel_once
 from oldman_server.mixins.static import StaticHandleMixin
 from oldman_server.models.futures import (
     FutureException,
@@ -2029,7 +2029,7 @@ class OldmanServer(
         """
         for task in self.tasks:
             if task.get_name() != "RunServer":
-                task.cancel()
+                cancel_once(task)
 
         if timeout is None:
             timeout = self.config.GRACEFUL_SHUTDOWN_TIMEOUT

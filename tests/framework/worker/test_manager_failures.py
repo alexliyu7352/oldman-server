@@ -469,6 +469,63 @@ def test_a_single_process_start_that_does_not_await(tmp_path, signals):
     assert process.returncode == 0, text
 
 
+def stop_single(directory: Path, body: str, marker: bytes | None = b"up") -> tuple[int, str]:
+    """The exit code and output of a process that serves alone, stopped once it
+    has printed `marker` (None: it ends by itself)."""
+    process = single_process(directory, body)
+    output = b""
+    try:
+        if marker:
+            output = read_until(process, marker)
+            os.kill(process.pid, signal.SIGTERM)
+        text = output.decode(errors="replace") + finish(process, timeout=10)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    return process.returncode, text
+
+
+def test_a_stop_during_the_stop_ends_nothing_early(tmp_path):
+    # Each app.stop() ends the run of the loop it comes in: after three a step
+    # was left halfway, and while a connection drained, one was an error.
+    code, text = stop_single(tmp_path, """
+        import socket
+
+        @app.get("/slow")
+        async def slow(request):
+            await asyncio.sleep(1)
+            return text("answered")
+
+        async def ask(app):
+            loop = asyncio.get_running_loop()
+            with socket.socket() as client:
+                client.setblocking(False)
+                await loop.sock_connect(client, ("127.0.0.1", app.state.server_info[0].settings["port"]))
+                await loop.sock_sendall(client, b"GET /slow HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n")
+                loop.call_later(0.2, lambda: print("up", flush=True))
+                answer = b""
+                while data := await loop.sock_recv(client, 4096):
+                    answer += data
+            print(answer.decode().splitlines()[-1], flush=True)
+
+        @app.after_server_start
+        async def begin(app):
+            app.ctx.client = asyncio.create_task(ask(app))
+
+        @app.before_server_stop
+        async def again(app):
+            for _ in range(5):
+                app.stop(terminate=False)
+                await asyncio.sleep(0.01)
+            print("listener ended", flush=True)
+            for turn in range(5):  # while the request is still being answered
+                asyncio.get_running_loop().call_later(0.1 + turn / 100, app.stop, False)
+        """)
+    order = [text.find(mark) for mark in ("up", "listener ended", "answered", "stopped")]
+    assert -1 not in order and order == sorted(order), text
+    assert "Traceback" not in text and code == 0, text
+
+
 def test_workers_end_when_the_main_process_is_killed(tmp_path):
     process = start(
         tmp_path,

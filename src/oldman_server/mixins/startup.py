@@ -7,6 +7,7 @@ from asyncio import (
     AbstractEventLoop,
     CancelledError,
     Protocol,
+    Task,
     all_tasks,
     get_event_loop,
     get_running_loop,
@@ -30,6 +31,7 @@ import threading
 
 from socket import SHUT_RDWR, socket
 from time import sleep
+from weakref import WeakSet
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -85,6 +87,18 @@ if TYPE_CHECKING:
 # (ACCESS_LOG: access_log, on in debug mode unless given; AUTO_RELOAD;
 # NOISY_EXCEPTIONS). The test clients restore them after a run they make.
 RUN_CONFIG_KEYS = ("ACCESS_LOG", "AUTO_RELOAD", "NOISY_EXCEPTIONS")
+
+# The tasks that a stop has cancelled (cancel_once).
+_cancelled: WeakSet[Task] = WeakSet()
+
+
+def cancel_once(task: Task) -> None:
+    """Cancel a task because the app stops, unless a stop has already: another
+    cancellation would interrupt its cleanup. (Task.cancelling() does not tell:
+    it counts one that the task took earlier, and went on after, as well.)"""
+    if task not in _cancelled:
+        _cancelled.add(task)
+        task.cancel()
 
 
 def _main_process_stop(app: OldmanServer) -> list:
@@ -606,7 +620,7 @@ class StartupMixin(metaclass=AppMeta):
             for task in all_tasks():
                 with suppress(AttributeError):
                     if task.get_name() == "RunServer":
-                        task.cancel()
+                        cancel_once(task)
             get_event_loop().stop()
 
         if unregister:

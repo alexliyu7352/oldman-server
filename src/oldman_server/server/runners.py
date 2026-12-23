@@ -250,30 +250,20 @@ def _stop_with_parent(stop: _Stop) -> None:
 
 
 def _run_shutdown_coro(loop, coro):
-    """Run a lifecycle coroutine to its end, on a loop that may have a stop
-    pending.
-
-    loop.stop() called while the loop is not running (a second app.stop(),
-    a signal during select) ends the next run after one iteration, before
-    the coroutine is done; uvloop reports that as a RuntimeError. The same
-    task then runs on: the coroutine is never started a second time, so its
-    own errors, RuntimeError included, propagate.
+    """Run a coroutine of the stop to its end, however often the loop is
+    stopped meanwhile: app.stop() again, from a listener or from a task as it
+    ends, ends only that run of the loop, with a RuntimeError. The same task
+    then runs on in the next: the coroutine is never started a second time, so
+    its own errors, RuntimeError included, propagate.
     """
-    # Clear asyncio's stopped state if accessible
-    if hasattr(loop, "_stopping"):
-        loop._stopping = False
     task = loop.create_task(coro())
-    for _ in range(3):
+    while True:
         try:
-            loop.run_until_complete(task)
-            return
+            return loop.run_until_complete(task)
         except (RuntimeError, KeyboardInterrupt):
-            # KeyboardInterrupt: signal arrived during select (asyncio).
-            if task.done():
+            # KeyboardInterrupt: a signal during select (asyncio's loop).
+            if task.done() or loop.is_closed():
                 raise
-            if hasattr(loop, "_stopping"):
-                loop._stopping = False
-    # The loop is unusable: leave the task.
 
 
 def _run_starting(loop, coro, stop):
@@ -719,7 +709,7 @@ def _serve_http_1(
         graceful = app.config.GRACEFUL_SHUTDOWN_TIMEOUT
         start_shutdown: float = 0
         while connections and (start_shutdown < graceful):
-            loop.run_until_complete(asyncio.sleep(0.1))
+            _run_shutdown_coro(loop, partial(asyncio.sleep, 0.1))
             start_shutdown = start_shutdown + 0.1
 
         app.shutdown_tasks(graceful - start_shutdown)
@@ -734,7 +724,7 @@ def _serve_http_1(
         # asyncio's own loop (Windows; USE_UVLOOP=False) waits here, since
         # Python 3.12, for every connection to close too, idle keep-alive ones
         # included (uvloop does not): so only once they are closed.
-        loop.run_until_complete(http_server.wait_closed())
+        _run_shutdown_coro(loop, http_server.wait_closed)
 
         try:
             app.set_serving(False)
