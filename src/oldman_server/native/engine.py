@@ -634,7 +634,7 @@ class Engine:
                                 if kind & 0xff == STREAM_START else (request_id, shard, 0, body, (), kind))
         stream.unacked += len(body)
         if kind == STREAM_END:
-            del self._application_streams[request_id]
+            self._close_stream(request_id)  # another task may wait below
             return
         while stream.unacked > STREAM_WINDOW:
             stream.waiter = self._loop.create_future()
