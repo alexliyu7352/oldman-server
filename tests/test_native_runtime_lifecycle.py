@@ -1,11 +1,14 @@
 """The native runtime's own lifecycle, used directly (the Engine interface):
 each case runs in a process of its own, as a process starts one runtime."""
+import os
 import subprocess
 import sys
 import textwrap
 from pathlib import Path
 
 import pytest
+
+from test_http import free_port
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -27,10 +30,11 @@ START = textwrap.dedent('''
 ''')
 
 
-def run(script, *args, timeout=30):
+def run(script, *args, timeout=30, **environment):
     try:
         done = subprocess.run([sys.executable, "-W", "ignore", "-c", START + textwrap.dedent(script),
-                               *args], cwd=ROOT, capture_output=True, text=True, timeout=timeout)
+                               *args], cwd=ROOT, capture_output=True, text=True, timeout=timeout,
+                              env={**os.environ, **environment})
     except subprocess.TimeoutExpired as expired:
         pytest.fail(f"hung: {expired.stdout!r} {expired.stderr!r}")
     assert done.returncode == 0, done.stderr
@@ -208,3 +212,34 @@ def test_a_same_thread_runtime_takes_one_cpu():
         run_same_thread('''
             n.Runtime(cpus[-2:], n.ServerConfig(), "epoll", True)
         ''')
+
+
+@pytest.mark.parametrize("same_thread", ["", "same thread"])
+@pytest.mark.parametrize("backend", ["epoll", "io_uring"])
+def test_a_deadline_tick_that_is_due_as_the_server_stops(same_thread, backend):
+    # The tick was queued already, which cancelling its timer does not undo:
+    # it ran after the shard's state was freed (filled with rubbish here).
+    out = run('''
+        import asyncio, uvloop
+        from oldman_server.native.engine import Config, Engine, ServerConfig
+
+        async def cycle(number):
+            server = ServerConfig(http_port=int(sys.argv[3]), application_dispatch_all=True, keep_alive_timeout_ms=60000)
+            engine = await Engine.open(Config(shard_cpus=(cpus[-1],), same_thread=bool(sys.argv[1]), server=server,
+                                              reactor_backend=sys.argv[2]),
+                                       application_handler=lambda request: (200, b"ok", ()), persistent=True)
+            for _ in range(3):
+                reader, writer = await asyncio.open_connection("127.0.0.1", server.http_port)
+                writer.write(b"GET / HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
+                await reader.readuntil(b"ok")
+            await asyncio.sleep(number % 10 / 1000)
+            await engine.aclose()
+
+        async def main():
+            for number in range(500):
+                await cycle(number)
+                print(number, flush=True)
+        uvloop.run(main())
+        print("done")
+    ''', same_thread, backend, str(free_port()), MALLOC_PERTURB_="165")
+    assert "done" in out

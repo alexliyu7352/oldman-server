@@ -211,9 +211,10 @@ private:
     }
     void schedule() {
         ticker_.expires_after(std::chrono::milliseconds(slot_ms));
-        // Destroying the wheel cancels this: an aborted wait touches nothing.
-        ticker_.async_wait([this](asio::error_code ec) {
-            if (ec) return;
+        // Destroying the wheel cancels this, or finds it completed already and
+        // about to run: then it sees the wheel gone.
+        ticker_.async_wait([this, alive = std::weak_ptr(alive_)](asio::error_code ec) {
+            if (ec || alive.expired()) return;
             const auto now = monotonic_ms();
             if (now >= visited_ms_ + slot_ms * slots) {  // the thread was held up a whole turn
                 for (auto& head : heads_) collect(head, now);
@@ -234,6 +235,7 @@ private:
         });
     }
     asio::steady_timer ticker_;
+    std::shared_ptr<char> alive_ = std::make_shared<char>();
     std::array<WheelEntry, slots> heads_;
     WheelEntry due_;
     size_t count_ = 0;
