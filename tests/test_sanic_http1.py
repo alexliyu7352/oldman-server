@@ -2,6 +2,7 @@
 import asyncio
 import dataclasses
 import os
+import time
 from http import HTTPStatus
 from pathlib import Path
 
@@ -322,6 +323,37 @@ def test_keep_alive_idle_and_request_deadlines():
     *_, progressed = run("http1_deadlines", idle, slow_head, slow_body, progressing_body,
                          keep_alive_timeout_ms=200, request_timeout_ms=300, decision_timeout_ms=400)
     assert progressed == (200, b"x" * 12)
+
+
+def test_the_time_of_a_pipelined_request_starts_with_its_turn():
+    # Its first part comes while the request before it is handled, for longer
+    # than a request may take to arrive.
+    def app_factory(name):
+        app = make_app(name)
+
+        @app.get("/slow")
+        async def slow(request):
+            await asyncio.sleep(0.6)
+            return text("slow")
+        return app
+
+    async def completed_later(reader, writer):
+        writer.write(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\nGET /small HT")
+        first = await read_response(reader)
+        await asyncio.sleep(0.1)
+        writer.write(b"TP/1.1\r\nHost: x\r\n\r\n")
+        return first[2], (await read_response(reader))[0]
+
+    async def never_completed(reader, writer):
+        began = time.monotonic()
+        writer.write(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\nGET /small HT")
+        first, second = await read_response(reader), await read_response(reader)
+        return first[2], second[0], 0.8 < time.monotonic() - began < 1.5
+
+    completed, unfinished = run("http1_pipelined", completed_later, never_completed,
+                                app_factory=app_factory, request_timeout_ms=300)
+    assert completed == (b"slow", 200)
+    assert unfinished == (b"slow", 408, True)
 
 
 def test_sanic_timeouts_map_to_the_host():

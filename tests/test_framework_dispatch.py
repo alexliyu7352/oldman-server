@@ -166,6 +166,31 @@ async def test_dispatch_all_hands_complete_bodies_that_arrive_after_the_head():
 
 
 @pytest.mark.asyncio
+async def test_dispatch_all_times_a_pipelined_body_from_its_turn():
+    # Its head and a part of its body come while the request before it is
+    # handled, for longer than a request may take to arrive.
+    async def handler(req):
+        if req.target == b"/slow":
+            await asyncio.sleep(.4)
+        return 200, req.body or b"slow", ()
+    cfg = config(application_dispatch_all=True, request_timeout_ms=200)
+    engine = await api.Engine.open(cfg, application_handler=handler)
+    try:
+        reader, writer = await asyncio.open_connection("127.0.0.1", cfg.server.http_port)
+        writer.write(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n"
+                     b"POST /echo HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\nab")
+        async with asyncio.timeout(5):
+            await reader.readuntil(b"slow")
+            await asyncio.sleep(.05)
+            writer.write(b"cd")
+            assert (await reader.readuntil(b"abcd")).startswith(b"HTTP/1.1 200 ")
+        writer.close()
+    finally:
+        await engine.aclose()
+    assert_released(engine)
+
+
+@pytest.mark.asyncio
 async def test_a_graceful_stop_answers_a_connection_still_queued():
     # A connection made, and its request sent, just before a graceful stop:
     # the stop takes it from the listener's queue and answers the request

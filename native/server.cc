@@ -1256,7 +1256,7 @@ public:
         // Keep-alive idle and request-receive deadlines: the timer shuts the input
         // down, which ends the pending read; `expired` says which deadline it was.
         enum class Wait { none, idle, request, response } expired = Wait::none, waiting = Wait::none;
-        uint64_t request_started = 0;
+        uint64_t request_started = 0;  // 0: no time runs for one yet
         WheelEntry deadline;
         deadline.fire = [&] {
             expired = waiting;
@@ -1287,6 +1287,9 @@ public:
             const auto timeout = body ? config.decision_timeout_ms
                                  : idle ? config.keep_alive_timeout_ms : config.request_timeout_ms;
             if (timeout) {
+                // (A part of a request that came with the one before it: its
+                // time starts here, once that one has been answered.)
+                if (!idle && !body && !request_started) request_started = monotonic_ms();
                 if (idle || body) wheel.arm(deadline, timeout);
                 else wheel.arm_at(deadline, request_started + timeout);
             }
@@ -1440,7 +1443,7 @@ public:
                     complete = available == length;
                 }
                 consumed = start;
-                request_started = monotonic_ms();  // for a pipelined successor
+                request_started = 0;
                 if (complete && body.empty()) {
                     // A CORS preflight, answered here when only the default
                     // policy applies (no route has its own): from an allowed
@@ -1484,7 +1487,7 @@ public:
                 if (complete && shared.config.batch_take && admissible(request_bytes(body.size()))) {
                     // Same-thread mode: the request waits here for Python's
                     // batch. (One that is not admissible is refused below.)
-                    Asked asked{(++next_id << 16) | shard, request_started};
+                    Asked asked{(++next_id << 16) | shard, monotonic_ms()};
                     if (shared.config.response_cache && method == "GET" && body.empty() && !credentialed(input))
                         asked.cache_key = cache_key(input);
                     auto& slot = connection.slot;
