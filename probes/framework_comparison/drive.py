@@ -3,10 +3,12 @@ apps and environments setup.sh makes) beside oldman-server, in two groups: bare
 callables on a server, and frameworks with routing. Server: 4 CPUs (taskset), 4 workers or processes
 each (PYTHON_CPU_COUNT=4 where the app sizes itself by cpu_count); wrk on 3
 other CPUs, as probes/wrk_comparison. --server-cpus 2 gives every service 2 CPUs
-and 2 workers, so that the server, not wrk, is the bottleneck for the
-fastest ones.
+and 2 workers. Three CPUs of wrk top out near 315k RPS, which the fastest
+services reach on 4 CPUs: --wide-client gives it all of the other cores.
 
-  drive.py OUT [--services a,b] [--routes root,user,post] [--connections 64,256] [--rounds 2]
+  drive.py OUT [--services a,b] [--routes root,user,post,users] [--connections 64,256] [--rounds 2]
+
+The route `users` asks for a different user every time, up to a million of them.
 
 Each window: the three routes' responses checked once, warm-up, wrk; RPS,
 non-2xx, socket errors, the service tree's own CPU per request, other processes'
@@ -71,7 +73,8 @@ SERVICES = {
 # Services with a /loop route, checked to run on uvloop: ours.
 LOOP_ROUTE = {"oldman-server-bare", "oldman-server"}
 ROUTES = {"root": ("GET", "/", b""), "user": ("GET", "/user/0", b"0"), "post": ("POST", "/user", b"")}
-POST_LUA = HERE / "post.lua"
+MORE_ROUTES = {"users": ("GET", "/user/417", b"417")}  # not on the site
+SCRIPTS = {"post": HERE / "post.lua", "users": HERE / "users.lua"}
 
 
 def request(method, path):
@@ -108,7 +111,7 @@ def start(name, layout):
     try:
         for _ in range(300):
             try:
-                for route, (method, path, body) in ROUTES.items():
+                for route, (method, path, body) in {**ROUTES, **MORE_ROUTES}.items():
                     status, got = request(method, path)
                     if not 200 <= status < 300 or got != body:  # litestar answers POST with 201
                         raise RuntimeError(f"{name} {method} {path}: {status} {got[:80]!r}")
@@ -144,10 +147,10 @@ def stop(process):
 
 
 def window(name, layout, route, connections, warmup, seconds):
-    method, path, _ = ROUTES[route]
+    _, path, _ = {**ROUTES, **MORE_ROUTES}[route]
     process = start(name, layout)
     try:
-        script = ["-s", str(POST_LUA)] if method == "POST" else []
+        script = ["-s", str(SCRIPTS[route])] if route in SCRIPTS else []
         run = lambda s: wrk_with(script, path, connections, s, layout["client"])
         run(warmup)
         server_cpus, client_cpus = set(layout["server"]), set(layout["client"])
@@ -196,12 +199,14 @@ def main():
     parser.add_argument("--quiet-limit", type=int, default=1800, help="longest wait for a quiet machine (s)")
     parser.add_argument("--server-cpus", type=int, default=4, choices=(1, 2, 3, 4),
                         help="the server's CPUs and each service's workers")
+    parser.add_argument("--wide-client", action="store_true",
+                        help="wrk on every CPU of the four other cores, not on three")
     parser.add_argument("--check", action="store_true", help="start each service and check its routes only")
     args = parser.parse_args()
     services = args.services.split(",")
     if not set(services) <= SERVICES.keys():
         raise SystemExit(f"services: {', '.join(SERVICES)}")
-    layout, _ = layout_for(describe_cpu(), 4)
+    layout, _ = layout_for(describe_cpu(), 4, args.wide_client)
     layout = {**layout, "server": layout["server"][:args.server_cpus]}
     os.sched_setaffinity(0, set(layout["controller"]))
     if args.check:

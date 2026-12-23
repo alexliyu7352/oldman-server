@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from probes.application_lifecycle.inputs import runtime_fingerprint
 from probes.sanic_boundary.application import EXPECTED, INPUT, concurrency
 from probes.sanic_spike.run import free_port
-from scripts.cpu_budget import (describe_cpu, cpu_topology, require_budget,
+from scripts.cpu_budget import (_cpus, describe_cpu, cpu_topology, require_budget,
                                 cpu_snapshot, require_unthrottled)
 from run_comparison import native_libraries, stop_process
 from run_http_benchmarks import read_line, read_json, send
@@ -108,18 +108,24 @@ def cpu_layout(available, topology):
             "unused": next(cpu for cpu in cpus if cpu not in active), "controller": active[7]}
 
 
-def layout_for(budget, server_cores=3):
+def layout_for(budget, server_cores=3, wide_client=False):
     """Server, client (three) and controller CPUs, one per physical core:
     the server takes the first server_cores (3, or 4 for the multi-worker
-    comparison), the client the next three, the controller the eighth."""
+    comparison), the client the next three, the controller the eighth.
+    wide_client: the client takes every CPU, hyper-threads too, of the cores
+    after the server's, for services that three CPUs of client cannot fill; the
+    controller, idle while the client runs, shares the last."""
     require_budget(budget, 8)
     if server_cores not in (3, 4):
         raise ValueError("eight physical cores fit three or four server cores")
     topology = cpu_topology(budget["effective_cpus"])
     layout = cpu_layout(budget["effective_cpus"], topology)
     active = [*layout["server"], *layout["client"], layout["controller"]]
-    return {"server": active[:server_cores], "client": active[server_cores:server_cores + 3],
-            "controller": [active[7]]}, topology
+    client = active[server_cores:server_cores + 3]
+    if wide_client:
+        siblings = {row["cpu"]: _cpus(row["thread_siblings_list"]) for row in topology}
+        client = sorted({cpu for first in active[server_cores:] for cpu in siblings[first] if cpu in siblings})
+    return {"server": active[:server_cores], "client": client, "controller": [active[7]]}, topology
 
 
 def threads(pids):

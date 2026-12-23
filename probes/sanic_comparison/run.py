@@ -252,7 +252,7 @@ def execute(out, mode, workload, *, layout, budget, runtime, warmup, seconds, ra
         row['identities'] = identities
         row['preflight'] = preflight(port,ready['pids'],workload)
         cpus = ','.join(map(str,layout['client']))
-        client = start([str(ROOT/'build/http_load'),'--smp','3','--cpuset',cpus,'--port',str(port),
+        client = start([str(ROOT/'build/http_load'),'--smp',str(len(layout['client'])),'--cpuset',cpus,'--port',str(port),
             '--target-pids',','.join(map(str,ready['pids'])),'--path','/'+workload,
             '--method','POST' if workload == 'body' else 'GET','--input',str(out/'input.bin'),
             '--expected',str(out/'expected.bin'),'--concurrency',str(row['concurrency']),'--rate',str(rate),
@@ -333,10 +333,12 @@ def main():
     parser.add_argument('--workers',type=int,default=1,
                         help='candidate worker processes, splitting the server CPUs evenly (one CPU '
                              'each: the same-thread mode)')
+    parser.add_argument('--wide-client',action='store_true',
+                        help="the client on every CPU of the cores beside the server's, not on three")
     args = parser.parse_args(); out = args.out.resolve(); out.mkdir(parents=True,exist_ok=False)
     if args.workers != 1 and not args.python_only:
         raise SystemExit('candidate workers compare against stock only (--python-only)')
-    budget = describe_cpu(); layout,topology = boundary.layout_for(budget, args.server_cores)
+    budget = describe_cpu(); layout,topology = boundary.layout_for(budget, args.server_cores, args.wide_client)
     source, runtime = fingerprints(),runtime_fingerprint()
     order = case_order(python_only=args.python_only, smoke=args.smoke)
     manifest = {'source':source,'runtime':runtime,'cpu_budget':budget,'layout':layout,'topology':topology,

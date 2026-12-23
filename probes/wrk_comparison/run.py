@@ -5,7 +5,7 @@ server cores. A reference beside the paired gate (probes/sanic_comparison,
 whose client checks every response but tops out above 200k RPS on 3 cores).
 
   run.py --out DIR [--connections 64,256,512] [--rounds 2] [--path /] [--quiet]
-         [--services candidate,candidate-shards,bare,bare-shards,stock] [--close]
+         [--services candidate,candidate-shards,bare,bare-shards,stock] [--close] [--wide-client]
          (each candidate and bare service also as NAME-io_uring; the bare
          function serves / only, the framework apps also /static/small.bin
          and /static/large.bin; --close: a new connection for every request)
@@ -164,6 +164,8 @@ def main():
     parser.add_argument("--services", default=",".join(DEFAULT_SERVICES))
     parser.add_argument("--quiet", action="store_true", help="wait for a quiet machine before each level")
     parser.add_argument("--close", action="store_true", help="a new connection for every request")
+    parser.add_argument("--wide-client", action="store_true",
+                        help="wrk on every CPU of the cores beside the server's, not on three")
     args = parser.parse_args()
     services = args.services.split(",")
     if not set(services) <= SERVICES.keys():
@@ -171,7 +173,7 @@ def main():
     if not WRK.exists():
         raise SystemExit(f"wrk not found: {WRK} (set WRK)")
     args.out.mkdir(parents=True, exist_ok=False)
-    layout, _ = layout_for(describe_cpu(), 4)
+    layout, _ = layout_for(describe_cpu(), 4, args.wide_client)
     os.sched_setaffinity(0, set(layout["controller"]))
     rows = []
     with open(args.out / "rows.jsonl", "w") as log:
