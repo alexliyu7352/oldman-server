@@ -413,6 +413,50 @@ def test_a_same_thread_runtime_serves_on_either_backend(backend):
     assert expected in out and "stopped" in out, out
 
 
+@pytest.mark.parametrize("same_thread", ["", "same thread"])
+def test_a_runtime_that_gets_too_few_threads_says_so(same_thread):
+    # A limit on processes (a container's) can be reached at any of its
+    # threads: at some of them the process was terminated without an error.
+    # Here the address space has room for the stacks of so many threads.
+    out = run('''
+        import resource
+        stack = 64 << 20
+        if len(sys.argv) < 3:  # threads take their default stack from the limit as the program starts
+            resource.setrlimit(resource.RLIMIT_STACK, (stack, resource.getrlimit(resource.RLIMIT_STACK)[1]))
+            os.execv(sys.executable, [*sys.orig_argv, "again"])
+        shards = 1 if sys.argv[1] else 3
+        needs = 1 + max(2, shards) + (0 if sys.argv[1] else shards)  # its own, the file threads, the shards
+
+        def start(threads):
+            pages = int(open("/proc/self/statm").read().split()[0])
+            limit = pages * resource.getpagesize() + threads * (stack + (1 << 20)) + stack // 2
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+            try:
+                runtime = n.Runtime([()] * shards, n.ServerConfig(), "epoll", same_thread=bool(sys.argv[1]))
+            except RuntimeError as error:
+                return str(error)
+            while runtime.stats()["state"] == 0:
+                select.select([runtime.fd()], [], [], 1)
+                runtime.clear_notification()
+            error = runtime.stats()["error"]
+            runtime.stop()
+            runtime.join()
+            runtime.close_fd()
+            return error or "started"
+
+        for threads in range(needs + 1):
+            pid = os.fork()
+            if pid == 0:
+                print(start(threads), flush=True)
+                os._exit(0)
+            ended = os.waitpid(pid, 0)[1]
+            if ended:
+                print("ended with", ended, flush=True)
+    ''', same_thread, timeout=60, MALLOC_ARENA_MAX="1")
+    *few, enough = out.splitlines()
+    assert enough == "started" and set(few) == {"Resource temporarily unavailable"}, out
+
+
 def test_a_same_thread_runtime_takes_one_cpu():
     with pytest.raises(AssertionError, match="one CPU"):
         run_same_thread('''

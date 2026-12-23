@@ -157,12 +157,17 @@ void pin(const std::vector<int>& cpus) {
 class FileThreads {
 public:
     FileThreads(const std::vector<int>& cpus, unsigned count) {
-        for (unsigned i = 0; i < count; ++i)
-            threads_.emplace_back([this, cpus] {
-                block_signals();
-                try { pin(cpus); } catch (...) {}
-                run();
-            });
+        try {
+            for (unsigned i = 0; i < count; ++i)
+                threads_.emplace_back([this, cpus] {
+                    block_signals();
+                    try { pin(cpus); } catch (...) {}
+                    run();
+                });
+        } catch (...) {  // no more threads: those that run end first
+            close();
+            throw;
+        }
     }
     ~FileThreads() { close(); }
     void post(std::function<void()> job) {
@@ -371,7 +376,7 @@ struct Impl {
         std::latch running(std::ptrdiff_t(cpus.size()));
         std::vector<std::exception_ptr> failures(cpus.size());
         shard_info.resize(cpus.size());
-        for (unsigned i = 0; i < cpus.size(); ++i) {
+        for (unsigned i = 0; i < cpus.size(); ++i) try {
             shard_threads.emplace_back([this, i, &running, &failures] {
                 block_signals();
                 try {
@@ -386,6 +391,10 @@ struct Impl {
                 running.count_down();
                 context.run();
             });
+        } catch (...) {  // no more threads: this shard and those after it do not run
+            failures[i] = std::current_exception();
+            running.count_down(std::ptrdiff_t(cpus.size() - i));
+            break;
         }
         running.wait();
         for (auto& failure : failures)
