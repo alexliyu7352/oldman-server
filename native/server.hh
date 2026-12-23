@@ -278,6 +278,12 @@ struct ServerSnapshot {
 };
 // Runs a blocking job (a file read) off the shards; the runtime's file threads.
 using Offload = std::function<void(std::function<void()>)>;
+// The last request and connection ids of a shard. They count on across the
+// servers a runtime runs one after another: a late answer to a replaced
+// server's request never matches another server's request.
+struct alignas(64) ShardIds {
+    uint64_t request = 0, connection = 0;
+};
 // The framework HTTP/1.1 host on the runtime's shards: one io_context each,
 // each run by its own thread. start, stop and the graceful drain block until
 // every shard has done its part: call them from a thread that is no shard's.
@@ -287,9 +293,10 @@ public:
 private:
     std::shared_ptr<Impl> p;  // the shards' queued calls keep it alive
 public:
+    // ids: one entry for each shard, which outlive this.
     // poller: the thread that polls the one shard and calls resolve_batch and
     // drain (Runtime's same-thread mode); none otherwise.
-    NetworkServer(ServerConfig config, std::vector<asio::io_context*> shards,
+    NetworkServer(ServerConfig config, std::vector<asio::io_context*> shards, ShardIds* ids,
                   std::function<void()> notify, Offload offload, std::thread::id poller = {});
     ~NetworkServer();
     void start();

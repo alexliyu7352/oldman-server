@@ -537,15 +537,17 @@ class Service;
 struct NetworkServer::Impl : std::enable_shared_from_this<NetworkServer::Impl> {
     Shared shared;
     std::vector<asio::io_context*> contexts;
+    ShardIds* const ids;  // ids[i] is used on shard i only
     Offload offload;
     std::vector<std::unique_ptr<Service>> services;  // services[i] lives on shard i
     bool started = false, stopped = false;
     std::mutex lifecycle;
     std::thread::id poller;  // same-thread mode
-    Impl(ServerConfig c, std::vector<asio::io_context*> shards, std::function<void()> wake, Offload files,
-         std::thread::id polling)
+    Impl(ServerConfig c, std::vector<asio::io_context*> shards, ShardIds* last, std::function<void()> wake,
+         Offload files, std::thread::id polling)
         : shared(std::move(c), unsigned(shards.size()), std::move(wake), polling != std::thread::id{}),
-          contexts(std::move(shards)), offload(std::move(files)), services(contexts.size()), poller(polling) {}
+          contexts(std::move(shards)), ids(last), offload(std::move(files)), services(contexts.size()),
+          poller(polling) {}
     // A post from another thread reaches a same-thread shard's poller through
     // the notification (Asio wakes no reactor that nothing runs).
     void wake_poller() {
@@ -581,13 +583,6 @@ class Service {
     // shard's pool (the map is used on the shard's thread only).
     std::pmr::unsynchronized_pool_resource waiter_nodes;
     std::pmr::map<uint64_t, Waiter> waiters{&waiter_nodes};
-    // Request and connection ids count on per shard across the servers a
-    // process runs one after another: a late answer to a replaced server's
-    // request never matches another server's request.
-    static uint64_t& shard_counter(int which) {
-        static thread_local uint64_t counters[2] = {0, 0};
-        return counters[which];
-    }
     uint64_t& next_id;
     bool closing = false;
     // Stopping gracefully (drain): no new connections, idle ones closed, the
@@ -1200,7 +1195,7 @@ class Service {
 public:
     Service(NetworkServer::Impl& server, unsigned id, asio::io_context& context)
         : owner(server), shared(server.shared), counts(*server.shared.counts[id]), shard(id), io(context),
-          wheel(context), next_id(shard_counter(0)), next_peer(shard_counter(1)), peer_watch(context),
+          wheel(context), next_id(owner.ids[id].request), next_peer(owner.ids[id].connection), peer_watch(context),
           accepting(context), app_connections(context) {}
     ~Service() {
         if (rdhup_set >= 0) {
@@ -2595,9 +2590,9 @@ void NetworkServer::Impl::close_idle() {
         });
 }
 
-NetworkServer::NetworkServer(ServerConfig c, std::vector<asio::io_context*> shards, std::function<void()> wake,
-                             Offload offload, std::thread::id poller)
-    : p(std::make_shared<Impl>(std::move(c), std::move(shards), std::move(wake), std::move(offload),
+NetworkServer::NetworkServer(ServerConfig c, std::vector<asio::io_context*> shards, ShardIds* ids,
+                             std::function<void()> wake, Offload offload, std::thread::id poller)
+    : p(std::make_shared<Impl>(std::move(c), std::move(shards), ids, std::move(wake), std::move(offload),
                                poller)) {}
 NetworkServer::~NetworkServer() = default;
 void NetworkServer::start() {

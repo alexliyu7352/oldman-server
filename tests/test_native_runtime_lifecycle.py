@@ -185,6 +185,57 @@ def test_the_polling_thread_starts_and_stops_a_server_itself():
     assert "stopped server" in out, out
 
 
+def test_a_late_answer_reaches_no_request_of_a_server_on_another_thread():
+    # The request ids of a same-thread shard counted on per thread: each
+    # thread's first request had the same one. (They were also in the memory of
+    # a thread that may have ended.)
+    out = run('''
+        import asyncio, socket, threading, uvloop
+        from oldman_server import OldmanServer
+        from oldman_server.response import text
+        app = OldmanServer("late", configure_logging=False)
+        app.config.NATIVE_SAME_THREAD = True
+        replaced, asked = threading.Event(), threading.Event()
+
+        @app.get("/first")
+        async def first(request):
+            await asyncio.to_thread(asked.wait)
+            return text("first")
+
+        @app.get("/second")
+        async def second(request):
+            asked.set()
+            await asyncio.sleep(.5)
+            return text("second")
+
+        async def ask(path):
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            server = await app.create_server("127.0.0.1", port, return_asyncio_server=True)
+            if path == "/first":
+                await server.startup()
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(f"GET {path} HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n".encode())
+            if path == "/first":
+                await asyncio.sleep(.2)
+                server.server._engine.abandon()
+                replaced.set()
+                await asyncio.sleep(1.5)
+            else:
+                print((await reader.read()).split(b"\\r\\n\\r\\n")[-1])
+                server.close()
+                await server.wait_closed()
+
+        thread = threading.Thread(target=uvloop.run, args=(ask("/first"),))
+        thread.start()
+        replaced.wait()
+        uvloop.run(ask("/second"))
+        thread.join()
+    ''')
+    assert "b'second'" in out, out
+
+
 @pytest.mark.parametrize("backend", ["epoll", "io_uring"])
 def test_a_same_thread_runtime_serves_on_either_backend(backend):
     # The poller waits on the reactor's descriptor: the epoll set, or the

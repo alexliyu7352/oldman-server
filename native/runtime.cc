@@ -262,6 +262,7 @@ std::vector<int> every_cpu(const std::vector<std::vector<int>>& shards) {
 }
 struct Impl {
     std::vector<std::vector<int>> cpus;  // each shard's
+    std::vector<ShardIds> ids = std::vector<ShardIds>(cpus.size());
     ServerConfig server_config;
     // No shard thread: the thread that made the runtime polls the one shard's
     // io_context (Runtime::poll) when its reactor's descriptor is readable.
@@ -340,7 +341,7 @@ struct Impl {
         std::vector<asio::io_context*> shards;
         for (auto& context : contexts) shards.push_back(context.get());
         return std::make_unique<NetworkServer>(
-            std::move(config), std::move(shards), [this] { notify(); },
+            std::move(config), std::move(shards), ids.data(), [this] { notify(); },
             [this](std::function<void()> job) {
                 // The job posts its result to the shard, whose poller hears of
                 // posts from other threads only through the notification.
