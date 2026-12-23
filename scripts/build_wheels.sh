@@ -5,8 +5,10 @@
 #      (scripts/fetch_sources.py checks their SHA-256); liburing is built into
 #      a prefix, for the runtime's io_uring build to link statically;
 #   2. for CPython 3.12, 3.13 and 3.14: the extension and that io_uring build,
-#      the wheel (hatch_build.py adds both and the tag), and auditwheel repair,
-#      which checks what they link and tags the wheel manylinux_2_28.
+#      optimized with the profile of a training run on that interpreter
+#      (scripts/build_profiled.sh), the wheel (hatch_build.py adds both and the
+#      tag), and auditwheel repair, which checks what they link and tags the
+#      wheel manylinux_2_28.
 #
 #   scripts/build_wheels.sh [OUT]        repaired wheels go to OUT (default dist)
 #
@@ -48,13 +50,14 @@ python "$root/scripts/fetch_sources.py" "$src" liburing asio
 mkdir -p "$out" "$work/dist"
 for tag in "${pythons[@]}"; do
   python=/opt/python/$tag/bin/python
-  cmake -S "$root" -B "$work/build/extension-$tag" -G Ninja \
-    -DCMAKE_BUILD_TYPE=Release \
+  # The training serves the package from the tree: its requirements only.
+  venv="$work/build/training-$tag"
+  uv venv --quiet --python "$python" "$venv"
+  uv pip install --quiet --python "$venv/bin/python" -r "$root/pyproject.toml"
+  BUILD_JOBS="$jobs" "$root/scripts/build_profiled.sh" "$work/build/extension-$tag" "$venv/bin/python" \
     -DCMAKE_PREFIX_PATH="$prefix;$("$tools/python" -m pybind11 --cmakedir)" \
     -DASIO_INCLUDE_DIR="$src/asio/include" \
     -DPython_EXECUTABLE="$python"
-  # _native, and the io_uring build of the runtime it depends on.
-  cmake --build "$work/build/extension-$tag" --target _native -j "$jobs"
   rm -f "$work/dist"/*.whl
   uv build --wheel --python "$python" --out-dir "$work/dist" "$root"
   # Only the tested platform: auditwheel would otherwise add the earlier glibc

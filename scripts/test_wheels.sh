@@ -2,7 +2,8 @@
 # Tests built wheels the way users get them: each installed into a fresh
 # virtual environment of its CPython, first alone (it must import with only its
 # declared requirements), then with the test dependencies for the
-# framework suites served by the asyncio server and by the native host, and the native host's runs
+# framework suites served by the asyncio server and by the native host (with a
+# shard thread and in the same-thread mode), and the native host's runs
 # (workers, unix sockets, reactor backends). Runs from the source tree, whose
 # src/ is not on the path, so the installed package is what is tested.
 #
@@ -37,6 +38,9 @@ for wheel in "$@"; do
   OLDMAN_SERVER_NATIVE_SERVER=true OLDMAN_SERVER_NATIVE_SHARDS=1 \
     "$venv/bin/python" -m pytest -q -p no:cacheprovider -rf tests/framework \
     || failed+=("$tag: framework suites (native host)")
+  OLDMAN_SERVER_NATIVE_SERVER=true OLDMAN_SERVER_NATIVE_SAME_THREAD=true \
+    "$venv/bin/python" -m pytest -q -p no:cacheprovider -rf tests/framework \
+    || failed+=("$tag: framework suites (native host, same-thread mode)")
   "$venv/bin/python" -m pytest -q -p no:cacheprovider -rf tests/test_sanic_native_run.py tests/test_sanic_native_workers.py \
     || failed+=("$tag: native host runs")
   "$venv/bin/python" -m pytest -q -p no:cacheprovider -rf tests/routing \

@@ -1,0 +1,173 @@
+"""The training run of the profile-guided build (scripts/build_profiled.sh).
+
+A small application served on the extension in the tree, in each mode of the
+native host, and sent what a service answers all day: short and long answers,
+headers as a browser behind a proxy sends them, bodies, handlers that wait,
+streams, errors, pipelined requests, kept and new connections. Every answer is
+checked. The instrumented code writes its counts as each server exits.
+
+  profile_training.py [ROUNDS]      (default 400: about 25,000 requests a mode)
+"""
+import asyncio
+import http.client
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+# A process starts one native runtime, so each mode has its own.
+MODES = {"same-thread": {"NATIVE_SAME_THREAD": True},
+         "shard": {"NATIVE_SAME_THREAD": False, "NATIVE_SHARDS": 1},
+         # Where the system refuses io_uring (many containers), epoll again:
+         # that runtime is then optimized without a profile.
+         "io_uring": {"NATIVE_SAME_THREAD": False, "NATIVE_SHARDS": 1, "NATIVE_REACTOR_BACKEND": "io_uring"}}
+CONNECTIONS = 64
+
+
+def serve(mode, port):
+    from oldman_server import OldmanServer
+    from oldman_server.response import empty, html, json, raw, text
+
+    app = OldmanServer("profile_training", configure_logging=False)
+    app.config.update({"NATIVE_SERVER": True, "ACCESS_LOG": False, **MODES[mode]})
+
+    @app.get("/")
+    async def index(request):
+        return text("")
+
+    @app.get("/user/<user_id:int>")
+    async def user(request, user_id):
+        return json({"id": user_id, "name": "someone", "tags": ["a", "b"]})
+
+    @app.post("/items")
+    async def items(request):
+        return json(request.json, status=201)
+
+    @app.get("/page")
+    async def page(request):
+        response = html("<p>" + "text " * 800, headers={"X-Request-Id": request.headers.get("x-request-id", "-")})
+        response.add_cookie("session", request.cookies.get("session", "new"))
+        return response
+
+    @app.get("/wait")
+    async def wait(request):
+        await asyncio.sleep(0)
+        return json({"waited": request.args.get("for")})
+
+    @app.get("/timer")
+    async def timer(request):
+        await asyncio.sleep(.001)
+        return text("later")
+
+    @app.get("/stream")
+    async def stream(request):
+        response = await request.respond(content_type="text/plain")
+        for _ in range(4):
+            await response.send(b"part " * 40)
+        await response.eof()
+
+    @app.get("/large")
+    async def large(request):
+        return raw(b"x" * 100_000)
+
+    @app.delete("/items/<name>")
+    async def delete(request, name):
+        return empty()
+
+    app.static("/file", __file__)
+    app.run(host="127.0.0.1", port=port, single_process=True)
+
+
+BROWSER = "".join(f"{name}: {value}\r\n" for name, value in {
+    "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9", "Accept-Encoding": "gzip, deflate, br, zstd",
+    "Cookie": "session=0123456789abcdef0123456789abcdef; theme=dark",
+    "Referer": "https://www.example.com/articles/some-title", "Sec-Fetch-Mode": "navigate",
+    "Upgrade-Insecure-Requests": "1", "X-Forwarded-For": "203.0.113.17", "X-Forwarded-Proto": "https",
+    "X-Request-Id": "7f8a2c"}.items())
+JSON = '{"name": "item", "price": 12.5, "tags": ["new", "sale"]}'
+
+
+def request(line, headers="", body=""):
+    if body:
+        headers += f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n"
+    return f"{line} HTTP/1.1\r\nHost: www.example.com\r\n{headers}\r\n{body}".encode(), line.split(" ")[0]
+
+
+# (what is sent, the status expected), the frequent ones several times.
+REQUESTS = [(request("GET /"), 200), (request("GET /user/12"), 200), (request("GET /user/7", BROWSER), 200),
+            (request("POST /items", body=JSON), 201), (request("GET /page", BROWSER), 200),
+            (request("GET /wait?for=it"), 200), (request("GET /timer", BROWSER), 200)] * 3 + [
+            (request("POST /items", BROWSER, JSON), 201), (request("HEAD /page"), 200), (request("DELETE /items/a"), 204),
+            (request("GET /stream"), 200), (request("GET /large"), 200), (request("GET /file", BROWSER), 200),
+            (request("GET /missing"), 404)]
+
+
+def connect(port):
+    sock = socket.create_connection(("127.0.0.1", port), timeout=30)
+    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    return sock
+
+
+def answer(sock, method, expected):
+    response = http.client.HTTPResponse(sock, method=method)
+    response.begin()
+    response.read()
+    if response.status != expected:
+        raise RuntimeError(f"{method}: {response.status}, not {expected}")
+
+
+def train(port, rounds):
+    sockets = [connect(port) for _ in range(CONNECTIONS)]
+    for round_ in range(rounds):
+        # All send before any answer is read, as many clients at once do.
+        sent = [REQUESTS[(round_ + i) % len(REQUESTS)] for i in range(CONNECTIONS)]
+        for sock, ((data, _), _) in zip(sockets, sent):
+            sock.sendall(data)
+        for sock, ((_, method), status) in zip(sockets, sent):
+            answer(sock, method, status)
+        index = round_ % CONNECTIONS  # some connections are new
+        sockets[index].close()
+        sockets[index] = connect(port)
+    for sock in sockets:
+        sock.close()
+
+
+def main(rounds):
+    for mode in MODES:
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        env = {name: value for name, value in os.environ.items() if not name.startswith("OLDMAN_SERVER_")}
+        server = subprocess.Popen([sys.executable, __file__, "serve", mode, str(port)], env=env)
+        try:
+            for attempt in range(300):
+                try:
+                    connect(port).close()
+                    break
+                except OSError:
+                    if server.poll() is not None or attempt == 299:
+                        raise RuntimeError(f"the {mode} server did not start") from None
+                    time.sleep(.1)
+            train(port, rounds)
+            server.send_signal(signal.SIGTERM)
+            if server.wait(30):  # its counts are written as it exits
+                raise RuntimeError(f"the {mode} server exited with {server.returncode}")
+        finally:
+            if server.poll() is None:
+                server.kill()
+        print(f"{mode}: {rounds * CONNECTIONS} requests", flush=True)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["serve"]:
+        serve(sys.argv[2], int(sys.argv[3]))
+    else:
+        main(int(sys.argv[1]) if len(sys.argv) > 1 else 400)
