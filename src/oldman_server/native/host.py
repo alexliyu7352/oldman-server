@@ -246,6 +246,7 @@ class _NativeTunnel:
         self._can_write.set()
         self.transport = _TunnelTransport(self)
         self.closing = self.paused = False
+        self.ended = False  # while paused: the peer's end has come
         self.websocket = None
         self._early = []
         self.websocket_url = self.websocket_peer = None
@@ -298,6 +299,9 @@ class _NativeTunnel:
         if paused != self.paused and not self.closing:
             self.paused = paused
             self.engine.pause_tunnel(self.request_id, self.shard, paused)
+            if self.ended and not paused:
+                self.ended = False
+                self.engine._call_soon(self.engine._tunnel_ended, self.request_id)
 
     # From the Engine: the peer's bytes, its EOF, the end of the connection.
     def data_received(self, data):
@@ -309,6 +313,8 @@ class _NativeTunnel:
     def eof_received(self):
         if self._early is not None:
             self._early.append(("eof_received", ()))
+        elif self.paused:
+            self.ended = True  # as if not read yet: the handler has messages to answer
         else:
             self.websocket.eof_received()
 

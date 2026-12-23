@@ -59,6 +59,12 @@ def make_app(name, path):
         async for message in ws:
             await ws.send(message)
 
+    @app.websocket("/considers")
+    async def considers(request, ws):
+        async for message in ws:
+            await asyncio.sleep(0)
+            await ws.send(message)
+
     @app.post("/body")
     async def body(request):
         return text("whole")
@@ -122,7 +128,7 @@ async def end_with_data(clients, head, data):
         client.shutdown(socket.SHUT_WR)
 
 
-async def end_with_messages(clients, head, data):
+async def end_with_messages(clients, head, data, least):
     """As end_with_data; the host's answers to the messages still come."""
     await end_with_data(clients, head, data)
     for client in clients:
@@ -130,7 +136,7 @@ async def end_with_messages(clients, head, data):
         async with asyncio.timeout(5):
             while more := await asyncio.get_running_loop().sock_recv(client, 4096):
                 received += more
-        assert received.count(b"\x82\x02hi") == data.count(b"hi")
+        assert received.count(b"\x82\x02hi") >= least
 
 
 def leaves(backend, tmp_path, leave, kinds):
@@ -204,7 +210,10 @@ ENDS = {"a WebSocket's last message": [b"GET /receives" + HANDSHAKE, b"\x81\x82\
         "a part of a chunk": [None, b"POST /body HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nabc"]}
 
 
-ANSWERED = {"messages": [b"GET /echoes" + HANDSHAKE, b"\x82\x82\0\0\0\0hi" * 5]}
+# (With more messages than its queue takes, a handler that awaits something
+# before it answers has the end after most of them, as on the asyncio server.)
+ANSWERED = {"messages": [b"GET /echoes" + HANDSHAKE, b"\x82\x82\0\0\0\0hi" * 5, 5],
+            "many messages": [b"GET /considers" + HANDSHAKE, b"\x82\x82\0\0\0\0hi" * 100, 80]}
 
 
 def test_messages_that_come_with_the_end_are_answered(tmp_path):
