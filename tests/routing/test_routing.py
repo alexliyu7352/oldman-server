@@ -1,5 +1,6 @@
 import uuid
 from datetime import date
+from itertools import permutations
 
 import pytest
 
@@ -525,16 +526,17 @@ def test_identical_path_routes_with_different_methods_similar_urls(uri):
     assert handler() == "handler3"
 
 
-def test_a_shorter_route_does_not_take_a_longer_path():
-    # Two literals after a parameter: the first ends there, the second goes on.
+@pytest.mark.parametrize("paths", permutations(("/<a>/x", "/<a>/y", "/<a>/<b>", "/<a>/<b>/end")))
+def test_a_shorter_route_does_not_take_a_longer_path(paths):
+    # Beside the literals, which end there, a parameter that goes on.
     router = Router()
-    for path in ("/<a:str>/x", "/<a:str>/y", "/<a:str>/y/z", "/<a:str>/<b:str>/end"):
+    for path in paths:
         router.add(path, lambda: ..., methods=["GET"], name=path)
     router.finalize()
 
-    assert router.get("/1/y", "GET")[0].name == "/<a:str>/y"
-    assert router.get("/1/y/z", "GET")[0].name == "/<a:str>/y/z"
-    assert router.get("/1/y/end", "GET")[0].name == "/<a:str>/<b:str>/end"
+    assert router.get("/1/y", "GET")[0].name == "/<a>/y"
+    assert router.get("/1/z", "GET")[0].name == "/<a>/<b>"
+    assert router.get("/1/y/end", "GET")[0].name == "/<a>/<b>/end"
     with pytest.raises(NotFound):
         router.get("/1/y/other", "GET")
 
