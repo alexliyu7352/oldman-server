@@ -53,6 +53,11 @@ def make_app(name, path):
         async for _ in ws:
             pass
 
+    @app.websocket("/echoes")
+    async def echoes(request, ws):
+        async for message in ws:
+            await ws.send(message)
+
     @app.post("/body")
     async def body(request):
         return text("whole")
@@ -82,8 +87,20 @@ async def end_with_data(clients, head, data):
             await asyncio.sleep(.05)
             assert client.recv(4096).startswith(b"HTTP/1.1 101 ")
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 1)
-        client.send(data)
+        async with asyncio.timeout(5):
+            await asyncio.get_running_loop().sock_sendall(client, data)
         client.shutdown(socket.SHUT_WR)
+
+
+async def end_with_messages(clients, head, data):
+    """As end_with_data; the host's answers to the messages still come."""
+    await end_with_data(clients, head, data)
+    for client in clients:
+        received = b""
+        async with asyncio.timeout(5):
+            while more := await asyncio.get_running_loop().sock_recv(client, 4096):
+                received += more
+        assert received.count(b"\x82\x02hi") == data.count(b"hi")
 
 
 def leaves(backend, tmp_path, leave, kinds):
@@ -145,6 +162,17 @@ ENDS = {"a WebSocket's last message": [b"GET /receives" + HANDSHAKE, b"\x81\x82\
         "a part of a head": [None, b"GET /raw HTTP/1.1\r\nHos"],
         "a part of a body": [None, b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"],
         "a part of a chunk": [None, b"POST /body HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nabc"]}
+
+
+ANSWERED = {"messages": [b"GET /echoes" + HANDSHAKE, b"\x82\x82\0\0\0\0hi" * 5]}
+
+
+def test_messages_that_come_with_the_end_are_answered(tmp_path):
+    leaves("epoll", tmp_path, end_with_messages, ANSWERED)
+
+
+def test_messages_that_come_with_the_end_are_answered_on_io_uring(tmp_path):
+    leaves("io_uring", tmp_path, end_with_messages, ANSWERED)
 
 
 def test_an_end_that_comes_with_data(tmp_path):

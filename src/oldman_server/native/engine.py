@@ -672,6 +672,11 @@ class Engine:
             self._queue_stream_item((request_id, shard, 0, b"", (),
                                      TUNNEL_PAUSE if paused else TUNNEL_RESUME))
 
+    def _tunnel_ended(self, request_id):
+        protocol = self._application_tunnels.get(request_id)
+        if protocol is not None:  # else lost meanwhile
+            protocol.eof_received()
+
     def _tunnel_lost(self, request_id):
         protocol = self._application_tunnels.pop(request_id, None)
         if protocol is not None:
@@ -975,7 +980,10 @@ class Engine:
                     if body:
                         tunnel.data_received(body)
                     if parameter == "end":
-                        tunnel.eof_received()
+                        # In a turn of its own, as an asyncio transport reads
+                        # the end: the handler first has the messages that
+                        # came with it, and can still answer them.
+                        self._call_soon(self._tunnel_ended, parent)
                     elif parameter == "lost":
                         self._tunnel_lost(parent)
                     return
