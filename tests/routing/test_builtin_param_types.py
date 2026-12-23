@@ -418,6 +418,20 @@ def test_ext_constraints_take_part_in_matching():
     assert route.handler() == "any" and params == {"file": "ab", "ext": "txt"}
 
 
+def test_each_ext_parameter_has_its_own_limits():
+    # Those of the first were the second's too.
+    router = Router()
+    router.add("/<one:ext=jpg>/<two:ext>", Mock())
+    router.add("/n/<one:ext>/<two=int:ext=txt|md>", Mock())
+    router.finalize()
+
+    assert router.get("/a.jpg/b.png", "BASE")[2] == {"one": "a", "two": "b", "ext": "png"}
+    assert router.get("/n/a.jpg/7.md", "BASE")[2] == {"one": "a", "two": 7, "ext": "md"}
+    for path in ("/a.png/b.jpg", "/n/a.md/7.jpg", "/n/7.txt/a.txt"):
+        with pytest.raises(NotFound):
+            router.get(path, "BASE")
+
+
 def test_ext_miss_names_the_path():
     router = Router()
     router.add("/images/<file:ext=png>", Mock())

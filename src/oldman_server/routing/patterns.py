@@ -86,7 +86,15 @@ class ParamInfo:
 class ExtParamInfo(ParamInfo):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
-        match = REGEX_PARAM_EXT_PATH.search(self.raw_path)
+        # The whole path, in which other parameters may be of this kind.
+        match = next(
+            (
+                match
+                for match in REGEX_PARAM_EXT_PATH.finditer(self.raw_path)
+                if match.group(1) == self.name
+            ),
+            None,
+        )
         if not match:
             raise InvalidUsage(
                 f"Invalid extension parameter definition: {self.raw_path}"
