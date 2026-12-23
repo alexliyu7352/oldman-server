@@ -46,6 +46,7 @@ async def test_the_end_of_a_response_ends_a_send_that_waits(end):
             sent = app.ctx.sent
             await asyncio.sleep(0.2)
         assert not app.ctx.task.done()
+        app.ctx.stuck = True
         if end == "eof":
             await response.eof()
         elif end == "abort":
@@ -53,8 +54,7 @@ async def test_the_end_of_a_response_ends_a_send_that_waits(end):
 
     async with app.async_test_client as client:
         reader, writer = await ask(client.port)
-        await until(lambda: hasattr(app.ctx, "task"))
-        await asyncio.sleep(1)
+        await until(lambda: hasattr(app.ctx, "stuck"))
         with pytest.raises(asyncio.IncompleteReadError):
             await asyncio.wait_for(reader.readexactly(1 << 30), 5)
         await until(app.ctx.task.done)
@@ -77,7 +77,8 @@ async def test_several_tasks_may_wait_in_send():
         async def give_up():
             with pytest.raises(TimeoutError):
                 async with asyncio.timeout(0.2):
-                    await send()
+                    while True:
+                        await response.send(PIECE)
 
         async with asyncio.TaskGroup() as tasks:
             tasks.create_task(send())
