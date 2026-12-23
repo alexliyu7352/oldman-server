@@ -3,6 +3,7 @@ one poll together, Python runs them one after the other, and their answers are
 written together (Engine's _batch). One native runtime per test process."""
 import asyncio
 from contextlib import asynccontextmanager
+import contextvars
 import os
 import socket
 import time
@@ -170,6 +171,33 @@ def test_a_long_batch_leaves_the_loop_its_turns():
                 peer.send(f"/now/{i}")
             assert await bodies(peers) == [(200, str(i).encode()) for i in range(5)]
             assert ran(engine, [5, 3, 1], 5)
+    run(scenario)
+
+
+def test_a_request_does_not_see_the_context_of_another():
+    # The answer of a request that waited is written in a callback, which also
+    # starts the requests that have come: not in that request's context.
+    user = contextvars.ContextVar("user", default="nobody")
+
+    async def scenario():
+        app = make_app()
+
+        @app.get("/as/<name>")
+        async def as_user(request, name):
+            user.set(name)
+            await asyncio.sleep(.001)
+            # Runs right before the callback this answer schedules.
+            asyncio.get_running_loop().call_soon(peers[1].send, "/who")
+            return text(name)
+
+        @app.get("/who")
+        async def who(request):
+            return text(user.get())
+
+        async with serving(app, 2) as (engine, peers):
+            for _ in range(20):
+                peers[0].send("/as/alice")
+                assert await bodies(peers) == [(200, b"alice"), (200, b"nobody")]
     run(scenario)
 
 

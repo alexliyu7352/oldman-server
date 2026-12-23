@@ -1,6 +1,5 @@
 """The flat path's native calls must leave the same state as the Python they replace."""
 import asyncio
-import types
 
 import pytest
 from oldman_server import Blueprint, OldmanServer
@@ -313,7 +312,7 @@ class Settling:
         self._application_flush_scheduled = case != "first"
         self._decision_stats = {"python_application_finished": 3}
         self.scheduled = []
-        self._loop = types.SimpleNamespace(call_soon=self.scheduled.append)
+        self._call_soon = self.scheduled.append
 
     def _flush_application(self):
         pass
@@ -333,7 +332,7 @@ def test_sanic_finish_settles_as_application_finished(case):
     _native.set_application_state(
         engine, engine._application_tasks, engine._application_inbound, engine._application_timeouts,
         engine._application_lost, engine._application_terminal, engine._application_returns,
-        engine._decision_stats, engine._loop.call_soon)
+        engine._decision_stats, engine._call_soon)
     token = Request._current.set(made_request)
     try:
         assert request.sanic_finish(made_request, exchange, response, engine, token) == 2
@@ -354,7 +353,7 @@ def test_sanic_finish_settles_only_for_the_engine_serving():
     _native.set_application_state(
         engine, engine._application_tasks, engine._application_inbound, engine._application_timeouts,
         engine._application_lost, engine._application_terminal, engine._application_returns,
-        engine._decision_stats, engine._loop.call_soon)
+        engine._decision_stats, engine._call_soon)
     _native.clear_application_state(other)  # not the one set: nothing changes
     token = Request._current.set(made_request)
     try:

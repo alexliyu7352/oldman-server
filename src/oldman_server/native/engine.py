@@ -8,6 +8,7 @@ import atexit
 from collections import deque
 import contextvars
 from dataclasses import dataclass
+import functools
 import logging
 import os
 import resource
@@ -433,6 +434,10 @@ class Engine:
         self._application_settles = bool(application_settles)
         self._batch = None  # the shard's requests for the next batch (see _start)
         self._undelivered = False  # a batch ran and _deliver_batch is scheduled
+        # The Engine's own callbacks run in this one context, never in a copy of
+        # a request's (call_soon's default, where a request's answer schedules
+        # them): the requests they start take their copies of it.
+        self._call_soon = functools.partial(self._loop.call_soon, context=contextvars.copy_context())
         self._batch_streams = set()  # its requests that have streamed: their answers follow in the queue
         self._inline = None  # the handler the shard calls directly (see _start)
         self._application_error_handler = application_error_handler
@@ -553,7 +558,7 @@ class Engine:
             _native.set_application_state(
                 self, self._application_tasks, self._application_inbound, self._application_timeouts,
                 self._application_lost, self._application_terminal, self._application_returns,
-                self._decision_stats, self._loop.call_soon)
+                self._decision_stats, self._call_soon)
 
     async def _cancel_start(self, startup):
         try:
@@ -571,7 +576,7 @@ class Engine:
         self._application_returns.append((request_id, shard, *result))
         if not self._application_flush_scheduled:
             self._application_flush_scheduled = True
-            self._loop.call_soon(self._flush_application)
+            self._call_soon(self._flush_application)
 
     async def receive(self, request_id, limited=True):
         """The next piece of a request body that is still arriving, or None at its
@@ -738,7 +743,7 @@ class Engine:
         self._application_returns.append(item)
         if not self._application_flush_scheduled:
             self._application_flush_scheduled = True
-            self._loop.call_soon(self._flush_application)
+            self._call_soon(self._flush_application)
 
     def _flush_application(self):
         self._application_flush_scheduled = False
@@ -903,7 +908,7 @@ class Engine:
             self._application_returns.append((request_id, shard, *result))
             if not self._application_flush_scheduled:
                 self._application_flush_scheduled = True
-                self._loop.call_soon(self._flush_application)
+                self._call_soon(self._flush_application)
         self._decision_stats["python_application_finished"] += 1
 
     def _lose_application(self, request_id):
@@ -1004,7 +1009,7 @@ class Engine:
                     # connection_lost lands on a running handler: a request that
                     # arrived with the peer's FIN (both in one drain) is still
                     # started, and answered with RequestCancelled.
-                    self._loop.call_soon(self._lose_application, parent)
+                    self._call_soon(self._lose_application, parent)
                 return
             if route == "application_timeout":
                 entry = self._application_tasks.get(parent)
@@ -1150,7 +1155,7 @@ class Engine:
         if self._batch and self._native.serving():
             if not self._undelivered:
                 self._undelivered = True
-                loop.call_soon(self._deliver_batch)
+                self._call_soon(self._deliver_batch)
             if self._closed:
                 self._batch.refuse()
             else:
@@ -1179,7 +1184,7 @@ class Engine:
                 # After a turn of the loop, in which more of them may finish;
                 # also for those past the limit, and those that came with the
                 # ones answered.
-                loop.call_soon(self._deliver_batch)
+                self._call_soon(self._deliver_batch)
             else:
                 self._undelivered = False
         if left & _native.QUEUED:
