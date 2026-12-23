@@ -720,16 +720,17 @@ bool answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObj
 // body, with the headers of a content type _sent_content_type keeps.
 bool answer_slot_prepared(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers) {
     if (!answers_slot(slot, body)) return false;
+    const long code = PyLong_AsLong(status);
     const std::string* lines = nullptr;
-    try {
+    try {  // the caller is a C function: out of memory must not go through it
         lines = prepared_lines(headers);
+        if (!lines || code > 599) return false;
+        slot->body.assign(PyBytes_AS_STRING(body), static_cast<size_t>(PyBytes_GET_SIZE(body)));
     } catch (...) {
         PyErr_Clear();
+        return false;
     }
-    const long code = PyLong_AsLong(status);
-    if (!lines || code > 599) return false;
     slot->code = static_cast<int>(code);
-    slot->body.assign(PyBytes_AS_STRING(body), static_cast<size_t>(PyBytes_GET_SIZE(body)));
     slot->lines = lines;
     slot->state = probe::BatchSlot::answered;
     return true;
