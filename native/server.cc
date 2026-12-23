@@ -614,6 +614,7 @@ class Service {
         bool tunnel = false;
         bool peer_gone = false;  // the peer closed (FIN) or reset (RST) it
         bool shut_here = false;  // this side shut the input (deadline, stop, the end)
+        bool input_over = false;  // the peer's FIN or reset has arrived (input_ended)
         bool write_failed = false;  // nothing more is written (timed_write)
         // Armed while a write waits for the peer to take it (write_timeout_ms):
         // a peer that stops reading has the connection shut, failing the write.
@@ -633,6 +634,21 @@ class Service {
         void shut_output() {
             asio::error_code ignored;
             socket.shutdown(Socket::shutdown_send, ignored);
+        }
+        // The peer closed or reset the connection: what it sent before is
+        // read, then the end. A pending read may have had its wake-up (the
+        // peer's FIN came with its last data, and a short read waits for the
+        // next one, make_context): this gives it another, and what is read
+        // from now on does not wait (read_rest).
+        void input_ended() {
+            input_over = true;
+            asio::error_code ignored;
+            socket.shutdown(Socket::shutdown_receive, ignored);
+        }
+        std::tuple<asio::error_code, size_t> read_rest() {
+            const auto n = ::recv(socket.native_handle(), chunk, sizeof(chunk), MSG_DONTWAIT);
+            if (n > 0) return {asio::error_code{}, size_t(n)};
+            return {n == 0 ? asio::error_code(asio::error::eof) : asio::error_code(errno, asio::system_category()), 0};
         }
         // Bytes the peer sent that wait unread in the socket: a request that
         // arrived counts against being idle before this side has read it.
@@ -681,7 +697,9 @@ class Service {
                 if (it == app_peers.end()) continue;
                 auto& connection = *it->second;
                 ::epoll_ctl(rdhup_set, EPOLL_CTL_DEL, connection.socket.native_handle(), nullptr);
-                if (!connection.shut_here) peer_left(connection, connection.key);
+                if (connection.shut_here) continue;
+                connection.input_ended();
+                peer_left(connection, connection.key);
             }
         } while (n == 64);
     }
@@ -912,7 +930,10 @@ class Service {
     // What the peer sent next, appended to `buffer`: false at its end (EOF,
     // or this side shut the input). A failure (a reset) throws.
     asio::awaitable<bool> read_into(AppConnection& connection, std::string& buffer) {
-        auto [ec, n] = co_await connection.socket.async_read_some(
+        asio::error_code ec;
+        size_t n;
+        if (connection.input_over) std::tie(ec, n) = connection.read_rest();
+        else std::tie(ec, n) = co_await connection.socket.async_read_some(
             asio::buffer(connection.chunk, sizeof(connection.chunk)), use_tuple);
         if (ec == asio::error::eof) co_return false;
         if (ec) throw std::system_error(ec);
@@ -1297,7 +1318,10 @@ public:
                     consumed = 0;
                     // read_more(), without its coroutine frames: one per request.
                     if (!begin_read(Reading::next)) break;
-                    auto [ec, n] = co_await connection.socket.async_read_some(
+                    asio::error_code ec;
+                    size_t n;
+                    if (connection.input_over) std::tie(ec, n) = connection.read_rest();
+                    else std::tie(ec, n) = co_await connection.socket.async_read_some(
                         asio::buffer(connection.chunk, sizeof(connection.chunk)),
                         asio::bind_allocator(ReadAllocator<char>(connection.read_memory),
                                              asio::as_tuple(asio::deferred)));

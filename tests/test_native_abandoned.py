@@ -1,5 +1,6 @@
-"""Clients that leave in the middle of a response or an upload: nothing of their
-connections stays open. (write_timeout_ms is 0 here: no limit ends them later.)"""
+"""Clients that leave in the middle of a response or of their request: nothing of
+their connections stays open. (No deadline ends them here: write_timeout_ms,
+request_timeout_ms and decision_timeout_ms are 0 or longer than the test waits.)"""
 import asyncio
 import contextlib
 import dataclasses
@@ -7,8 +8,7 @@ import socket
 import struct
 
 from oldman_server import OldmanServer
-from oldman_server.response import file, file_stream, raw
-import pytest
+from oldman_server.response import file, file_stream, raw, text
 import uvloop
 
 from test_http import config
@@ -16,6 +16,8 @@ from test_sanic_http1 import on_backend
 
 CLIENTS = 4
 PIECE = b"p" * 100_000
+HANDSHAKE = b" HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" \
+            b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
 
 
 def make_app(name, path):
@@ -41,26 +43,50 @@ def make_app(name, path):
             await response.send(PIECE)
         await response.eof()
 
-    @app.websocket("/socket")
-    async def messages(request, ws):
+    @app.websocket("/sends")
+    async def sends(request, ws):
         while True:
             await ws.send("m" * 100_000)
+
+    @app.websocket("/receives")
+    async def receives(request, ws):
+        async for _ in ws:
+            pass
+
+    @app.post("/body")
+    async def body(request):
+        return text("whole")
     return app
 
 
-def heads(kind):
-    """The request of a client: a download, or an upload answered before its body is read."""
-    if kind == "socket":
-        return b"GET /socket HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" \
-               b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    method, _, target = kind.partition(" ")
-    if method == "GET":
-        return f"GET /{target} HTTP/1.1\r\nHost: x\r\n\r\n".encode()
-    return f"POST /{target} HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000\r\n\r\n".encode()
+async def abandon(clients, head):
+    """They read nothing of the response, and reset the connection."""
+    for client in clients:
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        client.send(head)
+        if head.startswith(b"POST"):  # more than the host takes while the handler does not read
+            for _ in range(10):
+                await asyncio.sleep(.01)
+                with contextlib.suppress(BlockingIOError):
+                    client.send(PIECE)
+    await asyncio.sleep(.2)  # until the responses wait for the clients to read
+    for client in clients:
+        client.close()
 
 
-def leaves(backend, tmp_path, *kinds):
-    """Clients of each kind read nothing of their response and reset the connection."""
+async def end_with_data(clients, head, data):
+    """The connection's end (FIN) comes with the last of their data, in one segment."""
+    for client in clients:
+        if head:
+            client.send(head)
+            await asyncio.sleep(.05)
+            assert client.recv(4096).startswith(b"HTTP/1.1 101 ")
+        client.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 1)
+        client.send(data)
+        client.shutdown(socket.SHUT_WR)
+
+
+def leaves(backend, tmp_path, leave, kinds):
     on_backend(backend)
     path = tmp_path / "file"
     path.write_bytes(PIECE * 80)
@@ -73,45 +99,57 @@ def leaves(backend, tmp_path, *kinds):
                                        reactor_backend=backend)
         loop, stays = asyncio.get_running_loop(), {}
         async with serve(app, settings) as engine:
-            for kind in kinds:
+            for kind, sent in kinds.items():
                 clients = [socket.create_connection(("127.0.0.1", settings.server.http_port)) for _ in range(CLIENTS)]
                 for client in clients:
                     client.setblocking(False)
-                    client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
-                    await loop.sock_sendall(client, heads(kind))
-                if kind.startswith("POST"):
-                    for client in clients:  # more than the host takes while the handler does not read
-                        for _ in range(10):
-                            await asyncio.sleep(.01)
-                            with contextlib.suppress(BlockingIOError):
-                                client.send(PIECE)
-                await asyncio.sleep(.2)  # until the responses wait for the clients to read
-                for client in clients:
-                    client.close()
+                await asyncio.sleep(.05)  # until the host waits for their requests
+                await leave(clients, *sent)
                 deadline, before = loop.time() + 2, sum(stays.values())
                 while (left := engine.server_stats()["connections_open"] - before) and loop.time() < deadline:
                     await asyncio.sleep(.01)
                 if left:
                     stays[kind] = left
+                for client in clients:
+                    client.close()
             assert not stays
     uvloop.run(scenario())
 
 
-UPLOADS = ["POST raw", "POST file", "POST file_stream", "POST pieces"]
-DOWNLOADS = ["GET raw", "GET file", "GET file_stream", "GET pieces", "socket"]
+DOWNLOADS = {name: [f"GET /{name} HTTP/1.1\r\nHost: x\r\n\r\n".encode()]
+             for name in ("raw", "file", "file_stream", "pieces")} | {"sends": [b"GET /sends" + HANDSHAKE]}
 
 
 def test_downloads(tmp_path):
-    leaves("epoll", tmp_path, *DOWNLOADS)
+    leaves("epoll", tmp_path, abandon, DOWNLOADS)
 
 
 def test_downloads_on_io_uring(tmp_path):
-    leaves("io_uring", tmp_path, *DOWNLOADS)
+    leaves("io_uring", tmp_path, abandon, DOWNLOADS)
+
+
+# Answered before the body is read.
+UPLOADS = {name: [f"POST /{name} HTTP/1.1\r\nHost: x\r\nContent-Length: 10000000\r\n\r\n".encode()]
+           for name in ("raw", "file", "file_stream", "pieces")}
 
 
 def test_uploads(tmp_path):
-    leaves("epoll", tmp_path, *UPLOADS)
+    leaves("epoll", tmp_path, abandon, UPLOADS)
 
 
 def test_uploads_on_io_uring(tmp_path):
-    leaves("io_uring", tmp_path, *UPLOADS)
+    leaves("io_uring", tmp_path, abandon, UPLOADS)
+
+
+ENDS = {"a WebSocket's last message": [b"GET /receives" + HANDSHAKE, b"\x81\x82\0\0\0\0hi"],
+        "a part of a head": [None, b"GET /raw HTTP/1.1\r\nHos"],
+        "a part of a body": [None, b"POST /body HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc"],
+        "a part of a chunk": [None, b"POST /body HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n64\r\nabc"]}
+
+
+def test_an_end_that_comes_with_data(tmp_path):
+    leaves("epoll", tmp_path, end_with_data, ENDS)
+
+
+def test_an_end_that_comes_with_data_on_io_uring(tmp_path):
+    leaves("io_uring", tmp_path, end_with_data, ENDS)
