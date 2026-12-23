@@ -9,7 +9,9 @@ import pytest
 from oldman_server import OldmanServer
 from oldman_server.exceptions import NotFound
 from oldman_server.native.routes import native_routes
+from oldman_server.response import text
 
+from test_sanic_http1 import read_response, run
 
 numbers = count()
 
@@ -142,3 +144,30 @@ def test_a_table_goes_with_its_router():
     del router
     gc.collect()
     assert gone() is None
+
+
+def test_a_url_asked_for_again_is_not_matched_again():
+    calls = []
+
+    def costly(value):
+        calls.append(value)
+        return value.upper()
+
+    def app_factory(name):
+        app = OldmanServer(name, configure_logging=False)
+        app.router.register_pattern("costly", costly, r"^[a-z]+$")
+
+        @app.get("/<name:costly>")
+        async def get(request, name):
+            return text(name)
+        return app
+
+    async def ask(reader, writer):
+        answers = []
+        for path in ["/a"] * 5 + ["/b"] * 5 + ["/a"]:
+            writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            answers.append((await read_response(reader))[2])
+        return answers
+
+    assert run("native_routes_again", ask, app_factory=app_factory) == [[b"A"] * 5 + [b"B"] * 5 + [b"A"]]
+    assert calls == ["a", "b"]

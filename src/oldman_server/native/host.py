@@ -1051,24 +1051,24 @@ class NativeApplication:
                         raise _Answered
                     router = app.router
                     # While its route table stands, and unless a route names a
-                    # Host, the router keeps its routes in native form; and for
-                    # what those leave to it, the results of router.get().
+                    # Host, the router keeps the routes found for the last URLs
+                    # and, for a URL not among them, its routes in native form;
+                    # router.get() finds what those leave to it.
                     routes = router._native_routes
                     if (self._standard_router and routes is not None
                             and request._headers is _NATIVE_UNSET):
-                        path = request._parsed_url.path
-                        table = router._native_table
-                        if table is None:
-                            table = router._native_table = native_routes(router)
-                        found = table.get(path, request.method)
+                        key = path, method = request._parsed_url.path, request.method
+                        found = routes.get(key)
                         if found is None:
-                            key = (path, request.method)
-                            found = routes.get(key)
+                            table = router._native_table
+                            if table is None:
+                                table = router._native_table = native_routes(router)
+                            found = table.get(path, method)
                             if found is None:
-                                found = router.get(request.path, request.method, None)
-                                if len(routes) >= 1024:
-                                    routes.clear()
-                                routes[key] = found
+                                found = router.get(request.path, method, None)
+                            if len(routes) >= 1024:
+                                routes.clear()
+                            routes[key] = found
                         route, handler, kwargs = found
                     else:
                         route, handler, kwargs = router.get(
