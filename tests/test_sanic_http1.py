@@ -1091,6 +1091,16 @@ def test_requests_in_flight_have_no_limit_by_default(caplog):
     assert limit_warnings(caplog) == []
 
 
+def test_a_limit_below_the_number_of_shards_leaves_each_its_request(caplog):
+    # A shard without one refused every request of its connections.
+    async def small(reader, writer):
+        writer.write(b"GET /small HTTP/1.1\r\nHost: x\r\n\r\n")
+        return (await read_response(reader))[0]
+
+    assert run("http1_limit_shards", *[small] * 6, max_requests=1) == [200] * 6
+    assert limit_warnings(caplog) == []
+
+
 def test_requests_beyond_a_limit_are_refused_with_a_warning(caplog):
     # Six at once where two fit (one per shard, or two on the only one): by
     # the number in flight, then by the memory they reserve (8 KiB each).

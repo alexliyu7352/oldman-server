@@ -331,6 +331,8 @@ struct Shared {
         : config(std::move(c)), shard_count(n), notify(std::move(wake)), same_thread(same) {
         // Before any shard runs: the status lines take their phrases from it.
         http1::set_reason_phrases(config.reason_phrases);
+        // One for each shard at least: a connection stays with its shard.
+        config.max_requests = std::max<size_t>(config.max_requests, n);
         for (unsigned i=0; i<n; ++i) {
             auto x = std::make_unique<Counts>();
             x->limit_count = config.max_requests / n + (i < config.max_requests % n);
