@@ -116,14 +116,13 @@ public:
                 while (count < most && node.set.has(text[at + count])) ++count;
                 steps -= static_cast<std::int64_t>(count / 8);
                 if (count < node.min) return Answer::no;
-                for (const auto& next = nodes[node.next];; --count) {
+                for (const auto& next = nodes[node.next];; --count, --steps) {
                     if (may(next, at + count)) {
                         if (count == node.min) break;  // the last way: without a call
                         if (const auto answer = attempt(node.next, at + count); answer != Answer::no) return answer;
                     } else if (count == node.min) {
                         return Answer::no;
                     }
-                    if (--steps < 0) return Answer::unknown;
                 }
                 at += count;
                 break;
@@ -137,12 +136,11 @@ public:
                 std::size_t count = 0;
                 for (; count < node.min; ++count)
                     if (at + count == text.size() || !node.set.has(text[at + count])) return Answer::no;
-                for (const auto& next = nodes[node.next];; ++count) {
+                for (const auto& next = nodes[node.next];; ++count, --steps) {
                     if (may(next, at + count))
                         if (const auto answer = attempt(node.next, at + count); answer != Answer::no) return answer;
                     if (count == node.max || at + count == text.size() || !node.set.has(text[at + count]))
                         return Answer::no;
-                    if (--steps < 0) return Answer::unknown;
                 }
             }
             case Node::either:

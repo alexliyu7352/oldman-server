@@ -3,6 +3,7 @@ from functools import partial
 import gc
 from itertools import count
 import random
+import time
 import weakref
 
 import pytest
@@ -70,6 +71,7 @@ def test_what_it_finds_and_what_it_leaves_to_python():
         "/x/min.js": {"name": "min", "ext": "js"}, "/x/A.JS": {"name": "A", "ext": "JS"},
         "/v1.0/-7/a/b/c.d.js": {"n": -7, "path": "a/b", "name": "c.d", "ext": "js"},
         "/user/7/": {"id": "7"}, "/file/a/": {"path": "a/"}, "/q/a%20b%zz%E4%B8%AD": {"text": "a b%zz\u4e2d"},
+        "/q/%ffa%E4": {"text": "\ufffda\ufffd"},
         "/r/ab": {"code": "ab"}, "/r/A/b/c": {"a": "A", "b": "b/c"},
     }.items():
         assert compare(table, router, path)[2] == params, path
@@ -80,6 +82,15 @@ def test_what_it_finds_and_what_it_leaves_to_python():
                          ("/v1x0/7/a/b.js", "GET"), ("/v1.0/7/b.js", "GET"), ("/v1.0/1_0/a/b.js", "GET"), ("/v1.0/7/a/b.JS", "GET"),
                          ("/none", "GET"), ("", "GET"), ("*", "OPTIONS"), ("/" + "a/" * 40, "GET")):
         assert compare(table, router, path, method) is None, path
+
+
+def test_a_fixed_text_is_not_always_before_a_type():
+    # Of the segments after <a>, those that no route ends with are first.
+    router = make(("/<a>/b", {}), ("/<a>/b/<c>", {}), ("/<a>/<b:int>", {}), ("/<a>/<d>/c", {}))
+    table = native_routes(router)
+    assert compare(table, router, "/a/b/c")[2] == {"a": "a", "d": "b"}
+    assert compare(table, router, "/a/b/x")[2] == {"a": "a", "c": "x"}
+    assert compare(table, router, "/a/b")[2] == {"a": "a"}
 
 
 def test_an_error_of_a_parameter_type_is_raised_as_in_python():
@@ -191,7 +202,7 @@ def test_routes_of_a_host():
 
 
 EXPRESSIONS = {  # and what they match
-    r"[a-z]+\d+": ["ab12", "x1"], r"(?P<x>\d+)-\w+": ["12-ab", "1-_"], r"\w+(?:-\w+)*": ["how-to-1", "a"],
+    r"[a-z]+\d+": ["ab12", "x1"], r"[a-z]+\d": ["ab1", "z9"], r"(?P<x>\d+)-\w+": ["12-ab", "1-_"], r"\w+(?:-\w+)*": ["how-to-1", "a"],
     r"[^/]{2,4}": ["ab", "a.b!"], r"(?i:ab|cd)\d?": ["aB1", "CD"], r"(?!ab)\w+": ["ba", "aab"], r"\S*?1": ["1", "a11"],
     r"(?:a|ab)(?:c|bcd)": ["abcd", "abc", "ac"], r"a*+b": ["aab", "b"], r"(?>a+)b": ["aab"], r"(?P<x>a|b)?c": ["ac", "c"],
     r"[\w.-]+@[\w.]+": ["a.b@c.d"], r"(?:a?b?){2}": ["abab", "ba", "a"], r"\d{4}-\d{2}": ["2024-05"], r"(?s:.)": ["x", "!"],
@@ -225,6 +236,31 @@ def test_what_takes_an_expression_long_is_left_to_python():
     for path in "/" + "a" * 18 + "!b", "/" + "c" * 300:
         assert table.get(path.encode(), "GET", None) is None
     assert outcome(router, "/" + "c" * 300, "GET")[2] == {"x": "c" * 300}
+
+
+@pytest.mark.parametrize("long", ["(?:a+)+b", "(?:a|aa)+b", "(?:a+?)+?b"])
+def test_what_was_left_is_not_taken_for_no_match(long):
+    router = make((f"/<x:{long}|a+c>", {}), ("/<y:path>", {}))
+    path = "/" + "a" * 18 + "c"
+    assert native_routes(router).get(path.encode(), "GET", None) is None
+    assert outcome(router, path, "GET")[2] == {"x": path[1:]}
+
+
+def test_what_is_too_deep_is_not_taken_for_no_match():
+    router = make((r"/<x:(?:a-)+b>", {}), ("/<y:path>", {}))
+    table = native_routes(router)
+    assert compare(table, router, "/" + "a-" * 90 + "b")[2].keys() == {"x"}
+    path = "/" + "a-" * 250 + "b"
+    assert table.get(path.encode(), "GET", None) is None
+    assert outcome(router, path, "GET")[2] == {"x": path[1:]}
+
+
+@pytest.mark.parametrize("route", ["/<x:int>", "/<x:path>/end", r"/<x:[a-z/]+\d>"])
+def test_slashes_at_the_end_take_no_time_each(route):
+    table = native_routes(make((route, {})))
+    started = time.thread_time()
+    assert table.get(b"/a" + b"/" * 60000, "GET", None) is None
+    assert time.thread_time() - started < .1
 
 
 def test_a_long_path_stays_in_the_table():
@@ -331,6 +367,23 @@ def test_a_path_is_remembered_for_its_method_and_host():
 def test_nothing_is_remembered():
     assert table_of_costly(0)("/a", "/a") == ["a", "a"]
     assert table_of_costly(8, cache_match=False)("/a", "/a", "/a/b", "/a/b") == ["a"] * 4
+
+
+def test_a_route_that_is_not_kept_after_one_that_would_be():
+    first, second, app = [], [], new_app()
+    app.router.register_pattern("second", costly(second), r"^[a-z]+$")
+
+    def number(value):
+        first.append(value)
+        return int(value)
+
+    app.router.register_pattern("first", number, r"^[a-z]+$")
+    app.router.add("/<a:first>", ["GET"], lambda request, a: ...)
+    app.router.add("/<b:second>", ["GET"], lambda request, b: ..., cache_match=False)
+    app.router.finalize()
+    table = native_routes(app.router)
+    assert [table.get(b"/x", "GET", None)[2] for _ in range(2)] == [{"b": "X"}] * 2
+    assert first == second == ["x", "x"]
 
 
 @pytest.mark.parametrize("how", ["route", "add_route", "get", "blueprint", "websocket"])

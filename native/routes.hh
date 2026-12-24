@@ -434,8 +434,7 @@ public:
     Found run() {
         for (auto path = asked;;) {
             const bool shorter = path.size() != asked.size();
-            // (An empty path, from one of slashes only, has a segment as "/" has.)
-            if (const auto fixed = table.paths.find(path.empty() ? "/" : path); fixed != table.paths.end()) {
+            if (const auto fixed = table.paths.find(path); fixed != table.paths.end()) {
                 for (const auto& one : fixed->second) {
                     if (one.method != method) continue;
                     if (shorter && one.exact) return Found::no;
@@ -471,6 +470,7 @@ private:
     }
     Found in_tree(std::string_view path) {
         match.clear();
+        // (An empty path, from one of slashes only, has a segment as "/" has.)
         const auto rest = path.empty() ? path : path.substr(1);
         for (std::size_t start = 0; start <= rest.size();) {
             if (match.count == table.depth) return Found::no;
