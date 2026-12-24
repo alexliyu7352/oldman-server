@@ -544,7 +544,7 @@ def _slot_state(request):
             value = object.__getattribute__(request, name)
         except AttributeError:
             value = "<unset>"
-        state[name] = repr(value) if name == "_parsed_url" else value
+        state[name] = value
     return state
 
 
@@ -557,9 +557,7 @@ def test_native_fields_constructor_matches_general_constructor():
     general_state, fast_state = _slot_state(general), _slot_state(fast)
     assert general_state.keys() == fast_state.keys()
     for name in general_state:
-        if name == "_parsed_url":
-            assert (general._parsed_url.path, general._parsed_url.query) == (fast._parsed_url.path, fast._parsed_url.query)
-        elif name == "_match_info":
+        if name == "_match_info":
             assert general._match_info == fast._match_info == {} and general._match_info is not fast._match_info
         else:
             assert general_state[name] == fast_state[name], name
@@ -571,21 +569,16 @@ def test_native_fields_constructor_matches_general_constructor():
         assert type(general_error.value) is type(fast_error.value)
 
 
-def test_native_targets_share_their_parse_but_not_a_rewrite(query_app):
+def test_a_rewrite_is_of_its_request_only(query_app):
     def make(target):
         return Request._from_native_fields(target, "1.1", "GET", query_app, ObservedRequest(target=target))
     first, second = make(b"/same?q=1"), make(b"/same?q=1")
-    assert first._parsed_url is second._parsed_url  # parsed once
     first._set_path("/other")
     assert (first.path, second.path) == ("/other", "/same")
     assert (first.query_string, second.query_string) == ("q=1", "q=1")
     assert make(b"/same?q=1").path == "/same"
-    # Long targets are parsed for each request; invalid ones are never kept.
-    long = b"/" + b"x" * 300
-    assert make(long)._parsed_url is not make(long)._parsed_url
-    for _ in range(2):
-        with pytest.raises(BadURL):
-            make(b"/bad url")
+    with pytest.raises(BadURL):
+        make(b"/bad url")
 
 
 def test_native_fields_constructor_keeps_subclass_initializers():

@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from oldman_server.app import OldmanServer
     from oldman_server.config import Config
 
+import re
 import uuid
 
 from urllib.parse import parse_qs, parse_qsl, urlunparse
@@ -83,12 +84,26 @@ else:
 
 _NATIVE_UNSET = object()
 
-# Request target bytes -> its parse_url() result, for the native host's
-# requests: a URL is immutable (a rewrite replaces it), so requests for the same
-# target share one. Bounded in entries and in target length; invalid targets
-# are not kept.
-_PARSED_URLS: dict[bytes, Any] = {}
-_PARSED_URL_MAX = 256
+# A request target that is a path, and perhaps a query, of the characters that
+# parse_url() takes, which finds the path to end at the first "?".
+# (native/bridge.cc has the same check.)
+_plain_target = re.compile(rb"/[!\"$-~]*").fullmatch
+
+
+def _read_target(url: bytes) -> Any:
+    """What a request keeps of its target: a plain one as it came, and what
+    parse_url() makes of any other."""
+    # httptools.parse_url stores URL component offsets and lengths as
+    # uint16, so a longer URL would silently wrap and truncate the path
+    # or query string. Reject it instead of routing on a corrupted path.
+    if len(url) > 65535:
+        raise URITooLong("URL exceeds the maximum size of 65535 bytes")
+    if _plain_target(url):
+        return url
+    try:
+        return parse_url(url)
+    except HttpParserInvalidURLError:
+        raise BadURL(f"Bad URL: {url.decode(errors='backslashreplace')}")
 
 
 class Request(Generic[sanic_type, ctx_type]):
@@ -117,7 +132,7 @@ class Request(Generic[sanic_type, ctx_type]):
         "_ctx",
         "_id",
         "_ip",
-        "_parsed_url",
+        "_target",  # _read_target()
         "_port",
         "_protocol",
         "_remote_addr",
@@ -168,16 +183,7 @@ class Request(Generic[sanic_type, ctx_type]):
         _native_request: Any = None,
     ):
         self.raw_url = url_bytes
-        # httptools.parse_url stores URL component offsets and lengths as
-        # uint16, so a longer URL would silently wrap and truncate the path
-        # or query string. Reject it instead of routing on a corrupted path.
-        if len(url_bytes) > 65535:
-            raise URITooLong("URL exceeds the maximum size of 65535 bytes")
-        try:
-            self._parsed_url = parse_url(url_bytes)
-        except HttpParserInvalidURLError:
-            url = url_bytes.decode(errors="backslashreplace")
-            raise BadURL(f"Bad URL: {url}")
+        self._target = _read_target(url_bytes)
         self._id: uuid.UUID | str | int | None = None
         self._name: str | None = None
         self.app = app
@@ -247,21 +253,8 @@ class Request(Generic[sanic_type, ctx_type]):
         if cls is not Request:
             return cls(url_bytes, None, version, method, None, app,
                        _native_request=native)
-        if len(url_bytes) > 65535:
-            raise URITooLong("URL exceeds the maximum size of 65535 bytes")
         self = object.__new__(cls)
-        parsed = _PARSED_URLS.get(url_bytes)
-        if parsed is None:
-            try:
-                parsed = parse_url(url_bytes)
-            except HttpParserInvalidURLError:
-                url = url_bytes.decode(errors="backslashreplace")
-                raise BadURL(f"Bad URL: {url}")
-            if len(url_bytes) <= _PARSED_URL_MAX:
-                if len(_PARSED_URLS) >= 1024:
-                    _PARSED_URLS.clear()
-                _PARSED_URLS[url_bytes] = parsed
-        self._parsed_url = parsed
+        self._target = _read_target(url_bytes)
         self.raw_url = url_bytes
         self._id = self._name = None
         self.app = app
@@ -330,7 +323,9 @@ class Request(Generic[sanic_type, ctx_type]):
         query string and fragment stay, raw_url keeps what the client sent."""
         if not isinstance(path, str) or not path.startswith("/"):
             raise ServerError(f"A rewritten path must start with '/': {path!r}")
-        url = self._parsed_url
+        url = self._target
+        if type(url) is bytes:
+            url = parse_url(url)
         target = path.encode("utf-8")
         if url.schema:  # an absolute-form request target
             authority = url.host or b""
@@ -342,7 +337,7 @@ class Request(Generic[sanic_type, ctx_type]):
         if url.fragment:
             target += b"#" + url.fragment
         try:
-            self._parsed_url = parse_url(target)
+            self._target = parse_url(target)
         except HttpParserInvalidURLError:
             raise ServerError(f"A rewritten path is not a valid URL path: {path!r}")
 
@@ -1080,7 +1075,10 @@ class Request(Generic[sanic_type, ctx_type]):
         Returns:
             str: Path of the local HTTP request
         """
-        return self._parsed_url.path.decode("utf-8")
+        target = self._target
+        if type(target) is bytes:
+            return target.partition(b"?")[0].decode("utf-8")
+        return target.path.decode("utf-8")
 
     @property
     def network_paths(self) -> list[Any] | None:
@@ -1239,10 +1237,10 @@ class Request(Generic[sanic_type, ctx_type]):
         Returns:
             str: Representation of the requested query
         """
-        if self._parsed_url.query:
-            return self._parsed_url.query.decode("utf-8")
-        else:
-            return ""
+        target = self._target
+        if type(target) is bytes:
+            return target.partition(b"?")[2].decode("utf-8")
+        return target.query.decode("utf-8") if target.query else ""
 
     @property
     def url(self) -> str:

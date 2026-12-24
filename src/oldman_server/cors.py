@@ -301,7 +301,7 @@ class CorsTable:
             method, host = method.strip().upper(), request._get_routing_host()
             table = app.router._native_table
             try:
-                route, _, _ = (table and table.get(request._parsed_url.path, method, host)
+                route, _, _ = (table and table.get(request.path.encode(), method, host)
                                or app.router.get(request.path, method, host))
             except (NotFound, MethodNotAllowed):
                 return False

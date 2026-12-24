@@ -1,6 +1,8 @@
 """The flat path's native calls must leave the same state as the Python they replace."""
 import asyncio
 
+from httptools import parse_url
+from httptools.parser.errors import HttpParserInvalidURLError
 import pytest
 from oldman_server import Blueprint, OldmanServer
 from oldman_server.exceptions import BadURL, URITooLong
@@ -12,7 +14,7 @@ from oldman_server.native import _native
 from oldman_server.native.engine import ApplicationRequest, Engine
 from oldman_server.native.host import NativeApplication, _BufferedExchange, _sent_content_type
 from oldman_server.request import Request
-from oldman_server.request.types import _PARSED_URLS, _PARSED_URL_MAX
+from oldman_server.request.types import _read_target
 
 _UNSET = object()
 
@@ -50,15 +52,13 @@ def python_prepare(request, app, max_body, request_max_size):
     ("POST", b"/user", b""),
     ("POST", b"/echo", b"a body"),
     ("DELETE", b"/a/b/c?", b""),
+    ("GET", b"http://h:1/a?b#c", b""),
 ])
 def test_sanic_prepare_assigns_what_the_python_path_assigns(method, target, body):
     app, max_body, request_max_size = object(), 1 << 20, float("inf")
-    _PARSED_URLS.pop(target, None)
     first = native(method, target, body)
     second = native(method, target, body)
-    # Not parsed yet: parsed here, and kept for the next request.
     made, exchange, token = second.sanic_prepare(app, max_body, request_max_size)
-    assert (target in _PARSED_URLS) is (len(target) <= _PARSED_URL_MAX)
     expected, expected_exchange = python_prepare(first, app, max_body, request_max_size)
     assert type(made) is Request and type(exchange) is _BufferedExchange
     assert Request._current.get() is made  # set as the Python path sets it
@@ -71,8 +71,11 @@ def test_sanic_prepare_assigns_what_the_python_path_assigns(method, target, body
             assert got[name] is exchange
         elif name == "_native_request":
             assert want[name] is first and got[name] is second
-        elif name in ("app", "_parsed_url"):
-            assert got[name] is want[name]  # the same app, the one cached parse
+        elif name == "app":
+            assert got[name] is want[name]
+        elif name == "_target" and type(want[name]) is not bytes:
+            assert type(got[name]) is type(want[name])
+            assert (got[name].path, got[name].query) == (want[name].path, want[name].query)
         elif name == "_match_info":
             assert got[name] == want[name] == {} and got[name] is not want[name]
         else:
@@ -90,12 +93,34 @@ def test_sanic_prepare_assigns_what_the_python_path_assigns(method, target, body
         expected.path, expected.query_string, expected.headers["host"])
 
 
-def test_sanic_prepare_keeps_a_bounded_number_of_parsed_targets():
-    _PARSED_URLS.clear()
-    for number in range(1100):
-        *_, token = native("GET", b"/kept/%d" % number).sanic_prepare(None, 1, 1)
-        Request._current.reset(token)
-    assert len(_PARSED_URLS) == 1100 - 1024 and b"/kept/1099" in _PARSED_URLS
+def test_targets_are_read_as_parse_url_reads_them():
+    starts = b"/", b"/a", b"//", b"/a?", b"/a?b", b"/?", b"/a:80/", b"//h:80", b"/@", b"/a?b?", b"*", b"a:80", b"http://h/a?b"
+    ends = b"", b"z", b"?", b"/", b"@h", b":1"
+    targets = [start + bytes([byte]) + end for start in starts for byte in range(256) for end in ends]
+    plain = 0
+    for target in targets:
+        try:
+            url = parse_url(target)
+        except HttpParserInvalidURLError:
+            url = None
+        made = native("GET", target).sanic_prepare(None, 1, 1)
+        if made is None:
+            assert url is None, target
+            with pytest.raises(BadURL):
+                _read_target(target)
+            continue
+        assert url is not None, target
+        Request._current.reset(made[2])
+        kept = _read_target(target)
+        assert type(kept) is type(made[0]._target), target
+        if type(kept) is bytes:
+            plain += 1
+            assert kept == made[0]._target == target
+            assert not (url.schema or url.host or url.port or url.fragment or url.userinfo), target
+        if url.path and (url.path + (url.query or b"")).isascii():
+            assert (made[0].path, made[0].query_string) == (
+                url.path.decode(), (url.query or b"").decode()), target
+    assert plain > 4000
 
 
 def test_sanic_prepare_leaves_a_refused_request_to_the_python_path():
@@ -106,7 +131,7 @@ def test_sanic_prepare_leaves_a_refused_request_to_the_python_path():
     with pytest.raises(URITooLong):
         python_prepare(request, app, 1, 1)
     request = native("GET", b"no url")
-    assert request.sanic_prepare(app, 1, 1) is None and b"no url" not in _PARSED_URLS
+    assert request.sanic_prepare(app, 1, 1) is None
     with pytest.raises(BadURL):
         python_prepare(request, app, 1, 1)
     # Metadata the adapter requires: the same error either way.

@@ -388,7 +388,6 @@ struct SanicTypes {
     PyTypeObject* exchange = nullptr;  // _BufferedExchange
     PyObject* unset = nullptr;  // _NATIVE_UNSET
     PyObject* stage_handler = nullptr;  // Stage.HANDLER
-    PyObject* parsed_urls = nullptr;  // _PARSED_URLS: target bytes -> parse_url()
     PyObject* parse_url = nullptr;
     PyObject* current = nullptr;  // Request._current
     PyObject* empty = nullptr;
@@ -407,7 +406,7 @@ struct SanicTypes {
         Py_ssize_t body, manually_set, initialized, raw_body, use_dumps, use_dumps_kwargs;
     } j;
     struct {
-        Py_ssize_t parsed_url, raw_url, id, name, app, native_request, headers, transport, conn_info,
+        Py_ssize_t target, raw_url, id, name, app, native_request, headers, transport, conn_info,
             version, method, head, body, ctx, parsed_accept, parsed_args, parsed_not_grouped_args,
             parsed_cookies, parsed_credentials, parsed_files, parsed_form, parsed_forwarded, parsed_json,
             parsed_token, request_middleware_started, response_middleware_started, responded, route, stream,
@@ -431,14 +430,14 @@ Py_ssize_t slot_offset(PyTypeObject* type, const char* name) {
 }
 
 void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, py::handle stage_handler,
-                     py::handle parsed_urls, py::handle current, py::handle http_response,
+                     py::handle current, py::handle http_response,
                      py::handle json_response, py::handle stage_idle, py::handle sent_types,
                      py::handle sent_content_type, py::handle parse_url, py::handle json_dumps) {
-    if (!PyType_Check(request.ptr()) || !PyType_Check(exchange.ptr()) || !PyDict_CheckExact(parsed_urls.ptr())
+    if (!PyType_Check(request.ptr()) || !PyType_Check(exchange.ptr())
             || !PyContextVar_CheckExact(current.ptr()) || !PyType_Check(http_response.ptr())
             || !PyType_Check(json_response.ptr()) || !PyDict_CheckExact(sent_types.ptr())
             || !PyCallable_Check(sent_content_type.ptr()) || !PyCallable_Check(parse_url.ptr()))
-        throw py::type_error("set_sanic_types(Request, _BufferedExchange, unset, Stage.HANDLER, dict, ContextVar, "
+        throw py::type_error("set_sanic_types(Request, _BufferedExchange, unset, Stage.HANDLER, ContextVar, "
                              "HTTPResponse, JSONResponse, Stage.IDLE, dict, _sent_content_type, parse_url, "
                              "json_dumps)");
     auto* r = reinterpret_cast<PyTypeObject*>(request.ptr());
@@ -450,7 +449,7 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     if (!PyType_IsSubtype(j, h)) throw py::type_error("JSONResponse must be an HTTPResponse");
     sanic.j = {slot_offset(j, "_body"), slot_offset(j, "_body_manually_set"), slot_offset(j, "_initialized"),
                slot_offset(j, "_raw_body"), slot_offset(j, "_use_dumps"), slot_offset(j, "_use_dumps_kwargs")};
-    sanic.r = {slot_offset(r, "_parsed_url"), slot_offset(r, "raw_url"), slot_offset(r, "_id"),
+    sanic.r = {slot_offset(r, "_target"), slot_offset(r, "raw_url"), slot_offset(r, "_id"),
                slot_offset(r, "_name"), slot_offset(r, "app"), slot_offset(r, "_native_request"),
                slot_offset(r, "_headers"), slot_offset(r, "_transport"), slot_offset(r, "_conn_info"),
                slot_offset(r, "version"), slot_offset(r, "method"), slot_offset(r, "_head"),
@@ -473,7 +472,6 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.exchange = reinterpret_cast<PyTypeObject*>(keep(exchange));
     sanic.unset = keep(unset);
     sanic.stage_handler = keep(stage_handler);
-    sanic.parsed_urls = keep(parsed_urls);
     sanic.current = keep(current);
     sanic.empty = py::bytes().release().ptr();
     sanic.minus_one = py::int_(-1).release().ptr();
@@ -504,6 +502,16 @@ inline void fill(PyObject* object, Py_ssize_t offset, PyObject* value) {
     *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(object) + offset) = Py_NewRef(value);
 }
 
+// A target that Request keeps as it came (_plain_target in request/types.py):
+// a path, and perhaps a query, which parse_url() would find to end where the
+// first "?" is.
+bool plain_target(std::string_view target) {
+    if (target.empty() || target.front() != '/') return false;
+    bool plain = true;
+    for (const unsigned char c : target) plain &= c > ' ' && c < 0x7f && c != '#';
+    return plain;
+}
+
 // request.sanic_prepare(app, max_body, request_max_size): the Request and
 // _BufferedExchange the framework host makes for this request, with the
 // same slots Request._from_native_fields and _BufferedExchange.__init__
@@ -524,17 +532,12 @@ PyObject* request_sanic_prepare(PyObject* self, PyObject* const* args, Py_ssize_
         r.validate_sanic_request();
         if (r.target.size() > 65535) return py::none();
         py::bytes url(r.target);
-        auto parsed = py::reinterpret_borrow<py::object>(PyDict_GetItemWithError(sanic.parsed_urls, url.ptr()));
-        if (!parsed) {
-            if (PyErr_Occurred()) throw py::error_already_set();
-            parsed = py::reinterpret_steal<py::object>(PyObject_CallOneArg(sanic.parse_url, url.ptr()));
-            if (!parsed) {
+        py::object target = url;
+        if (!plain_target(r.target)) {
+            target = py::reinterpret_steal<py::object>(PyObject_CallOneArg(sanic.parse_url, url.ptr()));
+            if (!target) {
                 PyErr_Clear();
                 return py::none();
-            }
-            if (r.target.size() <= 256) {  // _PARSED_URL_MAX; _from_native_fields keeps it the same way
-                if (PyDict_GET_SIZE(sanic.parsed_urls) >= 1024) PyDict_Clear(sanic.parsed_urls);
-                if (PyDict_SetItem(sanic.parsed_urls, url.ptr(), parsed.ptr()) < 0) throw py::error_already_set();
             }
         }
         py::str version(r.http_version), method(r.method);
@@ -546,7 +549,7 @@ PyObject* request_sanic_prepare(PyObject* self, PyObject* const* args, Py_ssize_
         PyObject* q = request.ptr();
         PyObject* x = exchange.ptr();
         const auto& o = sanic.r;
-        fill(q, o.parsed_url, parsed.ptr());
+        fill(q, o.target, target.ptr());
         fill(q, o.raw_url, url.ptr());
         fill(q, o.id, Py_None);
         fill(q, o.name, Py_None);

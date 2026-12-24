@@ -433,7 +433,7 @@ def test_a_cache_size_that_is_none(size):
         run(f"native_routes_size_{next(numbers)}", app_factory=app_factory)
 
 
-@pytest.mark.parametrize("how", ["int", "headers read before routing", "a host", "preflight"])
+@pytest.mark.parametrize("how", ["int", "a query", "a full URL", "headers read before routing", "a host", "preflight"])
 def test_ordinary_requests_do_not_ask_the_python_router(monkeypatch, how):
     asked = []
 
@@ -459,7 +459,11 @@ def test_ordinary_requests_do_not_ask_the_python_router(monkeypatch, how):
         answers = []
         for n in range(3):
             head = f"GET /{n} HTTP/1.1\r\nHost: x\r\n"
-            if how == "preflight":
+            if how == "a query":
+                head = f"GET /{n}?a=/x?y HTTP/1.1\r\nHost: x\r\n"
+            elif how == "a full URL":
+                head = f"GET http://x/{n}?a HTTP/1.1\r\nHost: x\r\n"
+            elif how == "preflight":
                 head = f"OPTIONS /{n} HTTP/1.1\r\nHost: x\r\nOrigin: http://o\r\nAccess-Control-Request-Method: GET\r\n"
             writer.write((head + "\r\n").encode())
             answers.append((await read_response(reader))[::2])

@@ -760,7 +760,8 @@ inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* 
     }
     const std::string_view method(data, static_cast<std::size_t>(size));
     if (!PyBytes_CheckExact(target)) Py_RETURN_NONE;
-    const std::string_view path(PyBytes_AS_STRING(target), static_cast<std::size_t>(PyBytes_GET_SIZE(target)));
+    std::string_view path(PyBytes_AS_STRING(target), static_cast<std::size_t>(PyBytes_GET_SIZE(target)));
+    path = path.substr(0, path.find('?'));
     // (A line feed is not in a <name:path>, and could be after its end.)
     if (path.empty() || path.front() != '/' || !ascii(path) || std::memchr(path.data(), '\n', path.size()))
         Py_RETURN_NONE;
@@ -775,6 +776,7 @@ inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* 
     return result;
 }
 // table.get(path, method, host): (route, route.handler, params), or None.
+// The path may have its query after it.
 // `host`: None unless the router's routes ask for one.
 inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
     auto* table = reinterpret_cast<TableObject*>(self)->table;

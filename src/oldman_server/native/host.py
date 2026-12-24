@@ -31,7 +31,7 @@ from oldman_server.log import access_logger, error_logger, server_logger, websoc
 from oldman_server.middleware import Middleware
 from oldman_server.models import server_types
 from oldman_server.request import Request
-from oldman_server.request.types import _NATIVE_UNSET, _PARSED_URLS
+from oldman_server.request.types import _NATIVE_UNSET
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, JSONResponse, ResponseStream
 from oldman_server.response import convenience as _convenience
 from oldman_server.response.types import HEADER_TRANSLATION_TABLE, _SentContentType
@@ -1064,7 +1064,9 @@ class NativeApplication:
                     # While its route table stands, its routes in native form
                     # answer; router.get() then has the errors to raise.
                     if self._standard_router and router.finalized:
-                        path, method = request._parsed_url.path, request.method
+                        path, method = request._target, request.method
+                        if type(path) is not bytes:  # not plain
+                            path = path.path
                         table = router._native_table or build_routes(app)
                         host = request._get_routing_host() if router._routing_requires_host else None
                         found = table.get(path, method, host)
@@ -1675,7 +1677,7 @@ async def serve(app, config):
 
 # NativeApplication._call_flat's request and response, as sanic_prepare and
 # sanic_finish handle them.
-_native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER, _PARSED_URLS,
+_native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER,
                         Request._current, HTTPResponse, JSONResponse, Stage.IDLE, _SENT_CONTENT_TYPES,
                         _sent_content_type, parse_url, json_dumps)
 # json(), text(), raw() and html() make their responses natively.
