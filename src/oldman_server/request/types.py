@@ -340,7 +340,8 @@ class Request(Generic[sanic_type, ctx_type]):
             raise ServerError(f"A rewritten path is not a valid URL path: {path!r}")
 
     # Request classes of applications read this and set it, to route a request
-    # under another path.
+    # under another path. (What a class defines in its place is not asked:
+    # app.rewrite_path() is the way that is supported.)
     @property
     def _parsed_url(self) -> Any:
         target = self._target
