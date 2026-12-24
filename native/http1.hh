@@ -44,6 +44,14 @@ struct Head {
     // reports for the same input (BadRequest, PayloadTooLarge, ExpectationFailed).
     int error_status = 400;
     std::string error;
+    // As new, for the next request, with the memory of the fields of this one:
+    // half a KiB for the usual ten (what 64 take is the most it keeps).
+    void clear() {
+        auto fields = std::move(headers);
+        fields.clear();
+        *this = Head{};
+        if (fields.capacity() <= 64) headers = std::move(fields);
+    }
 };
 
 // Parses one request head from the start of `data`. `limit` bounds the head

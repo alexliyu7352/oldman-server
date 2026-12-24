@@ -1269,6 +1269,7 @@ public:
         unsigned sequence = 0;
         std::string buffer, output;
         size_t consumed = 0;
+        http1::Head head;
         // CORS: a preflight's Access-Control-Request-Method and -Headers.
         const bool cors_on = !config.cors_policies.empty();
         std::string cors_method, cors_request_headers;
@@ -1343,11 +1344,13 @@ public:
                 if (output.size() >= 65536) co_await flush_output(connection, output);
                 // Until this request's head is parsed, nothing is known of its origin.
                 if (cors_on) connection.origin.clear();
-                http1::Head head;
+                head.clear();
                 // No field count of its own: the size limit bounds the head, as in the framework's Http.
-                const auto parsed = http1::parse_head(std::string_view(buffer).substr(consumed),
-                                                      config.max_header_bytes,
-                                                      std::numeric_limits<size_t>::max(), head);
+                const auto parsed = buffer.size() == consumed
+                                        ? http1::Parse::incomplete
+                                        : http1::parse_head(std::string_view(buffer).substr(consumed),
+                                                            config.max_header_bytes,
+                                                            std::numeric_limits<size_t>::max(), head);
                 if (parsed == http1::Parse::incomplete) {
                     if (!send_now(connection, output)) co_await flush_output(connection, output);
                     buffer.erase(0, consumed);
