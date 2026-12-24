@@ -196,7 +196,9 @@ REGEX_TYPES_ANNOTATION = Dict[
 REGEX_TYPES: REGEX_TYPES_ANNOTATION = {
     "strorempty": (str, re.compile(r"^[^/]*$"), ParamInfo),
     "str": (nonemptystr, re.compile(r"^[^/]+$"), ParamInfo),
-    "ext": (ext, re.compile(r"^[^/]+\." + EXTENSION + r"$"), ExtParamInfo),
+    # (The last dot decides: with the dots of a.min.js in the extension, every
+    # one was tried against all that follows it.)
+    "ext": (ext, re.compile(r"^[^/]+\.[a-z0-9]+$"), ExtParamInfo),
     "slug": (slug, re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$"), ParamInfo),
     "alpha": (alpha, re.compile(r"^[A-Za-z]+$"), ParamInfo),
     "path": (str, re.compile(r"^[^/]?.*?$"), ParamInfo),

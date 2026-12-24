@@ -1,3 +1,4 @@
+from time import thread_time
 from unittest.mock import Mock
 
 import pytest
@@ -440,3 +441,48 @@ def test_ext_miss_names_the_path():
     with pytest.raises(NotFound) as error:
         router.get("/images/cat.jpg", "BASE")
     assert error.value.path == "/images/cat.jpg"
+
+
+@pytest.mark.parametrize(
+    "path, url",
+    (
+        ("/<folder:path>/<file:ext>", "/a/" + "x." * 3990 + "!"),
+        ("/<folder:path>/<file:ext=js>", "/a/" + "x." * 3990 + "!"),
+        ("/<file:ext>/<rest:path>", "/" + "x." * 3990 + "!/a"),
+    ),
+)
+def test_a_long_name_with_many_dots_is_soon_refused(handler, path, url):
+    # Each dot was tried with all that follows it: 0.2 to 0.5 seconds. Now
+    # well under 1 ms.
+    router = Router()
+    router.add(path, handler)
+    router.finalize()
+
+    start = thread_time()
+    with pytest.raises(NotFound):
+        router.get(url, "BASE")
+    assert thread_time() - start < 0.1
+
+
+@pytest.mark.parametrize(
+    "name, expected",
+    (
+        ("a.js", ("a", "js")),
+        ("a.min.js", ("a.min", "js")),
+        ("a..js", None),
+        ("a.Js", None),
+        ("a.js.", None),
+        (".js", None),
+    ),
+)
+def test_a_file_name_beside_a_path(handler, name, expected):
+    router = Router()
+    router.add("/<folder:path>/<file:ext>", handler)
+    router.finalize()
+
+    if expected is None:
+        with pytest.raises(NotFound):
+            router.get(f"/a/b/{name}", "BASE")
+    else:
+        params = router.get(f"/a/b/{name}", "BASE")[2]
+        assert (params["file"], params["ext"]) == expected
