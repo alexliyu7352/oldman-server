@@ -1,6 +1,7 @@
 import uuid
 from datetime import date
 from itertools import permutations
+from time import thread_time
 
 import pytest
 
@@ -596,3 +597,67 @@ def test_the_routes_of_one_path_name_their_parameters(handler, label):
     url = "/f/7" if label == "int" else "/f/xy"
     assert list(router.get(url, "GET")[2]) == ["one"]
     assert list(router.get(url, "POST")[2]) == ["two"]
+
+
+@pytest.mark.parametrize(
+    "path, url, expected",
+    (
+        ("/<a:path>/<b:path>/raw", "/x/y/z/raw", {"a": "x", "b": "y/z"}),
+        ("/<a:path>/<b:path>/raw", "//x/raw/raw", {"a": "", "b": "x/raw"}),
+        ("/<a:path>/x/<b:path>", "/a/xy/x/b/x/c", {"a": "a/xy", "b": "b/x/c"}),
+        ("/<a:path>/<n:int>/<b:path>/raw", "/7a/8/9/raw", {"a": "7a", "n": 8, "b": "9"}),
+        ("/<a:path>/<f:ext>/<b:path>", "/a/b.c/d.e/f", {"a": "a", "f": "b", "ext": "c", "b": "d.e/f"}),
+        ("/<a:path>/<v:[a-z/]+>/<b:path>/raw", "/a/b/c/d/raw", {"a": "a", "v": "b/c", "b": "d"}),
+        ("/<a:path>/<b:path>/<c:path>", "/x/y/z/w", {"a": "x", "b": "y", "c": "z/w"}),
+        ("/<a:path>/<b:path>/<c:path>", "/x/y", None),
+        ("/<a:path>/<v:own>/<b:path>/raw", "/a/x/7/raw", {"a": "a", "v": "x", "b": "7"}),
+    ),
+)
+def test_each_path_ends_at_the_first_place_that_fits(handler, path, url, expected):
+    router = Router()
+    router.register_pattern("own", str, r"^x(?:/7)?$")
+    router.add(path, handler)
+    router.finalize()
+
+    if expected is None:
+        with pytest.raises(NotFound):
+            router.get(url, "BASE")
+    else:
+        assert router.get(url, "BASE")[2] == expected
+
+
+@pytest.mark.parametrize(
+    "path, part, size",
+    (
+        ("/<a:path>/<b:path>/raw", "/x", 8000),
+        ("/<a:path>/x/<b:path>/raw", "/x", 8000),
+        ("/<a:path>/<v>/<b:path>/raw", "/x", 8000),
+        ("/<a:path>/<b:path>/<c:path>/raw", "/x", 600),
+    ),
+)
+def test_a_long_url_that_several_paths_could_share_is_soon_refused(handler, path, part, size):
+    # Every way to share it out was tried: half a second here, with three
+    # paths half an hour for the longest URL a server takes. Now well under
+    # 1 ms.
+    router = Router()
+    router.add(path, handler)
+    router.finalize()
+
+    start = thread_time()
+    with pytest.raises(NotFound):
+        router.get(part * (size // len(part)), "BASE")
+    assert thread_time() - start < 0.1
+
+
+def test_paths_of_a_router_with_a_delimiter_of_its_own(handler):
+    class Tilde(Router):
+        DEFAULT_METHOD = "BASE"
+
+        def __init__(self):
+            super().__init__(delimiter="~")
+
+    router = Tilde()
+    router.add("<a:path>~<v:str>~<b:path>~raw", handler)
+    router.finalize()
+
+    assert router.get("~x~x~x~raw", "BASE")[2] == {"a": "x", "v": "x", "b": "x"}

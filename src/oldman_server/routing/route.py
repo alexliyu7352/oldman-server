@@ -255,9 +255,10 @@ class Route:
         # would be a guess, and trying them all takes the square of the time.
         by_segment = []
         spanning = 0
+        start = None  # the <name:path> that a further one may follow
         self.own_patterns = {}
 
-        for part in self.parts:
+        for idx, part in enumerate(self.parts):
             if part.startswith("<"):
                 name, *_, pattern, __ = self.parse_parameter_string(part)
 
@@ -267,13 +268,27 @@ class Route:
                     components.append(f"(?P<{name}>{embedded(pattern)})")
                     by_segment.append(components[-1])
                     if pattern not in BUILTIN_PATTERNS:
+                        start = None
                         self.own_patterns[name] = pattern
                         by_segment[-1] = (
                             f"(?P<{name}>[^{re.escape(self.router.delimiter)}]*)"
                         )
                     elif pattern == REGEX_TYPES["path"][1]:
                         spanning += 1
+                        # (The built-in types end at a slash, whatever the
+                        # router's delimiter is.)
+                        if start is not None and self.router.delimiter == "/":
+                            # The first place where what stands between two
+                            # paths fits is the one: a later one leaves the
+                            # second path less, and that takes anything.
+                            # Trying them all takes a power of the length.
+                            components[start] = f"(?>{components[start]}"
+                            components[idx - 1] += (
+                                f"(?={self.router.delimiter}))"
+                            )
+                        start = idx
                     continue
+                start = None
                 compiled = re.compile(pattern)
                 if compiled.groups == 1:
                     if compiled.groupindex:
