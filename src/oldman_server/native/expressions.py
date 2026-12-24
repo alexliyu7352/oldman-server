@@ -18,17 +18,16 @@ class _Unknown(Exception):
     """A part that Python's engine has to match."""
 
 
-def structure(pattern, values=(), full=False):
+def structure(pattern, values=()):
     """What the compiled `pattern` matches in ASCII text without a line feed,
-    `values` the numbers of the groups asked for; `full`: as its fullmatch().
-    None when it has something that is left to Python's engine."""
+    `values` the numbers of the groups asked for. None when it has something
+    that is left to Python's engine."""
     if _parser is None:
         return None
     try:
-        items = _items(_parser.parse(pattern.pattern, pattern.flags), pattern.flags, tuple(values), True)
+        return _items(_parser.parse(pattern.pattern, pattern.flags), pattern.flags, tuple(values), True)
     except Exception:  # (as is what the parser gives)
         return None
-    return items + [(_END,)] if full else items
 
 
 def _items(tree, flags, values, single):
@@ -42,8 +41,11 @@ def _items(tree, flags, values, single):
             inner = _items(body, flags, values, False)
             if len(inner) == 1 and inner[0][0] == _TEXT and len(inner[0][1]) == 1:
                 inner = [_one(re.escape(inner[0][1]), flags & ~re.IGNORECASE)]
-            if not (len(inner) == 1 and inner[0][0] == _ONE) and not body.getwidth()[0]:
-                raise _Unknown  # when repeating nothing ends is a matter of its own
+            if not (len(inner) == 1 and inner[0][0] == _ONE) and (
+                    not body.getwidth()[0]  # when repeating nothing ends is a matter of its own
+                    # It does not go back to the time before, as in an atomic group.
+                    or name is _names.POSSESSIVE_REPEAT and least > 1):
+                raise _Unknown
             repeat = (_REPEAT, least, -1 if most is _names.MAXREPEAT else most,
                       name is not _names.MIN_REPEAT, inner)
             out.append((_ATOMIC, [repeat]) if name is _names.POSSESSIVE_REPEAT else repeat)
