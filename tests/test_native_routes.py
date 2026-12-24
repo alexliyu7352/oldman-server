@@ -442,6 +442,14 @@ def test_another_handler_in_the_place_of_a_remembered_routes():
     assert table.route(new_request(app.router, "/a")) is handler and calls == []
 
 
+def test_a_uuid_with_any_character_at_any_place():
+    router = make(("/<u:uuid>", {}))
+    table, text = native_routes(router), "12345678-1234-5678-9abc-def012345678"
+    for at in range(len(text)):
+        for character in "0f9aAF-gG:@`{% ":
+            compare(table, router, f"/{text[:at]}{character}{text[at + 1:]}")
+
+
 @pytest.mark.parametrize("path", ["/fixed", "/7", "/own/a"])
 def test_what_a_request_gets_is_its_own(path):
     app = new_app()

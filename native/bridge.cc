@@ -419,14 +419,9 @@ struct SanicTypes {
 } sanic;
 
 Py_ssize_t slot_offset(PyTypeObject* type, const char* name) {
-    auto descriptor = py::reinterpret_steal<py::object>(
-        PyObject_GetAttrString(reinterpret_cast<PyObject*>(type), name));
-    if (!descriptor) throw py::error_already_set();
-    if (!Py_IS_TYPE(descriptor.ptr(), &PyMemberDescr_Type))
-        throw py::type_error(std::string(type->tp_name) + "." + name + " is not a slot");
-    const auto* member = reinterpret_cast<PyMemberDescrObject*>(descriptor.ptr())->d_member;
-    if (member->type != Py_T_OBJECT_EX) throw py::type_error(std::string(name) + " is not an object slot");
-    return member->offset;
+    const auto offset = probe::routes::slot_of(type, name);
+    if (offset < 0) throw py::type_error(std::string(type->tp_name) + "." + name + " is not a slot");
+    return offset;
 }
 
 void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, py::handle stage_handler,

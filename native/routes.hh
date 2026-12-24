@@ -29,6 +29,20 @@ struct Owned {
     Owned(const Owned&) = delete;
     ~Owned() { Py_XDECREF(object); }
 };
+inline PyObject*& slot(PyObject* object, Py_ssize_t offset) {
+    return *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(object) + offset);
+}
+// Where an object of the type has what it keeps in that slot; -1 when it is no
+// slot, or not one of the type's.
+inline Py_ssize_t slot_of(PyTypeObject* type, const char* name) {
+    const Owned member{PyObject_GetAttrString(reinterpret_cast<PyObject*>(type), name)};
+    if (!member.object) PyErr_Clear();
+    if (!member.object || !Py_IS_TYPE(member.object, &PyMemberDescr_Type) ||
+        !PyType_IsSubtype(type, PyDescr_TYPE(member.object)))
+        return -1;
+    const auto* at = reinterpret_cast<PyMemberDescrObject*>(member.object)->d_member;
+    return at->type == Py_T_OBJECT_EX ? at->offset : -1;
+}
 // How the text of a parameter becomes its value.
 struct Type {
     enum Kind {
@@ -244,7 +258,7 @@ struct Match {
 };
 
 // ---- the types ----
-inline bool digit(char c) { return c >= '0' && c <= '9'; }
+constexpr bool digit(char c) { return c >= '0' && c <= '9'; }
 inline bool small(char c) { return c >= 'a' && c <= 'z'; }
 inline bool letter(char c) { return small(c) || (c >= 'A' && c <= 'Z'); }
 inline PyObject* string(std::string_view text) {
@@ -260,7 +274,7 @@ inline bool ascii(std::string_view text) {
     for (char c : text) all |= static_cast<unsigned char>(c);
     return !(all & 0x8080808080808080u);
 }
-inline int hexadecimal(char c) {
+constexpr int hexadecimal(char c) {
     if (digit(c)) return c - '0';
     c = static_cast<char>(c | 32);
     return c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
@@ -292,8 +306,8 @@ inline bool slug(std::string_view text) {
 // The two below: a value, or null without an exception for a spelling that is
 // not the usual one.
 inline PyObject* uuid(std::string_view text, PyObject* type) {
-    static PyObject* const number_name = PyUnicode_InternFromString("int");
-    static PyObject* const safe_name = PyUnicode_InternFromString("is_safe");
+    auto* const kind = reinterpret_cast<PyTypeObject*>(type);  // (always uuid.UUID)
+    static const Py_ssize_t number_slot = slot_of(kind, "int"), safe_slot = slot_of(kind, "is_safe");
     static PyObject* const unknown = [] {
         auto* module = PyImport_ImportModule("uuid");
         auto* safe = module ? PyObject_GetAttrString(module, "SafeUUID") : nullptr;
@@ -302,30 +316,37 @@ inline PyObject* uuid(std::string_view text, PyObject* type) {
         Py_XDECREF(safe);
         return value;
     }();
-    if (text.size() != 36 || !unknown) return nullptr;
+    if (text.size() != 36 || !unknown || number_slot < 0 || safe_slot < 0) return nullptr;
+    if (text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-') return nullptr;
+    static constexpr auto digits = [] {
+        std::array<signed char, 256> out{};
+        for (std::size_t c = 0; c < out.size(); ++c)
+            out[c] = static_cast<signed char>(hexadecimal(static_cast<char>(c)));
+        return out;
+    }();
+    static constexpr unsigned char pairs[] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
     unsigned char bytes[16];
-    for (std::size_t i = 0, out = 0; i < 36;) {
-        if (i == 8 || i == 13 || i == 18 || i == 23) {
-            if (text[i++] != '-') return nullptr;
-            continue;
-        }
-        const int high = hexadecimal(text[i]), low = hexadecimal(text[i + 1]);
-        if (high < 0 || low < 0) return nullptr;
-        bytes[out++] = static_cast<unsigned char>(high << 4 | low);
-        i += 2;
+    int any = 0;  // negative with one that is no digit
+    for (std::size_t i = 0; i < 16; ++i) {
+        const int high = digits[static_cast<unsigned char>(text[pairs[i]])];
+        const int low = digits[static_cast<unsigned char>(text[pairs[i] + 1u])];
+        any |= high | low;
+        bytes[i] = static_cast<unsigned char>(high << 4 | low);
     }
+    if (any < 0) return nullptr;
 #if PY_VERSION_HEX >= 0x030D0000
     auto* number = PyLong_FromUnsignedNativeBytes(bytes, 16, Py_ASNATIVEBYTES_BIG_ENDIAN);
 #else
     auto* number = _PyLong_FromByteArray(bytes, 16, 0, 0);
 #endif
-    // As the class's own _from_int does: its __setattr__ refuses every one.
-    auto* kind = reinterpret_cast<PyTypeObject*>(type);
+    // Into its slots, as the class's own _from_int does: __setattr__ refuses.
     auto* value = number ? kind->tp_alloc(kind, 0) : nullptr;
-    if (value && (PyObject_GenericSetAttr(value, number_name, number) < 0 ||
-                  PyObject_GenericSetAttr(value, safe_name, unknown) < 0))
-        Py_CLEAR(value);
-    Py_XDECREF(number);
+    if (!value) {
+        Py_XDECREF(number);
+        return nullptr;
+    }
+    slot(value, number_slot) = number;
+    slot(value, safe_slot) = Py_NewRef(unknown);
     return value;
 }
 inline PyObject* real(std::string_view text) {
@@ -795,8 +816,7 @@ inline bool for_table(std::string_view path) {
 }
 inline PyObject* handler_of(const Route& route) {
     if (route.handler >= 0)
-        if (auto* handler = *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(route.object) + route.handler))
-            return Py_NewRef(handler);
+        if (auto* handler = slot(route.object, route.handler)) return Py_NewRef(handler);
     static PyObject* const name = PyUnicode_InternFromString("handler");
     return PyObject_GetAttr(route.object, name);
 }
@@ -885,9 +905,6 @@ inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
     if (automatic < 0) return nullptr;
     if (!table) Py_RETURN_NONE;
     return find(*table, args[0], args[1], args[2], automatic != 0);
-}
-inline PyObject*& slot(PyObject* object, Py_ssize_t offset) {
-    return *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(object) + offset);
 }
 // table.route(request): the handler of its route, with request.route and its
 // match info set, for a request of the framework's; NotFound raised when no
@@ -981,17 +998,7 @@ void each(PyObject* list, Each each) {
 inline PyObject* held(Table& table, PyObject* value) { return value == Py_None ? nullptr : table.hold(value); }
 inline Route read_route(Table& table, PyObject* value) {
     auto* type = Py_TYPE(value);
-    Owned member{type->tp_getattro == PyObject_GenericGetAttr
-                     ? PyObject_GetAttrString(reinterpret_cast<PyObject*>(type), "handler")
-                     : nullptr};
-    PyErr_Clear();
-    Route route{table.hold(value)};
-    if (member.object && Py_IS_TYPE(member.object, &PyMemberDescr_Type) &&
-        PyType_IsSubtype(type, PyDescr_TYPE(member.object))) {
-        const auto* slot = reinterpret_cast<PyMemberDescrObject*>(member.object)->d_member;
-        if (slot->type == Py_T_OBJECT_EX) route.handler = slot->offset;
-    }
-    return route;
+    return {table.hold(value), type->tp_getattro == PyObject_GenericGetAttr ? slot_of(type, "handler") : -1};
 }
 // (kind, cast)
 inline Type read_type(Table& table, PyObject* value) {
