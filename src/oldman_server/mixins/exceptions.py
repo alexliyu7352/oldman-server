@@ -8,7 +8,7 @@ from oldman_server.models.futures import FutureException
 
 class ExceptionMixin(metaclass=AppMeta):
     def __init__(self, *args, **kwargs) -> None:
-        self._future_exceptions: set[FutureException] = set()
+        self._future_exceptions: dict[FutureException, None] = {}
 
     def _apply_exception_handler(self, handler: FutureException):
         raise NotImplementedError  # noqa
@@ -72,7 +72,7 @@ class ExceptionMixin(metaclass=AppMeta):
                 exceptions = tuple(*exceptions)
 
             future_exception = FutureException(handler, exceptions)
-            self._future_exceptions.add(future_exception)
+            self._future_exceptions[future_exception] = None
             if apply:
                 self._apply_exception_handler(future_exception)
             return handler

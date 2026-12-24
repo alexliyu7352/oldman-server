@@ -30,8 +30,10 @@ RouteWrapper = Callable[
 
 class RouteMixin(BaseMixin, metaclass=AppMeta):
     def __init__(self, *args, **kwargs) -> None:
-        self._future_routes: set[FutureRoute] = set()
-        self._future_statics: set[FutureStatic] = set()
+        # A dict's keys, as are the statics, exceptions and signals: a set
+        # that keeps the order in which they were added.
+        self._future_routes: dict[FutureRoute, None] = {}
+        self._future_statics: dict[FutureStatic, None] = {}
 
     def _apply_route(self, route: FutureRoute) -> list[Route]:
         raise NotImplementedError  # noqa
@@ -191,10 +193,10 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             )
             overwrite = getattr(self, "_allow_route_overwrite", False)
             if overwrite:
-                self._future_routes = set(
+                self._future_routes = dict.fromkeys(
                     filter(lambda x: x.uri != uri, self._future_routes)
                 )
-            self._future_routes.add(route)
+            self._future_routes[route] = None
 
             args = list(signature(handler).parameters.keys())
             if websocket and len(args) < 2:

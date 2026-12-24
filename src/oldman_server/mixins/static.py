@@ -26,7 +26,7 @@ from oldman_server.response.convenience import guess_content_type
 
 class StaticMixin(BaseMixin, metaclass=AppMeta):
     def __init__(self, *args, **kwargs) -> None:
-        self._future_statics: set[FutureStatic] = set()
+        self._future_statics: dict[FutureStatic, None] = {}
 
     def _apply_static(self, static: FutureStatic) -> Route:
         raise NotImplementedError  # noqa
@@ -168,7 +168,7 @@ class StaticMixin(BaseMixin, metaclass=AppMeta):
             follow_external_symlink_dirs,
             cors,
         )
-        self._future_statics.add(static)
+        self._future_statics[static] = None
 
         if apply:
             self._apply_static(static)

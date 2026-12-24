@@ -13,7 +13,7 @@ from oldman_server.types import HashableDict
 
 class SignalMixin(metaclass=AppMeta):
     def __init__(self, *args, **kwargs) -> None:
-        self._future_signals: set[FutureSignal] = set()
+        self._future_signals: dict[FutureSignal, None] = {}
 
     def _apply_signal(self, signal: FutureSignal) -> Signal:
         raise NotImplementedError  # noqa
@@ -59,7 +59,7 @@ class SignalMixin(metaclass=AppMeta):
                 exclusive,
                 priority,
             )
-            self._future_signals.add(future_signal)
+            self._future_signals[future_signal] = None
 
             if apply:
                 self._apply_signal(future_signal)

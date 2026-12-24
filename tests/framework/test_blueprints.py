@@ -1280,3 +1280,46 @@ def test_adding_to_a_blueprint_after_its_app_started_raises(app: OldmanServer):
             return text("later")
 
     assert [future.uri for future in bp._future_routes] == ["/"]
+
+
+@pytest.mark.asyncio
+async def test_a_blueprint_applies_what_it_has_in_the_order_it_was_added(
+    app: OldmanServer,
+):
+    # It was kept in sets, whose order is another one at each start: of two
+    # routes for a URL, one worker took the first and the next the second.
+    bp = Blueprint("ordered")
+    names = [f"n{number}" for number in range(8)]
+    called = []
+
+    def add(name):
+        @bp.get(f"/<folder:path>/{name}", name=name)
+        async def route(request, folder):
+            return text(folder)
+
+        bp.static(
+            f"/static/{name}", os.path.dirname(__file__), name=f"file_{name}"
+        )
+
+        @bp.exception(type(name, (Exception,), {}))
+        async def on_error(request, exception):
+            return text(name)
+
+        @bp.signal("foo.bar.baz")
+        async def on_signal():
+            called.append(name)
+
+    for name in names:
+        add(name)
+    app.blueprint(bp)
+    app.signal_router.finalize()
+    await app.dispatch("foo.bar.baz")
+
+    routes = [route.path for route in app.router.routes]
+    assert routes == [
+        *(f"<folder:path>/{name}" for name in names),
+        *(f"static/{name}/<__file_uri__:path>" for name in names),
+    ]
+    errors = dict.fromkeys(e for e, _ in app.error_handler.cached_handlers)
+    assert [error.__name__ for error in errors] == names
+    assert called == names
