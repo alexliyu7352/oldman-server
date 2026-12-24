@@ -32,7 +32,9 @@ def build(name, log, kept, signals=False):
         async def observe(**context):
             response = context.get("response")
             log.append(("signal", event, attach_to, context["request"].path, sorted(context),
-                        getattr(response, "status", response)))
+                        getattr(response, "status", response), context.get("kwargs"),
+                        getattr(context.get("route"), "path", None),
+                        getattr(context.get("handler"), "__qualname__", None)))
         return observe
 
     if signals:

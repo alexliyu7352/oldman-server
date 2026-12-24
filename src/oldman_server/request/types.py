@@ -349,7 +349,7 @@ class Request(Generic[sanic_type, ctx_type]):
 
     @_parsed_url.setter
     def _parsed_url(self, url: Any) -> None:
-        self._target = url
+        self._target = url  # what parse_url() returned: bytes are not checked again
 
     def _get_routing_host(self):
         if self._native_request is not None and self._headers is _NATIVE_UNSET:

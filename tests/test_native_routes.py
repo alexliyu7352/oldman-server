@@ -350,6 +350,29 @@ def test_a_route_with_more_segments_than_a_table_takes():
             assert table.get(path.encode(), method, None, method == "HEAD") is None
 
 
+def test_requests_that_the_python_router_answers():
+    def app_factory(name):
+        app = OldmanServer(name, configure_logging=False)
+
+        async def handler(request, **params):
+            return text(f"{request.route.path} {params} {request.match_info}")
+        app.add_route(handler, "/x" * 33 + "/<n:int>", name="long")  # so the table takes none
+        app.add_route(handler, "/n/<a>", name="short")
+        app.add_route(handler, "/f", name="fixed")
+        return app
+
+    async def ask(reader, writer):
+        answers = []
+        for path in "/n/a", "/f", "/x" * 33 + "/3", "/none":
+            writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n\r\n".encode())
+            answers.append((await read_response(reader))[::2])
+        return answers
+    answers, = run(f"native_routes_python_{next(numbers)}", ask, app_factory=app_factory)
+    assert answers[:3] == [(200, b"n/<a:str> {'a': 'a'} {'a': 'a'}"), (200, b"f {} {}"),
+                           (200, b"x/" * 33 + b"<n:int> {'n': 3} {'n': 3}")]
+    assert answers[3][0] == 404
+
+
 def test_a_path_without_a_route():
     router = make(("/a/b", {}), ("/a/<n:int>/c", {}), ("/<p:path>/<n:int>", {"methods": ["POST"]}), ("/end/", {}))
     table = native_routes(router)
