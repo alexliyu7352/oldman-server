@@ -1387,3 +1387,22 @@ def test_a_route_that_is_not_kept_is_not_hidden_by_one_that_is(app):
     assert app.router.get("/news", "GET", None)[0].name.endswith("soon")
     published.append("news")
     assert app.router.get("/news", "GET", None)[0].name.endswith("article")
+
+
+def test_a_route_that_is_not_kept_is_not_hidden_by_a_fixed_path(app):
+    published = []
+
+    def section(value):
+        if value not in published:
+            raise ValueError(value)
+        return value
+
+    app.router.register_pattern("section", section, r"^[a-z]+$")
+    app.add_route(lambda request, name, rest: text(name), "/<name:section>/<rest:path>", name="section", cache_match=False)
+    app.add_route(lambda request: text("about"), "/about", name="about")
+    app.finalize()
+    for path in "/about", "/about/":
+        assert app.router.get(path, "GET", None)[0].name.endswith("about")
+    published.append("about")
+    assert app.router.get("/about", "GET", None)[0].name.endswith("about")
+    assert app.router.get("/about/", "GET", None)[0].name.endswith("section")

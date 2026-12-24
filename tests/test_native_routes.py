@@ -503,6 +503,29 @@ def test_a_route_that_is_not_kept_is_not_hidden_by_one_that_is():
     assert table.get(b"/none/two", "GET", None)[2] == {"all": "none/two"} and sections
 
 
+def test_a_route_that_is_not_kept_and_has_another_method():
+    drafts = ["x"]
+
+    def draft(value):
+        if value not in drafts:
+            raise ValueError(value)
+        return value
+
+    app = new_app()
+    app.router.register_pattern("draft", draft, r"^[a-z]+$")
+    app.router.register_pattern("upper", str.upper, r"^[a-z]+$")
+    for method in "PUT", "DELETE":
+        app.router.add("/<name:draft>/", [method], lambda request, name: ..., strict_slashes=True, cache_match=False)
+    app.router.add("/<name:upper>/", ["GET"], lambda request, name: ..., strict_slashes=True)
+    app.router.add("/<other:upper>", ["GET"], lambda request, other: ...)
+    app.router.finalize()
+    table = native_routes(app.router)
+    # The draft's routes take the path, without GET: so it is the one without the slash.
+    assert compare(table, app.router, "/x/")[2] == {"other": "X"}
+    drafts.clear()
+    assert compare(table, app.router, "/x/")[2] == {"name": "X"}
+
+
 @pytest.mark.parametrize("kept", [True, False])
 def test_a_route_after_one_that_would_be_kept(kept):
     first, second, app = [], [], new_app()

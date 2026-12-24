@@ -612,7 +612,12 @@ private:
             choice = &one;
             return Found::yes;
         }
-        if (group.hosted || group.choices.size() != 1) return Found::refused;
+        if (group.hosted || group.choices.size() != 1) {
+            // The next path to try may have a route, which would not be asked
+            // if a type of these had refused this one.
+            if (group.uncached) keeps = false;
+            return Found::refused;
+        }
         choice = &group.choices.front();  // run() looks at its method
         return Found::yes;
     }

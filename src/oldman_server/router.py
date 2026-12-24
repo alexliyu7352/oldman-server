@@ -130,9 +130,12 @@ class Router(BaseRouter):
         self, path: str, method: str, host: str | None
     ) -> tuple[Route, RouteHandler, dict[str, Any]]:
         found = self._get(path, method, host)
-        # Another route than a fixed path's may be here because one that is
-        # not kept refused the path, which it may take the next time.
-        if self._some_not_kept and found[2]:
+        # Whatever is not a fixed path may have come to its route because one
+        # that is not kept refused it, which it may take the next time.
+        if (
+            self._some_not_kept
+            and tuple(path[1:].split(self.delimiter)) not in self.static_routes
+        ):
             raise _NotKept(found)  # lru_cache keeps no exception
         return found
 
