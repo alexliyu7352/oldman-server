@@ -1,3 +1,4 @@
+import functools
 import ipaddress
 import re
 import time
@@ -85,6 +86,57 @@ def test_bad_registries():
 
     with pytest.raises(InvalidUsage):
         router.register_pattern("ipv4", ipaddress.ip_address, None)
+
+
+def in_base(base):
+    def number(value):
+        return int(value, base)
+
+    return number
+
+
+def test_types_whose_functions_have_one_name():
+    # Every route got the function registered last under the name.
+    router = Router()
+    router.register_pattern("binary", in_base(2), r"^[01]+$")
+    router.register_pattern("hexadecimal", in_base(16), r"^[0-9a-f]+$")
+    router.register_pattern("upper", lambda value: value.upper(), r"^[a-z]+$")
+    router.register_pattern("title", lambda value: value.title(), r"^[a-z]+$")
+    router.add("/b/<n:binary>", lambda n: ...)
+    router.add("/h/<n:hexadecimal>", lambda n: ...)
+    router.add("/both/<n:binary>/<m:hexadecimal>", lambda n, m: ...)
+    router.add("/u/<n:upper>", lambda n: ...)
+    router.add("/t/<n:title>", lambda n: ...)
+    router.finalize()
+
+    for url, expected in {
+        "/b/11": {"n": 3},
+        "/h/11": {"n": 17},
+        "/both/11/11": {"n": 3, "m": 17},
+        "/u/ab": {"n": "AB"},
+        "/t/ab": {"n": "Ab"},
+    }.items():
+        assert router.get(url, "BASE")[2] == expected
+
+
+def test_a_type_whose_function_has_no_name():
+    router = Router()
+    router.register_pattern("binary", functools.partial(int, base=2), "^[01]+$")
+    router.add("/<n:binary>", lambda n: ...)
+    router.finalize()
+    assert router.get("/11", "BASE")[2] == {"n": 3}
+
+
+def test_a_type_does_not_replace_a_name_of_the_router():
+    def unquote(value):
+        return value
+
+    router = Router()
+    router.register_pattern("raw", unquote, "^[^/]+$")
+    router.add("/<n:raw>", lambda n: ...)
+    router.add("/a/<n:str>", lambda n: ..., unquote=True)
+    router.finalize()
+    assert router.get("/a/%41", "BASE")[2] == {"n": "A"}
 
 
 def version(value):

@@ -1,9 +1,11 @@
 import ast
+import re
 import sys
 import typing as t
 
 from abc import ABC, abstractmethod
 from types import SimpleNamespace
+from urllib.parse import unquote
 from warnings import warn
 
 from oldman_server.routing.group import RouteGroup
@@ -21,15 +23,6 @@ from .patterns import REGEX_TYPES, REGEX_TYPES_ANNOTATION
 from .route import Route
 from .tree import Node, Tree
 from .utils import parts_to_path, path_to_parts
-
-
-# The below functions might be called by the compiled source code, and
-# therefore should be made available here by import
-import re  # noqa  isort:skip
-from datetime import datetime  # noqa  isort:skip
-from urllib.parse import unquote  # noqa  isort:skip
-from uuid import UUID  # noqa  isort:skip
-from .patterns import parse_date, alpha, slug, nonemptystr  # noqa  isort:skip
 
 
 class BaseRouter(ABC):
@@ -305,7 +298,6 @@ class BaseRouter(ABC):
         if isinstance(pattern, str):
             pattern = re.compile(pattern)
 
-        globals()[cast.__name__] = cast
         self.regex_types[label] = (cast, pattern, param_info_class)
 
     def finalize(self, do_compile: bool = True, do_optimize: bool = False):
@@ -418,8 +410,10 @@ class BaseRouter(ABC):
     def _render(
         self, do_compile: bool = True, do_optimize: bool = False
     ) -> None:
-        # The checks of constrained ext parameters the source calls
-        # (Node._ext_checks), collected as the tree renders.
+        # What the source calls by its number, collected as the tree renders:
+        # the types of the parameters, and the checks of constrained ext
+        # parameters (Node._ext_checks).
+        self.casts: t.List[t.Callable[[str], t.Any]] = []
         self.ext_matchers: t.List[t.Callable[[t.Tuple[str, ...]], bool]] = []
         # Initial boilerplate for the function source
         src = [

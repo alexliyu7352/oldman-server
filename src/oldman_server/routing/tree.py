@@ -272,17 +272,19 @@ class Node:
         """
         Try and cast relevant path segments.
         """
+        casts = self.router.casts
         lines = [
             Line("try:", indent),
             Line(
                 f"basket['__matches__'][{idx}] = "
-                f"{self.param.cast.__name__}(parts[{idx}])",
+                f"router.casts[{len(casts)}](parts[{idx}])",
                 indent + 1,
             ),
             Line("except ValueError:", indent),
             Line("pass", indent + 1),
             Line("else:", indent),
         ]
+        casts.append(self.param.cast)
         # Matching runs on the raw segment; a route's unquote option is
         # applied by BaseRouter.resolve to the route it selects, since a node
         # is shared by routes that may differ in it.

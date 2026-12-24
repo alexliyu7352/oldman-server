@@ -64,9 +64,7 @@ def _files(groups, index):
 def _node(node, router, types=()):
     kind = _LITERAL, None
     if node.dynamic:
-        # The generated source calls the cast by its name.
-        cast = getattr(_generated, node.param.cast.__name__, None) or node.param.cast
-        kind = _type(cast, _files(_groups(node), node.level - 1))
+        kind = _type(node.param.cast, _files(_groups(node), node.level - 1))
     if not node.root:
         types = (*types, kind[0])
     return (kind, node.part, [_group(group, router, types) for group in sorted(node.groups, key=node._group_sorting)],
