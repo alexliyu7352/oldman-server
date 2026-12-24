@@ -698,6 +698,10 @@ int count(PyObject* stats, PyObject* key) {
     return stored;
 }
 
+// Requests settled since Batch::run began, which counts them at its end; null
+// outside it.
+long* settled_in_batch = nullptr;
+
 // The serving Engine's request registries and answer queue, while it serves
 // (set_application_state): sanic_finish settles a request there as
 // Engine._application_finished does.
@@ -861,6 +865,10 @@ int settle(probe::BatchSlot* slot, PyObject* id, PyObject* shard, PyObject* stat
             if (!handle) return -1;
             Py_DECREF(handle);
         }
+    }
+    if (settled_in_batch) {
+        ++*settled_in_batch;
+        return 0;
     }
     return count(application.stats, application.finished);
 }
@@ -1382,23 +1390,27 @@ bool Batch::run(py::handle engine, py::handle handler, py::handle loop, py::hand
                                                    PyUnicode_InternFromString("eager_start"));
     static PyObject* const done_name = PyUnicode_InternFromString("done");
     static PyObject* const started_name = PyUnicode_InternFromString("python_application_started");
+    static PyObject* const finished_name = PyUnicode_InternFromString("python_application_finished");
     size_t next = 0;
-    long started = 0;
+    long started = 0, finished = 0;
     bool answered = true;
+    auto* const outer = std::exchange(settled_in_batch, &finished);
+    auto add = [&](PyObject* name, long number) noexcept {
+        if (!number) return;
+        PyObject* value = PyDict_GetItemWithError(stats.ptr(), name);
+        auto more = py::reinterpret_steal<py::object>(value ? PyLong_FromLong(number) : nullptr);
+        auto sum = py::reinterpret_steal<py::object>(more ? PyNumber_Add(value, more.ptr()) : nullptr);
+        if (!sum || PyDict_SetItem(stats.ptr(), name, sum.ptr()) < 0) PyErr_WriteUnraisable(stats.ptr());
+    };
+    // Also when an exception ends it, which is not set in Python meanwhile.
     Defer rest{[&]() noexcept {
+        settled_in_batch = outer;
+        add(started_name, started);
+        add(finished_name, finished);
         // (None were taken meanwhile: the shard is not polled here.)
         running.erase(running.begin(), running.begin() + static_cast<std::ptrdiff_t>(next));
         requests.swap(running);
     }};
-    auto add_started = [&] {
-        if (!started) return;
-        PyObject* value = PyDict_GetItemWithError(stats.ptr(), started_name);
-        if (!value) throw py::error_already_set();
-        auto more = py::reinterpret_steal<py::object>(PyLong_FromLong(started));
-        auto sum = py::reinterpret_steal<py::object>(more ? PyNumber_Add(value, more.ptr()) : nullptr);
-        if (!sum || PyDict_SetItem(stats.ptr(), started_name, sum.ptr()) < 0) throw py::error_already_set();
-        started = 0;
-    };
     while (next < std::min(running.size(), limit)) {
         if (next && std::chrono::steady_clock::now() >= until) break;
         ++ran;
@@ -1436,14 +1448,10 @@ bool Batch::run(py::handle engine, py::handle handler, py::handle loop, py::hand
         if (coroutine) {
             try { coroutine.attr("close")(); } catch (py::error_already_set& ignored) { ignored.discard_as_unraisable("close"); }
         }
-        if (!error.matches(PyExc_Exception)) {
-            add_started();
-            throw error;
-        }
+        if (!error.matches(PyExc_Exception)) throw error;
         answered = false;
         engine.attr("_application_not_started")(id, shard);
     }
-    add_started();
     return answered && next == running.size();
 }
 

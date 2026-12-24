@@ -467,6 +467,29 @@ def test_every_kind_of_answer():
     run(scenario)
 
 
+def test_what_a_batch_did_is_counted_when_an_exception_ends_it():
+    async def scenario():
+        app, raised = make_app(), []
+        async with serving(app, 3) as (engine, peers):
+            loop, register = asyncio.get_running_loop(), engine._register_application
+
+            def failing(*args):
+                register(*args)
+                engine._register_application = register
+                raise RuntimeError("once")
+            engine._register_application = failing
+            loop.set_exception_handler(lambda loop, context: raised.append(context["exception"]))
+            for peer, target in zip(peers, ("/now/0", "/later/1", "/now/2")):
+                peer.send(target)
+            assert [(await peers[i].response())[2] for i in (0, 2)] == [b"0", b"2"]
+            app.ctx.release.set()
+            assert (await peers[1].response())[2] == b"1"
+            assert [str(error) for error in raised] == ["once"]
+            stats = engine.server_stats()
+            assert stats["python_application_started"] == stats["python_application_finished"] == 3
+    run(scenario)
+
+
 def test_a_body_that_the_application_keeps_stays_as_it_was():
     # What held the body of a request that is over holds that of a later one.
     async def scenario():
