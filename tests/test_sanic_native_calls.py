@@ -14,7 +14,7 @@ from oldman_server.native import _native
 from oldman_server.native.engine import ApplicationRequest, Engine
 from oldman_server.native.host import NativeApplication, _BufferedExchange, _sent_content_type
 from oldman_server.request import Request
-from oldman_server.request.types import _read_target
+from oldman_server.request.types import _plain_target, _read_target
 
 _UNSET = object()
 
@@ -121,6 +121,18 @@ def test_targets_are_read_as_parse_url_reads_them():
             assert (made[0].path, made[0].query_string) == (
                 url.path.decode(), (url.query or b"").decode()), target
     assert plain > 4000
+
+
+def test_any_byte_anywhere_in_a_target_is_seen():
+    for size in range(1, 26):
+        for at in range(1, size):
+            for byte in range(256):
+                target = b"/" + bytes([97 + size % 7]) * (size - 1)
+                target = target[:at] + bytes([byte]) + target[at + 1:]
+                made = native("GET", target).sanic_prepare(None, 1, 1)
+                if made is not None:
+                    Request._current.reset(made[2])
+                assert (made is not None and type(made[0]._target) is bytes) is (_plain_target(target) is not None), target
 
 
 def test_sanic_prepare_leaves_a_refused_request_to_the_python_path():

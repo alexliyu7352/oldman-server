@@ -506,9 +506,24 @@ inline void fill(PyObject* object, Py_ssize_t offset, PyObject* value) {
 // first "?" is.
 bool plain_target(std::string_view target) {
     if (target.empty() || target.front() != '/') return false;
-    bool plain = true;
-    for (const unsigned char c : target) plain &= c > ' ' && c < 0x7f && c != '#';
-    return plain;
+    if (target.size() < 8) {
+        bool plain = true;
+        for (const unsigned char c : target) plain &= c > ' ' && c < 0x7f && c != '#';
+        return plain;
+    }
+    // Eight at a time, the last eight perhaps twice. In `other` the high bit of
+    // some byte is set when one of them is not below 0x7f, or below "!", or "#".
+    constexpr std::uint64_t ones = 0x0101010101010101u, high = 0x80 * ones;
+    std::uint64_t other = 0;
+    const auto look = [&](std::size_t at) {
+        std::uint64_t eight;
+        std::memcpy(&eight, target.data() + at, 8);
+        const auto hash = eight ^ '#' * ones;
+        other |= eight | (eight + ones) | ((eight - '!' * ones) & ~eight) | ((hash - ones) & ~hash);
+    };
+    for (std::size_t at = 0; at + 8 < target.size(); at += 8) look(at);
+    look(target.size() - 8);
+    return !(other & high);
 }
 
 // request.sanic_prepare(app, max_body, request_max_size): the Request and
