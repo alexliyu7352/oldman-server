@@ -1348,3 +1348,25 @@ def test_a_route_added_while_serving_takes_a_url_already_seen(app: OldmanServer)
         assert client.post("/change")[1].text == "/items/7"
         for path, after in (("/items/7", "the seven"), ("/items/8", "number 8"), ("/items/x", "item x")):
             assert client.get(path)[1].text == after
+
+
+@pytest.mark.parametrize("options, asked", [({}, 1), ({"cache_match": False}, 2)])
+def test_whether_the_router_keeps_what_a_path_led_to(app, options, asked):
+    published = ["news"]
+    calls = []
+
+    def article(value):
+        calls.append(value)
+        if value not in published:
+            raise ValueError(value)
+        return value
+
+    app.router.register_pattern("published", article, r"^[a-z]+$")
+    app.add_route(lambda request, name: text(name), "/<name:published>", **options)
+    app.finalize()
+    assert app.router.get("/news", "GET", None) == app.router.get("/news", "GET", None)
+    assert calls == ["news"] * asked
+    published.clear()
+    if options:
+        with pytest.raises(NotFound):
+            app.router.get("/news", "GET", None)

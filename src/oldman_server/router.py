@@ -22,6 +22,10 @@ ROUTER_CACHE_SIZE = 1024
 ALLOWED_LABELS = ("__file_uri__",)
 
 
+class _NotKept(Exception):
+    """Router._kept's way out with a result that is not to be kept."""
+
+
 class Router(BaseRouter):
     """The router implementation responsible for routing a `Request` object to the appropriate handler."""  # noqa: E501
 
@@ -121,6 +125,14 @@ class Router(BaseRouter):
         return frozenset(methods)
 
     @lru_cache(maxsize=ROUTER_CACHE_SIZE)
+    def _kept(
+        self, path: str, method: str, host: str | None
+    ) -> tuple[Route, RouteHandler, dict[str, Any]]:
+        found = self._get(path, method, host)
+        if not found[0].extra.cache_match:
+            raise _NotKept(found)  # lru_cache keeps no exception
+        return found
+
     def get(  # type: ignore
         self, path: str, method: str, host: str | None
     ) -> tuple[Route, RouteHandler, dict[str, Any]]:
@@ -145,7 +157,10 @@ class Router(BaseRouter):
             Tuple[Route, RouteHandler, Dict[str, Any]]: the route, handler, and match info
         """  # noqa: E501
         __tracebackhide__ = True
-        return self._get(path, method, host)
+        try:
+            return self._kept(path, method, host)
+        except _NotKept as found:
+            return found.args[0]
 
     # Keep the original call path recognizable even if an application replaces
     # an instance or class method after finalization.
@@ -361,7 +376,7 @@ class Router(BaseRouter):
         self._route_methods = frozenset().union(*(route.methods for route in self.routes))
         self._native_table = None
         # What they found before (the caches are the class's: every router's).
-        Router._standard_get.cache_clear()
+        Router._kept.cache_clear()
         Router._standard_find_route_by_view_name.cache_clear()
 
     def reset(self) -> None:
