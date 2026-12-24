@@ -246,6 +246,48 @@ def test_expressions_that_python_matches(expression, text):
     assert compare(table, router, "/" + text + "!")[2] == {"y": text + "!"}
 
 
+class Asked:
+    """A compiled expression that writes down what it is asked."""
+
+    def __init__(self, pattern, texts):
+        self.pattern, self.flags, self.groupindex = pattern.pattern, pattern.flags, pattern.groupindex
+        self._match, self._texts = pattern.match, texts
+
+    def match(self, text):
+        self._texts.append(text)
+        return self._match(text)
+
+
+@pytest.mark.parametrize("expression, texts, python", [
+    (r"[a-z]+\d", ["ab1", "a" * 5000, "a" * 5000 + "1"], []),
+    ("(?:a+)+b|a+c", ["aab", "a" * 18 + "c"], ["a" * 18 + "c"]),
+    ("(?:a-)+b", ["a-" * 90 + "b", "a-" * 250 + "b"], ["a-" * 250 + "b"]),
+    (r"\w+\b", ["ab"], ["ab"]),
+])
+def test_when_python_is_asked_about_an_expression(expression, texts, python):
+    router, asked = make((f"/<x:{expression}>", {})), []
+    router._matchers = [Asked(pattern, asked) for pattern in router.matchers]
+    table = native_routes(router)
+    for text in texts:
+        table.get(f"/{text}".encode(), "GET", None)
+    assert [text.strip("/") for text in asked] == python
+
+
+def test_head_of_a_websocket():
+    def socket(request, ws): ...
+
+    socket.is_websocket = True
+    app = new_app()
+    app.router.add("/ws", ["GET"], socket)
+    app.router.add("/ws/<n:int>", ["GET"], socket)
+    app.router.add("/ws/x", ["GET"], lambda request: ...)
+    app.router.finalize()
+    table = native_routes(app.router)
+    for path in b"/ws", b"/ws/1":
+        assert table.get(path, "HEAD", None, True) is None and table.get(path, "GET", None)
+    assert table.get(b"/ws/x", "HEAD", None, True)
+
+
 def test_a_path_without_a_route():
     router = make(("/a/b", {}), ("/a/<n:int>/c", {}), ("/<p:path>/<n:int>", {"methods": ["POST"]}), ("/end/", {}))
     table = native_routes(router)
