@@ -31,7 +31,7 @@ def build(name, log, kept, signals=False):
     def record(event, attach_to=None):
         async def observe(**context):
             response = context.get("response")
-            log.append(("signal", event, attach_to, context["request"].path, sorted(context),
+            log.append(("signal", event, attach_to, context["request"].path, context["request"].body, sorted(context),
                         getattr(response, "status", response), context.get("kwargs"),
                         getattr(context.get("route"), "path", None),
                         getattr(context.get("handler"), "__qualname__", None)))
@@ -289,3 +289,59 @@ def test_flat_path_is_used_without_a_note(caplog):
         assert adapter._flat
         assert not [record for record in caplog.records if "fast path" in record.getMessage()]
     uvloop.run(scenario())
+
+
+BODY_CASES = ("received", "streamed", "ignored", "streamed since", "ignored since", "another handler since",
+              "set already", "at the limit", "too large", "a route of the application's type")
+
+
+@pytest.mark.parametrize("case", BODY_CASES)
+def test_what_becomes_of_a_body(case):
+    """What the handler finds received, and what it can still read. "since": the
+    route or its handler said so once the adapter was made."""
+    async def takes(request):
+        received = request.body
+        return json([received.decode(), [part.decode() async for part in request.stream]])
+
+    async def streams(request):
+        return await takes(request)
+    streams.is_stream = True
+
+    async def scenario(flat):
+        app = OldmanServer(f"body_{case}_{flat}".replace(" ", "_").replace("'", ""), configure_logging=False)
+        if case == "set already":
+            @app.signal("http.routing.before")
+            async def before(request):
+                request.body = b"set"
+
+        async def handler(request, **_):
+            return await takes(request)
+        path = "/body"
+        if case == "a route of the application's type":
+            app.router.register_pattern("own", str.upper, r"[a-z]+")
+            path = "/<name:own>"
+        app.config.REQUEST_MAX_SIZE = {"at the limit": 7, "too large": 6}.get(case, 100)
+        app.post(path, name="body", ignore_body=case == "ignored")(streams if case == "streamed" else handler)
+        app.state.native_loop = asyncio.get_running_loop()
+        await app._startup()
+        adapter = NativeApplication(app, 65536)
+        assert adapter._flat
+        adapter._flat = flat
+        route, = app.router.routes
+        if case == "streamed since":
+            handler.is_stream = True
+        elif case == "ignored since":
+            route.extra.ignore_body = True
+        elif case == "another handler since":
+            route.handler = streams
+        return [await adapter(native("POST", b"/body", b"payload")) for _ in range(2)]
+
+    flat, generic = uvloop.run(scenario(True)), uvloop.run(scenario(False))
+    assert flat == generic
+    received = b'["payload",[]]'
+    for status, body, _ in flat:
+        assert (status, body) == {
+            "streamed": (200, b'["",["payload"]]'), "streamed since": (200, b'["",["payload"]]'),
+            "ignored": (200, b'["",["payload"]]'), "ignored since": (200, b'["",["payload"]]'),
+            "another handler since": (200, b'["",["payload"]]'), "set already": (200, b'["set",["payload"]]'),
+            "too large": (413, body)}.get(case, (200, received))

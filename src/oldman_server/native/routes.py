@@ -15,19 +15,22 @@ _NOTHING = (_ANY, None)
 _MOST_SEGMENTS = 32
 
 
-def native_routes(router, cache_size=4096):
+def native_routes(router, cache_size=4096, receive_body=True):
     """`router`'s static paths, tree of segments and routes with a
     <name:path>: get(path, method, host) finds what Router.get(path, method,
     host) returns; text, the path in the message of its NotFound, when no
     route takes that; or None, to ask it. route(request) does the same for a
     request, into it. `cache_size`: for how many URLs it
     remembers the route found, when that has a parameter type of the
-    application's own."""
+    application's own. `receive_body`: route(request) also does what
+    Request.receive_body() does, when the body has arrived and the handler
+    takes it."""
     routes = router.routes
     if router.stacking or router.delimiter != "/" or any(
             len(route.parts) > _MOST_SEGMENTS or set(route.requirements) - {"host"}
             or not isinstance(route.requirements.get("host", ""), str) for route in routes):
-        return _native.Routes({}, ((_LITERAL, None), "", [], []), [], 0, _generated.unquote, 0, frozenset())
+        return _native.Routes({}, ((_LITERAL, None), "", [], []), [], 0, _generated.unquote, 0, frozenset(),
+                              receive_body)
     # (A part with a slash in it, of a path with a ">", is no segment.)
     paths = {"/" + "/".join(parts): [(method, route, _exact(route))
                                      for method, route in group.methods_index.items()]
@@ -35,7 +38,8 @@ def native_routes(router, cache_size=4096):
     return _native.Routes(paths, _node(router.tree.root, router),
                           [_group(group, router) for group in router._get_non_static_non_path_groups(True)],
                           router.empty_ends, _generated.unquote, cache_size,
-                          frozenset(route.requirements["host"] for route in routes if route.requirements))
+                          frozenset(route.requirements["host"] for route in routes if route.requirements),
+                          receive_body)
 
 
 def _type(cast, files=True):

@@ -818,8 +818,7 @@ class NativeApplication:
         # The flat path finishes a plain response natively (sanic_finish) unless
         # something receives http.lifecycle.response, dispatched between the
         # respond and the send: judged as TouchUp judged that dispatch above.
-        self._finish_natively = self._flat and RemoveDispatch(
-            [signal.name for signal in app.signal_router.routes])._not_registered("http.lifecycle.response")
+        self._finish_natively = self._flat and _nothing_receives(app, "http.lifecycle.response")
         # Route tables may be reset and refinalized; their Host demand is read
         # per request. Router methods replaced after startup are not supported.
         self._standard_router = self._flat and app.router._native_routing_methods_standard
@@ -1360,9 +1359,17 @@ def route_cache_size(config):
     return size
 
 
+def _nothing_receives(app, event):
+    """Whether TouchUp removes the dispatch of that event."""
+    return RemoveDispatch([signal.name for signal in app.signal_router.routes])._not_registered(event)
+
+
 def build_routes(app):
-    """The application's route table in native form, for its host's requests."""
-    app.router._native_table = table = native_routes(app.router, route_cache_size(app.config))
+    """The application's route table in native form, for its host's requests.
+    (http.routing.after comes before the body: what receives that signal finds
+    the request without it.)"""
+    app.router._native_table = table = native_routes(
+        app.router, route_cache_size(app.config), _nothing_receives(app, "http.routing.after"))
     return table
 
 

@@ -185,6 +185,7 @@ struct Table {
     std::size_t depth = 0;     // the most segments of a route in the tree
     std::vector<Group> wholes;  // the routes with a <name:path>
     std::size_t empty_ends = 0;
+    bool receive_body = true;  // route() does, for a handler that takes it
     std::vector<std::string> methods;  // that any route has
     PyObject* hosts = nullptr;         // of the routes for one, a set
     PyObject* unquote = nullptr;
@@ -211,8 +212,13 @@ struct TableObject {
 // what is found (bridge.cc's set_sanic_types()).
 inline struct Requests {
     PyTypeObject* type = nullptr;
-    Py_ssize_t target = 0, method = 0, app = 0, route = 0, match_info = 0;
+    Py_ssize_t target = 0, method = 0, app = 0, route = 0, match_info = 0, body = 0, stream = 0;
     PyObject* not_found = nullptr;  // the exception
+    // request.stream (_BufferedExchange), and its body that has arrived.
+    PyTypeObject* exchange = nullptr;
+    struct {
+        Py_ssize_t body, request_body, more_body, request_max_size;
+    } x{};
 } requests;
 
 constexpr std::size_t most_segments = expression::most_values;
@@ -907,9 +913,48 @@ inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
     if (!table) Py_RETURN_NONE;
     return find(*table, args[0], args[1], args[2], automatic != 0);
 }
+// Whether a request's body is received before the handler runs: it does not
+// stream it, and its route does not ignore the body. (No, for Python to see,
+// when one of them does not tell.)
+inline bool takes_body(PyObject* route, PyObject* handler) {
+    static PyObject* const names[] = {PyUnicode_InternFromString("extra"), PyUnicode_InternFromString("ignore_body"),
+                                      PyUnicode_InternFromString("is_stream")};
+    const Owned extra{PyObject_GetAttr(route, names[0])};
+    const Owned ignored{extra.object ? PyObject_GetAttr(extra.object, names[1]) : nullptr};
+    if (!ignored.object) PyErr_Clear();
+    if (ignored.object != Py_False) return false;
+#if PY_VERSION_HEX >= 0x030D0000
+    const int streams = PyObject_HasAttrWithError(handler, names[2]);
+    if (streams < 0) PyErr_Clear();
+    return streams == 0;
+#else
+    return !PyObject_HasAttr(handler, names[2]);
+#endif
+}
+// Request.receive_body() for a body that has all arrived: from the exchange to
+// request.body. Left as it is when it is larger than it may be (Python raises).
+inline void receive_body(PyObject* request, PyObject* route, PyObject* handler) {
+    const Owned stream{Py_XNewRef(slot(request, requests.stream))};
+    auto* exchange = stream.object;
+    if (!exchange || Py_TYPE(exchange) != requests.exchange || slot(exchange, requests.x.request_body) != Py_True ||
+        !takes_body(route, handler) || slot(exchange, requests.x.more_body) != Py_False)
+        return;
+    auto*& body = slot(request, requests.body);
+    auto*& arrived = slot(exchange, requests.x.body);
+    auto* most = slot(exchange, requests.x.request_max_size);
+    if (!body || !PyBytes_CheckExact(body) || PyBytes_GET_SIZE(body) || !arrived || !PyBytes_CheckExact(arrived) ||
+        !most || !PyLong_CheckExact(most))
+        return;
+    int over = 0;
+    const long long limit = PyLong_AsLongLongAndOverflow(most, &over);
+    if (over < 0 || (!over && PyBytes_GET_SIZE(arrived) > limit)) return;
+    std::swap(body, arrived);  // which leaves the exchange the empty one
+    Py_SETREF(slot(exchange, requests.x.request_body), Py_NewRef(Py_False));
+}
 // table.route(request): the handler of its route, with request.route and its
 // match info set, for a request of the framework's; NotFound raised when no
 // route takes its path; or None: Router.get() is to be asked, for its error.
+// A body that has arrived is received as well, for a handler that takes it.
 // All of it in one call: each step in Python costs the common request more
 // than finding the route does.
 inline PyObject* route(PyObject* self, PyObject* request) {
@@ -977,6 +1022,7 @@ inline PyObject* route(PyObject* self, PyObject* request) {
     if (!found_route) return left_to_python();
     if (params.object != info) Py_XSETREF(info, Py_NewRef(params.object));
     Py_XSETREF(slot(request, requests.route), Py_NewRef(found_route));
+    if (table->receive_body) receive_body(request, found_route, handler.object);
     return std::exchange(handler.object, nullptr);
 }
 
@@ -1126,8 +1172,9 @@ inline Node read_node(Table& table, PyObject* value, std::size_t depth) {
 inline PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
     PyObject *paths, *root, *wholes, *unquote, *hosts;
     Py_ssize_t empty_ends, cache_size;
-    if (!PyArg_ParseTuple(args, "O!OOnOnO!:Routes", &PyDict_Type, &paths, &root, &wholes, &empty_ends, &unquote,
-                          &cache_size, &PyFrozenSet_Type, &hosts))
+    int receive_body;
+    if (!PyArg_ParseTuple(args, "O!OOnOnO!p:Routes", &PyDict_Type, &paths, &root, &wholes, &empty_ends, &unquote,
+                          &cache_size, &PyFrozenSet_Type, &hosts, &receive_body))
         return nullptr;
     if (!PyDateTimeAPI) PyDateTime_IMPORT;
     if (!PyDateTimeAPI) return nullptr;
@@ -1136,6 +1183,7 @@ inline PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
     try {
         auto table = std::make_unique<Table>();
         table->empty_ends = static_cast<std::size_t>(std::max<Py_ssize_t>(empty_ends, 0));
+        table->receive_body = receive_body != 0;
         table->unquote = table->hold(unquote);
         table->hosts = table->hold(hosts);
         table->cache.size = static_cast<std::size_t>(std::max<Py_ssize_t>(cache_size, 0));

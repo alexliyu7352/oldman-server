@@ -546,7 +546,8 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.parse_url = keep(parse_url);
     sanic.json_dumps = keep(json_dumps);
     probe::routes::requests = {sanic.request, sanic.r.target, sanic.r.method, sanic.r.app, sanic.r.route,
-                               sanic.r.match_info, keep(not_found)};
+                               sanic.r.match_info, sanic.r.body, sanic.r.stream, keep(not_found), sanic.exchange,
+                               {sanic.x.body, sanic.x.request_body, sanic.x.more_body, sanic.x.request_max_size}};
 }
 
 inline PyObject* slot(PyObject* object, Py_ssize_t offset) {
