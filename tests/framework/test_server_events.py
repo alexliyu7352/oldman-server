@@ -126,6 +126,35 @@ async def test_trigger_before_events_create_server(app, port):
     assert isinstance(app.ctx.db, MyDb)
 
 
+@pytest.mark.parametrize("steps", (*range(12), 50, 500))
+def test_a_cancelled_create_server_leaves_no_server(app, port, steps):
+    # Its start went on without it, and the server had no owner to close it.
+    # (asyncio's own loop.create_server() leaves one when it is cancelled at
+    # its last step.)
+    uvloop = pytest.importorskip("uvloop")
+
+    async def main():
+        start = asyncio.ensure_future(
+            app.create_server("127.0.0.1", port, return_asyncio_server=True)
+        )
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        start.cancel()
+        try:
+            server = await start
+        except asyncio.CancelledError:
+            pass
+        else:  # it was there before
+            server.close()
+            await server.wait_closed()
+        # What still runs by itself starts its server.
+        await asyncio.sleep(0.05)
+        with closing(socket()) as client:
+            return client.connect_ex(("127.0.0.1", port))
+
+    assert uvloop.run(main())
+
+
 @pytest.mark.asyncio
 async def test_trigger_before_events_create_server_missing_event(app):
     class MyDb:

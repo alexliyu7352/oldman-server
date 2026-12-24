@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from asyncio import CancelledError
 from typing import TYPE_CHECKING
 
 from oldman_server.exceptions import OldmanServerException
@@ -106,7 +107,25 @@ class AsyncioServer:
         Starts the asyncio server, returns AsyncServerCoro
         """
         task = self.loop.create_task(self.serve_coro)
+        cancelled = None
         while not task.done():
-            yield
+            try:
+                yield
+            except CancelledError as error:
+                # The start is cancelled with its caller, and undoes what it
+                # has done: nobody else would hold the server.
+                cancelled = error
+                task.cancel()
+        if cancelled:
+            if not task.cancelled() and not task.exception():
+                # It was there already.
+                self.server = task.result()
+                closing = self.close()
+                while not closing.done():
+                    try:
+                        yield
+                    except CancelledError:
+                        continue
+            raise cancelled
         self.server = task.result()
         return self
