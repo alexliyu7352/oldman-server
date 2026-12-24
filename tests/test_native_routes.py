@@ -648,8 +648,8 @@ def test_a_cache_size_that_is_none(size):
         native_config(app_factory(f"native_routes_size_{next(numbers)}"))
 
 
-@pytest.mark.parametrize("how", ["int", "a query", "a full URL", "HEAD", "no route", "headers read before routing",
-                                 "a host", "preflight", "preflight for a host"])
+@pytest.mark.parametrize("how", ["int", "a query", "a full URL", "HEAD", "no route", "no route with a slash", "headers read before routing",
+                                 "a host", "preflight", "preflight for a host", "preflight for no route"])
 def test_ordinary_requests_do_not_ask_the_python_router(monkeypatch, how):
     asked = []
 
@@ -681,10 +681,11 @@ def test_ordinary_requests_do_not_ask_the_python_router(monkeypatch, how):
                 head = f"GET http://x/{n}?a HTTP/1.1\r\nHost: x\r\n"
             elif how == "HEAD":
                 head = f"HEAD /{n} HTTP/1.1\r\nHost: x\r\n"
-            elif how == "no route":
-                head = f"GET /{n}/x HTTP/1.1\r\nHost: x\r\n"
+            elif how.startswith("no route"):
+                head = f"GET /{n}/x{'/' if 'slash' in how else ''} HTTP/1.1\r\nHost: x\r\n"
             elif "preflight" in how:
-                head = f"OPTIONS /{n} HTTP/1.1\r\nHost: x\r\nOrigin: http://o\r\nAccess-Control-Request-Method: GET\r\n"
+                path = f"/{n}/x" if "no route" in how else f"/{n}"
+                head = f"OPTIONS {path} HTTP/1.1\r\nHost: x\r\nOrigin: http://o\r\nAccess-Control-Request-Method: GET\r\n"
             writer.write((head + "\r\n").encode())
             if how == "HEAD":
                 assert b"\r\nContent-Length: 1\r\n" in (line := await reader.readuntil(b"\r\n\r\n"))
@@ -696,7 +697,7 @@ def test_ordinary_requests_do_not_ask_the_python_router(monkeypatch, how):
         return answers
 
     answers, = run(f"native_routes_ordinary_{next(numbers)}", ask, app_factory=app_factory)
-    if how == "no route":
+    if "no route" in how:
         assert [status for status, _ in answers] == [404] * 3 and b"Requested URL /2/x not found" in answers[2][1]
     else:
         assert answers == ([(204, b"allowed")] * 3 if "preflight" in how else
