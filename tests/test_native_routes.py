@@ -450,6 +450,25 @@ def test_a_uuid_with_any_character_at_any_place():
             compare(table, router, f"/{text[:at]}{character}{text[at + 1:]}")
 
 
+def test_a_text_that_takes_its_name_away_while_it_is_decoded():
+    class Text(str):
+        def __contains__(self, other):
+            held[-1].clear()
+            return str.__contains__(self, other)
+
+    class Info(patterns.ParamInfo):
+        def process(self, params, value):
+            held[:] = [params]
+            params["".join(["more", value[0]])] = Text("%41\u00e9")
+    held, app = [], new_app()
+    app.router.register_pattern("own", lambda value: (value,), r"^[a-z]+$", Info)
+    app.router.add("/<name:own>", ["GET"], lambda request, **params: ..., unquote=True)
+    app.router.finalize()
+    table = native_routes(app.router, 0)
+    for name in ("a", "b", "c") * 200:
+        assert table.get(f"/{name}".encode(), "GET", None)[2] == {"more" + name: "A\u00e9"}
+
+
 @pytest.mark.parametrize("path", ["/fixed", "/7", "/own/a"])
 def test_what_a_request_gets_is_its_own(path):
     app = new_app()

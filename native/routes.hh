@@ -773,6 +773,7 @@ private:
         PyObject *name, *value;
         for (Py_ssize_t at = 0; PyDict_Next(params, &at, &name, &value);) {
             if (!PyUnicode_Check(value)) continue;
+            const Owned key{Py_NewRef(name)};  // unquote() may ask a text of the application's own type
             PyObject* decoded;
             if (PyUnicode_IS_COMPACT_ASCII(value)) {
                 const std::string_view text(reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(value)),
@@ -795,7 +796,7 @@ private:
                 decoded = PyObject_CallOneArg(table.unquote, value);
             }
             // (Another value under a name that is there leaves the order.)
-            const int stored = decoded ? PyDict_SetItem(params, name, decoded) : -1;
+            const int stored = decoded ? PyDict_SetItem(params, key.object, decoded) : -1;
             Py_XDECREF(decoded);
             if (stored < 0) return false;
         }
