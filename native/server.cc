@@ -249,16 +249,33 @@ WheelEntry::~WheelEntry() {
     if (armed() && wheel) wheel->cancel(*this);  // the wheel's own list heads have none
 }
 
+// A number that one thread at a time changes, the one that runs the shard, and
+// any reads: without the locked instruction an atomic's own ++ takes, of which
+// a request had a dozen.
+class Tally {
+    std::atomic<uint64_t> value_{0};
+public:
+    uint64_t load(std::memory_order order = std::memory_order_relaxed) const { return value_.load(order); }
+    operator uint64_t() const { return load(); }
+    void operator+=(uint64_t n) { value_.store(load() + n, std::memory_order_relaxed); }
+    void operator++() { *this += 1; }
+    void operator--() { *this += uint64_t(-1); }
+    void at_least(uint64_t n) {
+        if (load() < n) value_.store(n, std::memory_order_relaxed);
+    }
+};
 struct alignas(64) Counts {
-    std::atomic<uint64_t> active_requests{0}, reserved_bytes{0}, peak_requests{0}, peak_bytes{0};
-    std::atomic<uint64_t> accepted{0}, rejected{0}, responses{0}, errors{0}, pending_decisions{0};
+    // A request's lease may end on Python's thread.
+    std::atomic<uint64_t> active_requests{0}, reserved_bytes{0};
+    Tally peak_requests, peak_bytes;
+    Tally accepted, rejected, responses, errors, pending_decisions;
     // Of responses: written without Python (a fixed or cached one, or a CORS
     // preflight's answer).
-    std::atomic<uint64_t> stored_responses{0};
-    std::atomic<uint64_t> decisions{0}, decision_timeouts{0}, decision_wait_ns{0};
-    std::atomic<uint64_t> python_terminal_events{0};
-    std::atomic<uint64_t> body_bytes_to_python{0}, body_bytes_from_python{0}, response_bytes{0};
-    std::atomic<uint64_t> connections_open{0};  // framework host connections
+    Tally stored_responses;
+    Tally decisions, decision_timeouts, decision_wait_ns;
+    Tally python_terminal_events;
+    Tally body_bytes_to_python, body_bytes_from_python, response_bytes;
+    Tally connections_open;  // framework host connections
     // Connections handed to this shard and not closed yet (the accepting
     // shard's choice of the least loaded one; a graceful stop waits for them,
     // as some may not be open yet).
@@ -282,9 +299,9 @@ struct Lease {
     Counts* counts;
     size_t bytes;
     Lease(Counts& c, size_t b) : counts(&c), bytes(b) {
-        ++c.active_requests; c.reserved_bytes += b; ++c.accepted;
-        c.peak_requests = std::max(c.peak_requests.load(), c.active_requests.load());
-        c.peak_bytes = std::max(c.peak_bytes.load(), c.reserved_bytes.load());
+        c.peak_requests.at_least(++c.active_requests);
+        c.peak_bytes.at_least(c.reserved_bytes += b);
+        ++c.accepted;
     }
     Lease(Lease&& other) noexcept : counts(std::exchange(other.counts, nullptr)), bytes(other.bytes) {}
     ~Lease() { if (counts) { --counts->active_requests; counts->reserved_bytes -= bytes; } }
