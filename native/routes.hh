@@ -807,12 +807,19 @@ inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* 
     if (path.empty() || path.front() != '/' || !ascii(path) || std::memchr(path.data(), '\n', path.size()))
         Py_RETURN_NONE;
     Search search(table, method, host == Py_None || !PyUnicode_GET_LENGTH(host) ? nullptr : host, path);
-    auto found = table.has(method) ? search.run(method) : Found::refused;
-    if (automatic && found == Found::refused && table.has("GET")) found = search.run("GET");
-    else automatic = false;
+    Found found;
+    bool again = automatic && !table.has(method);  // with GET, for a HEAD request
+    for (;; again = true) {
+        found = search.run(again ? "GET" : method);
+        if (found != Found::refused || !automatic || again) break;
+    }
+    automatic = again;
     if (found == Found::error) return left_to_python();
     if (found == Found::refused) Py_RETURN_NONE;
-    if (found == Found::no) return string(search.tried);
+    if (found == Found::no) {
+        if (table.methods.empty()) Py_RETURN_NONE;  // the routes are not here
+        return string(search.tried);
+    }
     auto* result = found == Found::known ? Py_NewRef(search.answer) : search.result();
     if (!result) return left_to_python();
     if (automatic && PyObject_HasAttrString(PyTuple_GET_ITEM(result, 1), "is_websocket")) {

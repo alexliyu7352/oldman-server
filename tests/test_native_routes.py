@@ -303,7 +303,7 @@ def test_a_path_without_a_route():
         for method in "GET", "POST", "HEAD", "OPTIONS":
             compare(table, router, path.partition("?")[0], method)
         assert table.get(path.encode(), "GET", None) == no_route
-        assert table.get(path.encode(), "PUT", None) is None  # that no route has
+        assert table.get(path.encode(), "PUT", None) == no_route  # that no route has
     # The router says which methods there are.
     for path in b"/a/b", b"/a/b/", b"/end/":
         assert table.get(path, "POST", None) is None
