@@ -273,6 +273,14 @@ def test_when_python_is_asked_about_an_expression(expression, texts, python):
     assert [text.strip("/") for text in asked] == python
 
 
+def test_a_file_name_that_does_not_fit_before_a_group_that_is_not_there():
+    # "|" divides the route's expression: "/a/7.y/a" fits with nothing for <g>.
+    router = make(("/<p:path>/<f:ext=js>/<x:(a)|b>/<g=float:ext>", {}), ("/<s:str>/<p:path>", {}))
+    table = native_routes(router)
+    assert compare(table, router, "/s/7.y/a")[2] == {"s": "s", "p": "7.y/a"}
+    assert compare(table, router, "/s/7.js/a") is None
+
+
 def test_head_of_a_websocket():
     def socket(request, ws): ...
 

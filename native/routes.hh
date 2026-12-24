@@ -552,8 +552,10 @@ private:
             if (found != Found::no) return found;
         }
     }
-    Found meets(const Group& group, const Match& of) {
+    // Of the limits, those of `segment` if one is given.
+    Found meets(const Group& group, const Match& of, std::size_t segment = std::string_view::npos) {
         for (const auto& limit : group.limits) {
+            if (segment != std::string_view::npos && limit.segment != segment) continue;
             if (limit.asks) {
                 auto* value = of.values[limit.segment] ? Py_NewRef(of.values[limit.segment])
                                                        : string(of.segments[limit.segment]);
@@ -596,7 +598,6 @@ private:
             auto found = Found::no;
             for (const auto& whole : group.wholes) {
                 found = matches(whole, group, path, spans);
-                if (found == Found::yes && spans) found = meets(group, bound);
                 if (found != Found::no) break;
             }
             if (found != Found::yes) return found;
@@ -688,9 +689,11 @@ private:
                 continue;
             }
             if (value.type.kind == Type::call && before(group.cached)) return Found::known;
-            const auto found = asks(
+            auto found = asks(
                 value.type, text.data() ? convert(value.type, text, made) : called(value.type, object(text), made),
                 group.uncached);
+            // Before the next is made, which may be an error for this path.
+            if (found == Found::yes && spans) found = meets(group, bound, value.segment);
             if (found != Found::yes) return found;
         }
         return Found::yes;
