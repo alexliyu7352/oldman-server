@@ -315,6 +315,83 @@ def test_a_start_cancelled_as_the_loop_ends_lets_the_process_exit(on):
     assert "ends" in out
 
 
+@pytest.mark.parametrize("same_thread", [True, False])
+def test_a_start_cancelled_as_the_loop_ends_leaves_no_server(same_thread):
+    # asyncio.run() cancels every task as its main one ends, also those that
+    # look after a cancelled start: nobody stopped its server, which went on
+    # with what its Engine had lent it, and the process could start no other.
+    out = run(textwrap.dedent(SERVED) + textwrap.dedent(f'''
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        app.config.NATIVE_SHARDS = 1
+        start_server, first, called = n.Runtime.start_server, {free_port()}, threading.Event()
+
+        def start(*args):
+            generation = start_server(*args)
+            called.set()
+            time.sleep(.2)
+            return generation
+
+        async def main():
+            n.Runtime.start_server = start
+            asyncio.ensure_future(app.create_server("127.0.0.1", first, return_asyncio_server=True))
+            while not called.is_set():
+                await asyncio.sleep(0)
+            n.Runtime.start_server = start_server
+
+        async def again():
+            with socket.socket() as probe:
+                print("first", probe.connect_ex(("127.0.0.1", first)) and "gone")
+            server = await app.create_server("127.0.0.1", {free_port()}, return_asyncio_server=True)
+            print("again", type(server.server).__name__)
+            server.close()
+            await server.wait_closed()
+
+        uvloop.run(main())
+        uvloop.run(again())
+    '''))
+    assert out.split() == ["first", "gone", "again", "NativeServer"], out
+
+
+@pytest.mark.parametrize("same_thread", [True, False])
+@pytest.mark.parametrize("delay", [0, .01])
+def test_a_start_cancelled_twice_as_the_loop_ends_leaves_no_server(delay, same_thread):
+    # The program cancels the start and its main ends at once: asyncio.run()
+    # then cancels what is to undo the start, before it has run at all.
+    out = run(textwrap.dedent(SERVED) + textwrap.dedent(f'''
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        app.config.NATIVE_SHARDS = 1
+        start_server, failed = n.Runtime.start_server, []
+
+        def start(*args):
+            time.sleep({delay})
+            try:
+                return start_server(*args)
+            except RuntimeError as error:  # it was given a closed socket
+                failed.append(error)
+                raise
+
+        n.Runtime.start_server = start
+
+        async def main(port, steps):
+            starting = asyncio.ensure_future(app.create_server("127.0.0.1", port, return_asyncio_server=True))
+            for _ in range(steps):
+                await asyncio.sleep(0)
+            starting.cancel()
+
+        async def again():
+            server = await app.create_server("127.0.0.1", 0, return_asyncio_server=True)
+            server.close()
+            await server.wait_closed()
+
+        uvloop.run(again())
+        for steps in range(1, 9):
+            uvloop.run(main({free_port()}, steps))
+            uvloop.run(again())
+        print("failed", failed)
+    '''))
+    assert out.split() == ["failed", "[]"], out
+
+
 @pytest.mark.parametrize("call", ["engine._native.drain_server()", "api._native.Batch().refuse(engine._native)"])
 def test_one_thread_at_a_time_runs_the_shard(call):
     # A program ends while its server's loop still polls, on another thread:

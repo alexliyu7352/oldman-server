@@ -30,8 +30,9 @@ def _settle(future, result, error):
             future.set_exception(error)
 
 
-async def _off_loop(func, *args):
-    """func(*args), a blocking native lifecycle call, on its own daemon thread.
+def _off_loop(func, *args):
+    """func(*args), a blocking native lifecycle call, on its own daemon thread;
+    the Future of its result, in this thread's running loop.
     Not the loop's default executor: a signal can interrupt its submit after
     the worker thread started but before the executor recorded it, and that
     non-daemon thread then keeps the process from exiting (a worker process
@@ -50,7 +51,7 @@ async def _off_loop(func, *args):
             pass  # the loop closed meanwhile: nobody awaits the result
 
     threading.Thread(target=run, name="native-lifecycle", daemon=True).start()
-    return await future
+    return future
 
 
 @dataclass(frozen=True)
@@ -471,14 +472,22 @@ class Engine:
         try:
             return await asyncio.shield(startup)
         except asyncio.CancelledError:
-            cleanup = self._loop.create_task(self._cancel_start(startup))
-            while not cleanup.done():
+            # In this task: asyncio.run() cancels every task as its main one
+            # ends, and one made just before then does not run at all. That
+            # can happen to aclose's: abandon() stops the server without it.
+            while not startup.done():
                 try:
-                    await asyncio.shield(cleanup)
+                    await asyncio.wait((startup,))
                 except asyncio.CancelledError:
-                    # Additional cancel() calls must not interrupt resource cleanup.
                     continue
-            cleanup.result()
+            if not startup.cancelled() and startup.exception() is None:
+                while not self.closed:
+                    try:
+                        await self.aclose()
+                    except asyncio.CancelledError:
+                        if self._close_task.cancelled():
+                            self.abandon()
+                            break
             raise
 
     async def _start(self):
@@ -550,7 +559,16 @@ class Engine:
                 await self._ready  # the runtime reports running through the notification fd
             if self._opened is not None:
                 self._opened(self)
-            self._server_generation = await _off_loop(runtime.start_server, server)
+            starting = _off_loop(runtime.start_server, server)
+            while not starting.done():
+                try:
+                    await asyncio.shield(starting)
+                except asyncio.CancelledError:
+                    # asyncio.run() cancels this task too as its main one ends.
+                    # The start goes on, on its thread, and only that can end
+                    # it: open() closes the server that it leaves.
+                    continue
+            self._server_generation = starting.result()
         except BaseException:
             self._remove_readers()
             raise
@@ -568,13 +586,6 @@ class Engine:
                 self, self._application_tasks, self._application_inbound, self._application_timeouts,
                 self._application_lost, self._application_terminal, self._application_returns,
                 self._decision_stats, self._call_soon)
-
-    async def _cancel_start(self, startup):
-        try:
-            await startup
-        except Exception:
-            return  # _start already joined and released a failed runtime.
-        await self.aclose()
 
     def _queue_application(self, request_id, shard, status, body=b"", headers=()):
         self._queue_application_result(request_id, shard, (status, body, headers))
@@ -1322,7 +1333,7 @@ class Engine:
         """Stop a persistent Engine's network server without its event loop, when
         aclose can no longer run (e.g. the loop was interrupted). Python tasks of
         this Engine are not awaited; the shared runtime stays usable."""
-        if self._close_task is not None and self._close_task.done():
+        if self.closed:
             return
         self._closed = True
         _native.clear_application_state(self)
@@ -1348,7 +1359,8 @@ class Engine:
     @property
     def closed(self):
         """Whether its server has stopped (aclose, or abandon)."""
-        return self._abandoned or self._close_task is not None and self._close_task.done()
+        return self._abandoned or (self._close_task is not None and self._close_task.done()
+                                   and not self._close_task.cancelled())
 
     async def drain_applications(self, timeout):
         """A graceful stop, as the asyncio server's within GRACEFUL_SHUTDOWN_TIMEOUT: the
