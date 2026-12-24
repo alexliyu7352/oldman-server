@@ -29,6 +29,8 @@ class Router(BaseRouter):
     ALLOWED_METHODS = HTTP_METHODS
     # Unfinalized and reset routers must read the actual Host conservatively.
     _routing_requires_host = True
+    # Of all routes, once finalized.
+    _route_methods: frozenset[str] = frozenset()
     # The finalized route table in the form that the native host matches itself
     # (native.routes), made when that starts; none after a reset.
     _native_table = None
@@ -54,8 +56,10 @@ class Router(BaseRouter):
             # has several routes; one for the path without its last slash may
             # have others.
             allowed = frozenset(map(str, e.allowed_methods or ()))
-            if not allowed or path.endswith("/"):
-                allowed = self._methods_at(path, extra) or allowed
+            if not allowed or (path.endswith("/") and path != "/"):
+                allowed = self._methods_at(path, extra)
+                if not allowed:  # the routes there do not take the slash
+                    raise NotFound(f"Requested URL {path} not found") from None
         # HEAD and OPTIONS are methods of the same resource (RFC 9110 9.3.2,
         # 9.3.7), not routes of their own: only here, where the method was not
         # found, do they come in, so other requests route as before.
@@ -108,7 +112,7 @@ class Router(BaseRouter):
         """The methods a request for `path` (and host) resolves with: only
         on the way to an error, when routing did not say."""
         methods = []
-        for candidate in self.ALLOWED_METHODS:
+        for candidate in self._route_methods:
             try:
                 self.resolve(path=path, method=candidate, extra=extra)
             except (RoutingNotFound, NoMethod):
@@ -354,6 +358,7 @@ class Router(BaseRouter):
                 )
 
         self._routing_requires_host = any(route.requirements for route in self.routes)
+        self._route_methods = frozenset().union(*(route.methods for route in self.routes))
         self._native_table = None
         # What they found before (the caches are the class's: every router's).
         Router._standard_get.cache_clear()

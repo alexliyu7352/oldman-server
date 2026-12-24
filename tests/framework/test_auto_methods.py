@@ -98,6 +98,18 @@ def test_head_beside_a_route_for_the_path_without_its_last_slash():
     )
 
 
+@pytest.mark.parametrize("path", ["/page", "/of/<name>"])
+def test_a_slash_that_no_route_takes_is_no_other_method(path):
+    app = OldmanServer("auto_strict_slash")
+    app.post(path, strict_slashes=True)(lambda request, name="": text(name))
+    path = path.replace("<name>", "me")
+
+    assert app.test_client.post(path)[1].status == 200
+    assert app.test_client.get(path)[1].headers["allow"] == "OPTIONS, POST"
+    for ask in (app.test_client.post, app.test_client.get, app.test_client.options):
+        assert ask(path + "/")[1].status == 404
+
+
 def test_head_and_options_with_several_hosts():
     app = OldmanServer("auto_hosts")
 
