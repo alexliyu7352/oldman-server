@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from functools import lru_cache
 from inspect import signature
+from types import MethodType
 from typing import Any
 from uuid import UUID
 
@@ -176,12 +177,13 @@ class Router(BaseRouter):
 
     @property
     def _native_routing_methods_standard(self) -> bool:
-        overrides = self.__dict__
+        # (Not by its __dict__: once that is asked for, the interpreter finds
+        # the router's attributes more slowly, and each request reads some.)
         return (
             type(self) is Router
-            and "get" not in overrides
-            and "_get" not in overrides
-            and "resolve" not in overrides
+            and self.get == MethodType(Router.get, self)
+            and self._get == MethodType(Router._get, self)
+            and self.resolve == MethodType(Router.resolve, self)
             and Router.get is Router._standard_get
             and Router._get is Router._standard_get_impl
             and Router.resolve is Router._standard_resolve

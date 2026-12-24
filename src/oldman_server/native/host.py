@@ -825,7 +825,7 @@ class NativeApplication:
         self._standard_router = self._flat and app.router._native_routing_methods_standard
         if self._standard_router and app.router.finalized:
             build_routes(app)
-        self._cached_routes = cached_routes(app)
+        self._cached_routes = cached_routes(app) or None  # None: the least to test for each request
         # A route with a CORS policy of its own: answers name it (_with_cors).
         global _cors_codes
         table = app._cors_table

@@ -14,6 +14,16 @@ class Requirements(Immutable):
         return hash(frozenset(self.items()))
 
 
+class RouteExtra:
+    """What the application keeps with a route: any attributes. A plain class:
+    the interpreter reads these, some for every request, several times faster
+    than a SimpleNamespace's."""
+
+    if t.TYPE_CHECKING:
+        def __getattr__(self, name: str) -> t.Any: ...
+        def __setattr__(self, name: str, value: t.Any) -> None: ...
+
+
 class Route:
     __slots__ = (
         "_params",
@@ -43,7 +53,7 @@ class Route:
     #: A container for route meta-data
     ctx: SimpleNamespace
     #: A container for route application-data
-    extra: SimpleNamespace
+    extra: RouteExtra
     #: The route handler
     handler: t.Callable[..., t.Any]
     #: The HTTP methods that the route can handle
@@ -95,7 +105,7 @@ class Route:
         self.priority = priority
 
         self.ctx = SimpleNamespace()
-        self.extra = SimpleNamespace()
+        self.extra = RouteExtra()
 
         self._params: t.Dict[int, ParamInfo] = {}
         self._raw_path = raw_path
