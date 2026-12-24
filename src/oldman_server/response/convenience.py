@@ -128,7 +128,8 @@ def raw(
     Returns:
         HTTPResponse: A response object without encoding the body.
     """  # noqa: E501
-    if native_plain and not headers and type(body) in (bytes, str):
+    kind = type(body)
+    if native_plain and not headers and (kind is bytes or kind is str):
         return native_plain(body, status, content_type)
     return HTTPResponse(body, status, headers, content_type)
 
@@ -156,7 +157,8 @@ def html(
         elif hasattr(body, "_repr_html_"):
             body = body._repr_html_()
 
-    if native_plain and not headers and type(body) in (bytes, str):
+    kind = type(body)
+    if native_plain and not headers and (kind is str or kind is bytes):
         return native_plain(body, status, "text/html; charset=utf-8")
     return HTTPResponse(
         body,
