@@ -77,28 +77,31 @@ class BaseRouter(ABC):
         path: str,
         *,
         method: t.Optional[str] = None,
-        orig: t.Optional[str] = None,
         extra: t.Optional[t.Dict[str, str]] = None,
     ) -> t.Tuple[Route, t.Callable[..., t.Any], t.Dict[str, t.Any]]:
-        try:
-            route, param_basket = self.find_route(
-                path,
-                method,
-                self,
-                {"__matches__": {}},
-                extra,
-            )
-        except (NotFound, NoMethod) as e:
-            # If we did not find the route, we might need to try routing one
-            # more time to handle strict_slashes
-            if path.endswith(self.delimiter):
-                return self.resolve(
-                    path=path[:-1],
-                    method=method,
-                    orig=path,
-                    extra=extra,
+        orig = None
+        while True:
+            try:
+                route, param_basket = self.find_route(
+                    path,
+                    method,
+                    self,
+                    {"__matches__": {}},
+                    extra,
                 )
-            raise e.__class__(str(e), path=path)
+                break
+            except (NotFound, NoMethod) as e:
+                # If we did not find the route, we might need to try routing
+                # without the slashes at the end, to handle strict_slashes:
+                # with one less each time, but not with a number that no
+                # route's end takes. One more try for each slash of a long
+                # row takes the square of the time.
+                bare = path.rstrip(self.delimiter)
+                slashes = len(path) - len(bare)
+                if not slashes:
+                    raise e.__class__(str(e), path=path)
+                orig = path
+                path = bare + self.delimiter * min(slashes - 1, self.empty_ends)
 
         if isinstance(route, RouteGroup):
             try:
@@ -335,12 +338,38 @@ class BaseRouter(ABC):
                 route.finalize()
             group.prioritize_routes()
 
+        self.empty_ends = max(map(self._empty_ends, self.routes))
+
         # Evaluates all of the paths and arranges them into a hierarchichal
         # tree of nodes
         self._generate_tree()
 
         # Renders the source code
         self._render(do_compile, do_optimize)
+
+    def _empty_ends(self, route: Route) -> int:
+        """
+        How many of the route's last parts take an empty segment. A path that
+        ends with more slashes than this either is not the route's or is it
+        with any number of them (a <name:path> takes the rest), unless an
+        expression counts them.
+        """
+        count = 0
+        for index in range(len(route.parts) - 1, -1, -1):
+            param = route.params.get(index)
+            if param is None:
+                empty = not route.parts[index]
+            else:
+                known = self.regex_types.get(param.label)
+                empty = (
+                    param.label in ("strorempty", "path")
+                    or known is None
+                    or known != REGEX_TYPES.get(param.label)
+                )
+            if not empty:
+                break
+            count += 1
+        return count
 
     def reset(self):
         self.finalized = False

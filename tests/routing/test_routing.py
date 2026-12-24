@@ -649,6 +649,52 @@ def test_a_long_url_that_several_paths_could_share_is_soon_refused(handler, path
     assert thread_time() - start < 0.1
 
 
+@pytest.mark.parametrize(
+    "path, url, expected",
+    (
+        ("/x", "/x////", {}),
+        ("/", "////", {}),
+        ("/x/<a:int>", "/x/7///", {"a": 7}),
+        ("/x/<a:strorempty>", "/x////", {"a": ""}),
+        ("/x/<a:strorempty>/<b:strorempty>", "/x////", {"a": "", "b": ""}),
+        ("/x/<a:own>", "/x////", {"a": ""}),
+        ("/<a:path>/raw", "/x/raw///", {"a": "x"}),
+        ("/<a:path>/raw/<b:strorempty>", "/x/raw///", {"a": "x", "b": ""}),
+        ("/<a:path>", "/x///", {"a": "x///"}),
+        ("/<a:[a-z]+>", "/x///", {"a": "x"}),
+        ("/<a:[a-z]*>/<b:[a-z]*>", "/x///", {"a": "x", "b": ""}),
+        ("/x/<a:int>", "/x///", None),
+    ),
+)
+def test_slashes_at_the_end_are_left_out_one_by_one(handler, path, url, expected):
+    router = Router()
+    router.register_pattern("own", str, r"^[a-z]*$")
+    router.add(path, handler)
+    router.finalize()
+
+    if expected is None:
+        with pytest.raises(NotFound):
+            router.get(url, "BASE")
+    else:
+        assert router.get(url, "BASE")[2] == expected
+
+
+@pytest.mark.parametrize("strict", (False, True))
+@pytest.mark.parametrize("path", ("/x", "/x/", "/<a:path>/x", "/<a:str>/<b:int>/"))
+def test_a_long_row_of_slashes_is_soon_refused(handler, path, strict):
+    # Each of them was one more call within the one before: 2000 ended in a
+    # RecursionError, a 500, after most of a second.
+    router = Router()
+    router.add(path, handler, strict=strict)
+    router.finalize()
+
+    start = thread_time()
+    with pytest.raises(NotFound) as error:
+        router.get("/a" + "/" * 8000, "BASE")
+    assert thread_time() - start < 0.05
+    assert error.value.path == "/a"
+
+
 def test_paths_of_a_router_with_a_delimiter_of_its_own(handler):
     class Tilde(Router):
         DEFAULT_METHOD = "BASE"
