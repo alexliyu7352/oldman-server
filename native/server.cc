@@ -85,9 +85,12 @@ uint64_t clock_ns() {
     ::clock_gettime(CLOCK_MONOTONIC, &t);
     return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
 }
+// For deadlines, which the wheel keeps to 10 ms: the time of the kernel's last
+// tick, some milliseconds ago. Each request asks several times, and reading
+// the processor's counter as well takes three times as long.
 uint64_t monotonic_ms() {
     timespec t{};
-    ::clock_gettime(CLOCK_MONOTONIC, &t);
+    ::clock_gettime(CLOCK_MONOTONIC_COARSE, &t);
     return uint64_t(t.tv_sec) * 1000 + uint64_t(t.tv_nsec) / 1000000;
 }
 

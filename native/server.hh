@@ -213,7 +213,7 @@ struct ServerConfig {
 // 32. A restarted worker takes over the line while the one it replaces may
 // still be closing connections; that one changes the line only while the pid
 // is its own. heartbeat_ms: when the owner's shard 0 last showed it is
-// accepting (CLOCK_MONOTONIC ms; 0 when it is not).
+// accepting (monotonic_ms(); 0 when it is not).
 struct AcceptSlot {
     std::atomic<uint64_t> connections, heartbeat_ms;
     uint64_t padding[6];
