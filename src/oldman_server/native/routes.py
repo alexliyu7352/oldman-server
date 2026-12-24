@@ -17,21 +17,24 @@ _MOST_SEGMENTS = 32
 
 def native_routes(router, cache_size=4096):
     """`router`'s static paths, tree of segments and routes with a
-    <name:path>: get(path, method, host) finds the route Router.get(path,
-    method, host) returns, or None when that raises an error. `cache_size`:
-    for how many URLs it remembers the route found, when that has a parameter
-    type of the application's own."""
+    <name:path>: get(path, method, host) finds what Router.get(path, method,
+    host) returns; text, the path in the message of its NotFound, when no
+    route takes that; or None, to ask it. `cache_size`: for how many URLs it
+    remembers the route found, when that has a parameter type of the
+    application's own."""
     routes = router.routes
     if router.stacking or router.delimiter != "/" or any(
             len(route.parts) > _MOST_SEGMENTS or set(route.requirements) - {"host"}
             or not isinstance(route.requirements.get("host", ""), str) for route in routes):
-        return _native.Routes({}, ((_LITERAL, None), "", [], []), [], 0, _generated.unquote, 0)
+        return _native.Routes({}, ((_LITERAL, None), "", [], []), [], 0, _generated.unquote, 0, frozenset())
+    # (A part with a slash in it, of a path with a ">", is no segment.)
     paths = {"/" + "/".join(parts): [(method, (route, route.handler, {}), _exact(route))
                                      for method, route in group.methods_index.items()]
-             for parts, group in router.static_routes.items()}
+             for parts, group in router.static_routes.items() if not any("/" in part for part in parts)}
     return _native.Routes(paths, _node(router.tree.root, router),
                           [_group(group, router) for group in router._get_non_static_non_path_groups(True)],
-                          router.empty_ends, _generated.unquote, cache_size)
+                          router.empty_ends, _generated.unquote, cache_size,
+                          frozenset(route.requirements["host"] for route in routes if route.requirements))
 
 
 def _type(cast, files=True):

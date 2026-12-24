@@ -19,9 +19,9 @@
 // them, matched as Router.get() matches them: BaseRouter.resolve with the
 // router's generated find_route. The parameter types of the application's own
 // are called from here, as is Python's engine for an expression that
-// expression.hh does not take. An answer is a route; None is every error (no
-// route, another method), which Router.get() then raises, and what takes an
-// expression long.
+// expression.hh does not take, or that takes it long. An answer is a route,
+// the path as text where no route takes it, with any method, or None: then
+// Router.get() has an error to raise (another method), or to look itself.
 namespace probe::routes {
 // How the text of a parameter becomes its value.
 struct Type {
@@ -86,12 +86,14 @@ struct Group {
     std::vector<Whole> wholes;  // the first that matches; none: the segments did
     std::vector<Choice> choices;
     bool hosted = false;
-    bool cached = false;  // for one of the choices
+    bool cached = false;    // for one of the choices
+    bool uncached = false;  // for one of them
 };
 struct Node {
     Type type;
     std::string part;
-    bool cached = false;
+    bool cached = false;    // for a route from here on
+    bool uncached = false;  // for one of them
     std::vector<Node> children;
     std::vector<std::size_t> typed;  // the children that are not text
     std::unordered_map<std::string_view, std::size_t> texts;  // those that are, by it
@@ -147,7 +149,7 @@ public:
 
 struct Static {  // for one method
     std::string method;
-    PyObject* answer;  // (route, handler, {})
+    PyObject* answer;  // (route, route.handler, {})
     bool exact;
 };
 struct Table {
@@ -157,6 +159,8 @@ struct Table {
     std::size_t depth = 0;     // the most segments of a route in the tree
     std::vector<Group> wholes;  // the routes with a <name:path>
     std::size_t empty_ends = 0;
+    std::vector<std::string> methods;  // that any route has
+    PyObject* hosts = nullptr;         // of the routes for one, a set
     PyObject* unquote = nullptr;
     Cache cache;
     ~Table() {
@@ -165,6 +169,12 @@ struct Table {
     PyObject* hold(PyObject* object) {
         held.push_back(Py_NewRef(object));
         return object;
+    }
+    bool has(std::string_view method) const {
+        return std::find(methods.begin(), methods.end(), method) != methods.end();
+    }
+    void add(const std::string& method) {
+        if (!has(method)) methods.push_back(method);
     }
 };
 struct TableObject {
@@ -176,10 +186,10 @@ constexpr std::size_t most_segments = expression::most_values;
 enum class Found {
     no,       // (yet): the next one may be it
     yes,
-    refused,  // there is none, but perhaps for the path without its last slash
+    refused,  // there is none for this method and host, but perhaps for the
+              // path without its last slash
     error,
     known,  // `answer`: of a fixed path, or in the cache
-    left,   // Router.get() has to look
 };
 
 // The segments of the path, and what they are for the route's parameters.
@@ -388,22 +398,30 @@ inline Found convert(const Type& type, std::string_view text, PyObject*& value) 
 // ---- a request ----
 class Search {
     Table& table;
-    std::string_view method;
-    PyObject* host;  // text, or null when the routes do not ask for one
+    const std::string_view named;  // the method of the request
+    std::string_view method;       // that a route has to have
+    PyObject* host;                // text, or null when the routes do not ask for one
     const std::string_view asked;
     PyObject* text = nullptr;  // the path that is tried
     Match match, bound;  // `bound`: with what an expression took
     const Match* taken = nullptr;
     const Choice* choice = nullptr;
-    bool looked = false;  // in the cache
+    bool looked = false;     // in the cache
+    bool keeps = true;       // what is found
+    bool elsewhere = false;  // a route takes the path, with another method, host or end
     std::string key;
+    PyObject* renewed = nullptr;
 
 public:
     PyObject* answer = nullptr;  // borrowed
+    std::string_view tried;      // of the path, last
 
     Search(Table& table, std::string_view method, PyObject* host, std::string_view path)
-        : table(table), method(method), host(host), asked(path) {}
-    ~Search() { Py_XDECREF(text); }
+        : table(table), named(method), host(host), asked(path) {}
+    ~Search() {
+        Py_XDECREF(text);
+        Py_XDECREF(renewed);
+    }
 
     // Before a type of the application's is called: whether this URL is known.
     // (Longer ones are not kept: how much memory they take would be up to the
@@ -411,37 +429,37 @@ public:
     bool before(bool cached) {
         if (looked || !cached || !table.cache.size || asked.size() > 1024) return answer;
         looked = true;
-        std::string_view name;
-        if (host) {
+        std::string_view name;  // of the routes' hosts: any other is none of them
+        if (host && PySet_Contains(table.hosts, host) == 1) {
             Py_ssize_t size;
-            const char* data = PyUnicode_AsUTF8AndSize(host, &size);
-            if (!data) {  // bytes that are not UTF-8
-                PyErr_Clear();
-                return false;
-            }
-            name = {data, static_cast<std::size_t>(size)};
+            if (const char* data = PyUnicode_AsUTF8AndSize(host, &size)) name = {data, static_cast<std::size_t>(size)};
         }
-        key.reserve(method.size() + asked.size() + name.size() + 2);
-        key.append(method).append(1, ' ').append(asked).append(1, '\n').append(name);
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            return false;
+        }
+        key.reserve(named.size() + asked.size() + name.size() + 2);
+        key.append(named).append(1, ' ').append(asked).append(1, '\n').append(name);
         answer = table.cache.find(key);
         return answer;
     }
     void keep(PyObject* found) {
-        if (looked && !key.empty() && choice->cached) table.cache.keep(std::move(key), found);
+        if (looked && keeps && !key.empty() && choice->cached) table.cache.keep(std::move(key), found);
     }
 
-    // yes: `choice`; known: `answer`; no: Router.get() has an error to raise.
-    Found run() {
+    // yes: `choice`; known: `answer`; no: no route takes the path, whatever
+    // the method and the host; refused: one does.
+    Found run(std::string_view by) {
+        method = by;
+        Py_CLEAR(text);
         for (auto path = asked;;) {
+            tried = path;
             const bool shorter = path.size() != asked.size();
             if (const auto fixed = table.paths.find(path); fixed != table.paths.end()) {
                 for (const auto& one : fixed->second) {
-                    if (one.method != method) continue;
-                    if (shorter && one.exact) return Found::no;
-                    answer = one.answer;
-                    return Found::known;
+                    if (one.method == method && !(shorter && one.exact)) return known(one);
                 }
-                return Found::no;
+                return Found::refused;
             }
             auto found = in_tree(path);
             for (const auto& group : table.wholes) {
@@ -450,21 +468,42 @@ public:
                 found = ends(group, path, true);
             }
             if (found != Found::yes && found != Found::no && found != Found::refused) return found;
-            if (found == Found::yes) {
-                if (shorter && choice->exact) return Found::no;
-                return has(*choice) ? Found::yes : Found::no;
-            }
+            if (found == Found::yes) return has(*choice) && !(shorter && choice->exact) ? found : Found::refused;
+            elsewhere |= found == Found::refused;
             // Once more without the slash at the end, with one less each time
             // but not with a number that no route's end takes.
             const auto bare = path.find_last_not_of('/') + 1;
             const auto slashes = path.size() - bare;
-            if (!slashes) return Found::no;
+            if (!slashes) return elsewhere ? Found::refused : Found::no;
             path = path.substr(0, bare + std::min(slashes - 1, table.empty_ends));
             Py_CLEAR(text);
         }
     }
 
 private:
+    // The application may have put another handler in the place of the route's.
+    Found known(const Static& one) {
+        auto* route = PyTuple_GET_ITEM(one.answer, 0);
+        auto* handler = PyObject_GetAttr(route, handler_name());
+        if (!handler) return Found::error;
+        answer = one.answer;
+        if (handler != PyTuple_GET_ITEM(answer, 1)) {
+            Py_XSETREF(renewed, Py_BuildValue("(OO{})", route, handler));
+            answer = renewed;
+        }
+        Py_DECREF(handler);
+        return answer ? Found::known : Found::error;
+    }
+    static PyObject* handler_name() {
+        static PyObject* const name = PyUnicode_InternFromString("handler");
+        return name;
+    }
+    // A function of the application's has refused this path to a route that
+    // asks it each time: what is found after that is not kept either.
+    Found asks(const Type& type, Found found, bool uncached) {
+        if (found == Found::no && type.kind == Type::call && uncached) keeps = false;
+        return found;
+    }
     bool has(const Choice& one) const {
         return std::find(one.methods.begin(), one.methods.end(), method) != one.methods.end();
     }
@@ -501,7 +540,7 @@ private:
             if (last ? child.groups.empty() : child.children.empty()) continue;
             Py_CLEAR(match.values[depth]);
             if (child.type.kind == Type::call && before(child.cached)) return Found::known;
-            auto found = convert(child.type, segment, match.values[depth]);
+            auto found = asks(child.type, convert(child.type, segment, match.values[depth]), child.uncached);
             if (found == Found::no) continue;
             if (found == Found::yes && last) {
                 found = Found::no;
@@ -522,7 +561,8 @@ private:
                 const int yes = said ? PyObject_IsTrue(said) : -1;
                 Py_XDECREF(value);
                 Py_XDECREF(said);
-                if (yes <= 0) return yes ? Found::error : Found::no;
+                if (yes < 0) return Found::error;
+                if (!yes) return asks({Type::call}, Found::no, group.uncached);
                 continue;
             }
             const auto text = of.segments[limit.segment];
@@ -534,7 +574,7 @@ private:
             if (limit.stem.kind == Type::any) continue;
             if (limit.stem.kind == Type::call && before(group.cached)) return Found::known;
             PyObject* value = nullptr;
-            const auto found = convert(limit.stem, text.substr(0, at - 1), value);
+            const auto found = asks(limit.stem, convert(limit.stem, text.substr(0, at - 1), value), group.uncached);
             Py_XDECREF(value);
             if (found != Found::yes) return found;
         }
@@ -581,9 +621,6 @@ private:
         if (answer == expression::Answer::no) return Found::no;
         PyObject* result = nullptr;
         if (answer == expression::Answer::unknown) {
-            // What takes long is not done here first, and then once more by
-            // Router.get() when the path fits no route.
-            if (whole.native || path.size() > 256) return Found::left;
             if (!text && !(text = string(path))) return Found::error;
             static PyObject* const match_name = PyUnicode_InternFromString("match");
             PyObject* const arguments[] = {whole.pattern, text};
@@ -651,7 +688,9 @@ private:
                 continue;
             }
             if (value.type.kind == Type::call && before(group.cached)) return Found::known;
-            const auto found = text.data() ? convert(value.type, text, made) : called(value.type, object(text), made);
+            const auto found = asks(
+                value.type, text.data() ? convert(value.type, text, made) : called(value.type, object(text), made),
+                group.uncached);
             if (found != Found::yes) return found;
         }
         return Found::yes;
@@ -662,10 +701,9 @@ private:
 public:
     // (route, route.handler, params) for what run() found.
     PyObject* result() {
-        static PyObject* const handler_name = PyUnicode_InternFromString("handler");
         static PyObject* const extension_name = PyUnicode_InternFromString("ext");
         auto* params = PyDict_New();
-        auto* handler = params ? PyObject_GetAttr(choice->route, handler_name) : nullptr;
+        auto* handler = params ? PyObject_GetAttr(choice->route, handler_name()) : nullptr;
         auto* result = handler ? PyTuple_New(3) : nullptr;
         if (!result) {
             Py_XDECREF(params);
@@ -751,7 +789,7 @@ inline PyObject* left_to_python() {
     PyErr_Clear();
     Py_RETURN_NONE;
 }
-inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* host) {
+inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* host, bool automatic) {
     Py_ssize_t size;
     const char* data = PyUnicode_AsUTF8AndSize(name, &size);
     if (!data) {  // bytes that are not UTF-8: no method, in what a preflight asks for
@@ -766,26 +804,37 @@ inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* 
     if (path.empty() || path.front() != '/' || !ascii(path) || std::memchr(path.data(), '\n', path.size()))
         Py_RETURN_NONE;
     Search search(table, method, host == Py_None || !PyUnicode_GET_LENGTH(host) ? nullptr : host, path);
-    const auto found = search.run();
-    if (found == Found::known) return Py_NewRef(search.answer);
+    auto found = table.has(method) ? search.run(method) : Found::refused;
+    if (automatic && found == Found::refused && table.has("GET")) found = search.run("GET");
+    else automatic = false;
     if (found == Found::error) return left_to_python();
-    if (found != Found::yes) Py_RETURN_NONE;  // an error, or left to it
-    auto* result = search.result();
+    if (found == Found::refused) Py_RETURN_NONE;
+    if (found == Found::no) return string(search.tried);
+    auto* result = found == Found::known ? Py_NewRef(search.answer) : search.result();
     if (!result) return left_to_python();
-    search.keep(result);
+    if (automatic && PyObject_HasAttrString(PyTuple_GET_ITEM(result, 1), "is_websocket")) {
+        Py_DECREF(result);
+        Py_RETURN_NONE;
+    }
+    if (found == Found::yes) search.keep(result);
     return result;
 }
-// table.get(path, method, host): (route, route.handler, params), or None.
-// The path may have its query after it.
-// `host`: None unless the router's routes ask for one.
+// table.get(path, method, host[, automatic]): (route, route.handler, params);
+// text when there is no route for the path, which it is, as Router.get() has
+// it in its NotFound; or None.
+// The path may have its query after it. `host`: None unless the router's
+// routes ask for one. `automatic`: a route with GET will do, unless that is a
+// WebSocket's (Router._automatic).
 inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
     auto* table = reinterpret_cast<TableObject*>(self)->table;
-    if (count != 3 || !PyUnicode_Check(args[1]) || (args[2] != Py_None && !PyUnicode_Check(args[2]))) {
-        PyErr_SetString(PyExc_TypeError, "get(path, method, host)");
+    if (count < 3 || count > 4 || !PyUnicode_Check(args[1]) || (args[2] != Py_None && !PyUnicode_Check(args[2]))) {
+        PyErr_SetString(PyExc_TypeError, "get(path, method, host[, automatic])");
         return nullptr;
     }
+    const int automatic = count == 4 ? PyObject_IsTrue(args[3]) : 0;
+    if (automatic < 0) return nullptr;
     if (!table) Py_RETURN_NONE;
-    return find(*table, args[0], args[1], args[2]);
+    return find(*table, args[0], args[1], args[2], automatic != 0);
 }
 
 // ---- from oldman_server.native.routes ----
@@ -886,7 +935,8 @@ inline Group read_group(Table& table, PyObject* value) {
             choice.params.push_back(
                 {table.hold(name), segment_of(segment), dots, read_type(table, stem), table.hold(process)});
         });
-        group.cached |= choice.cached;
+        for (const auto& method : choice.methods) table.add(method);
+        (choice.cached ? group.cached : group.uncached) = true;
         group.choices.push_back(std::move(choice));
     });
     if (group.choices.empty()) throw std::invalid_argument("a group without routes");
@@ -903,11 +953,13 @@ inline Node read_node(Table& table, PyObject* value, std::size_t depth) {
     each(groups, [&](PyObject* group) {
         node.groups.push_back(read_group(table, group));
         node.cached |= node.groups.back().cached;
+        node.uncached |= node.groups.back().uncached;
         table.depth = std::max(table.depth, depth);
     });
     each(children, [&](PyObject* child) { node.children.push_back(read_node(table, child, depth + 1)); });
     for (std::size_t i = 0; i < node.children.size(); ++i) {
         node.cached |= node.children[i].cached;
+        node.uncached |= node.children[i].uncached;
         if (node.children[i].type.kind != Type::literal) node.typed.push_back(i);
     }
     if (node.children.size() - node.typed.size() > 8)  // fewer are compared sooner
@@ -915,12 +967,12 @@ inline Node read_node(Table& table, PyObject* value, std::size_t depth) {
             if (node.children[i].type.kind == Type::literal) node.texts.emplace(node.children[i].part, i);
     return node;
 }
-// Routes({path: [(method, answer, exact), ...]}, node, [group, ...], empty_ends, unquote, cache_size)
+// Routes({path: [(method, answer, exact), ...]}, node, [group, ...], empty_ends, unquote, cache_size, {host, ...})
 inline PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
-    PyObject *paths, *root, *wholes, *unquote;
+    PyObject *paths, *root, *wholes, *unquote, *hosts;
     Py_ssize_t empty_ends, cache_size;
-    if (!PyArg_ParseTuple(args, "O!OOnOn:Routes", &PyDict_Type, &paths, &root, &wholes, &empty_ends, &unquote,
-                          &cache_size))
+    if (!PyArg_ParseTuple(args, "O!OOnOnO!:Routes", &PyDict_Type, &paths, &root, &wholes, &empty_ends, &unquote,
+                          &cache_size, &PyFrozenSet_Type, &hosts))
         return nullptr;
     if (!PyDateTimeAPI) PyDateTime_IMPORT;
     if (!PyDateTimeAPI) return nullptr;
@@ -930,6 +982,7 @@ inline PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
         auto table = std::make_unique<Table>();
         table->empty_ends = static_cast<std::size_t>(std::max<Py_ssize_t>(empty_ends, 0));
         table->unquote = table->hold(unquote);
+        table->hosts = table->hold(hosts);
         table->cache.size = static_cast<std::size_t>(std::max<Py_ssize_t>(cache_size, 0));
         PyObject *path, *methods;
         for (Py_ssize_t at = 0; PyDict_Next(paths, &at, &path, &methods);) {
@@ -939,6 +992,7 @@ inline PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
                 int exact;
                 read(item, "UOp", &method, &answer, &exact);
                 known.push_back({read_text(method), table->hold(answer), exact != 0});
+                table->add(known.back().method);
             });
         }
         table->root = read_node(*table, root, 0);

@@ -22,7 +22,7 @@ from oldman_server.application.state import ApplicationServerInfo
 from oldman_server import compat as _compat
 from oldman_server.compat import Header
 from oldman_server.cors import compile as cors_compile
-from oldman_server.exceptions import (BadRequest, ExpectationFailed, PayloadTooLarge, RequestCancelled,
+from oldman_server.exceptions import (BadRequest, ExpectationFailed, NotFound, PayloadTooLarge, RequestCancelled,
                               OldmanServerException, RequestTimeout, ServerError, ServiceUnavailable)
 from oldman_server.helpers import has_message_body, json_dumps
 from oldman_server.http import http1 as _http1
@@ -39,7 +39,7 @@ from oldman_server.router import Router
 from oldman_server.signals import RESERVED_NAMESPACES
 from oldman_server.touchup.schemes.base import BaseScheme
 from oldman_server.touchup.schemes.ode import RemoveDispatch
-from oldman_server.routing.exceptions import NotFound
+from oldman_server.routing.exceptions import NotFound as RoutingNotFound
 
 from . import _native
 from .cpus import confine, named, parse_cpus, process_group, usable
@@ -801,7 +801,7 @@ class NativeApplication:
                 # TouchUp 25.12.1 sees normalized wildcard names ("*") but
                 # tests for ">". Preserve matches using the router itself.
                 app.signal_router.get("http.lifecycle.request")
-            except NotFound:
+            except RoutingNotFound:
                 handler = BaseScheme.build(handler, globals(), app)
         self._handle_request = handler.__get__(self)
         reason = self._flat_unsupported(app)
@@ -1062,19 +1062,16 @@ class NativeApplication:
                         raise _Answered
                     router = app.router
                     # While its route table stands, its routes in native form
-                    # answer; router.get() then has the errors to raise.
+                    # answer; router.get() has the errors for other methods.
                     if self._standard_router and router.finalized:
                         path, method = request._target, request.method
                         if type(path) is not bytes:  # not plain
                             path = path.path
                         table = router._native_table or build_routes(app)
                         host = request._get_routing_host() if router._routing_requires_host else None
-                        found = table.get(path, method, host)
-                        if found is None and method == "HEAD" and app.config.HTTP_AUTO_HEAD:
-                            # Router._automatic: by the GET route, unless that is a WebSocket's.
-                            found = table.get(path, "GET", host)
-                            if found is not None and hasattr(found[1], "is_websocket"):
-                                found = None
+                        found = table.get(path, method, host, method == "HEAD" and app.config.HTTP_AUTO_HEAD)
+                        if type(found) is str:
+                            raise NotFound(f"Requested URL {found} not found")
                         route, handler, kwargs = found or router.get(request.path, method, host)
                     else:
                         route, handler, kwargs = router.get(

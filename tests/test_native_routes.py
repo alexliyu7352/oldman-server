@@ -9,6 +9,7 @@ import weakref
 import pytest
 
 from oldman_server import CORS, Blueprint, OldmanServer
+from oldman_server.exceptions import NotFound
 from oldman_server.native.host import native_config
 from oldman_server.native.routes import native_routes
 from oldman_server.response import text
@@ -37,17 +38,19 @@ def outcome(router, path, method, host=None):
     try:
         return router._get(path, method, host)
     except Exception as error:
-        return type(error)
+        return error
 
 
 def compare(table, router, path, method="GET", host=None):
     """The table's answer, which is the router's; None where that is an error,
     and for a path that is not ASCII, has a line feed or begins with no slash."""
-    found, expected = table.get(path.encode(), method, host), outcome(router, path, method, host)
-    if found is None and method == "HEAD":  # as the host asks
-        found = table.get(path.encode(), "GET", host)
+    found = table.get(path.encode(), method, host, method == "HEAD")  # as the host asks
+    expected = outcome(router, path, method, host)
+    if type(found) is str:  # no route
+        assert type(expected) is NotFound and str(expected) == f"Requested URL {found} not found", (path, method, host)
+        return None
     if found is None:
-        assert isinstance(expected, type) or not path.isascii() or "\n" in path or path[:1] != "/", (path, method, host)
+        assert isinstance(expected, Exception) or not path.isascii() or "\n" in path or path[:1] != "/", (path, method, host)
         return None
     assert found == expected, (path, method, host)
     assert list(found[2]) == list(expected[2]) and \
@@ -205,7 +208,7 @@ def test_routes_of_a_host():
 EXPRESSIONS = {  # and what they match
     r"[a-z]+\d+": ["ab12", "x1"], r"[a-z]+\d": ["ab1", "z9"], r"(?P<x>\d+)-\w+": ["12-ab", "1-_"], r"\w+(?:-\w+)*": ["how-to-1", "a"],
     r"[^/]{2,4}": ["ab", "a.b!"], r"(?i:ab|cd)\d?": ["aB1", "CD"], r"(?!ab)\w+": ["ba", "aab"], r"\S*?1": ["1", "a11"],
-    r"(?:a|ab)(?:c|bcd)": ["abcd", "abc", "ac"], r"a*+b": ["aab", "b"], r"(?>a+)b": ["aab"], r"(?P<x>a|b)?c": ["ac", "c"],
+    r"(?:a|ab)(?:c|bcd)": ["abcd", "abc", "ac"], r"a*+b": ["aab", "b"], r"(?:a|ab){2}+": ["aa", "aab"], r"(?>a+)b": ["aab"], r"(?P<x>a|b)?c": ["ac", "c"],
     r"[\w.-]+@[\w.]+": ["a.b@c.d"], r"(?:a?b?){2}": ["abab", "ba", "a"], r"\d{4}-\d{2}": ["2024-05"], r"(?s:.)": ["x", "!"],
     r"[^\W\d]+": ["ab_"], r"x|yy|z*": ["x", "yy", "zz"], r"(a)\1": ["aa"], r"\bab\b": ["ab"], r"(?:\w*x*)*!": ["axx!", "!"],
     r"(?a:\w)\W": ["a!"], r"\x41[\x42-\x44]": ["AB", "AD"], r"ab$": ["ab"], r"(?x: a b )": ["ab"], r"a{,2}?b{2,}": ["aabbb", "bb"],
@@ -230,37 +233,38 @@ def test_expressions_mean_what_they_mean_in_python(expression):
     assert answered > 200
 
 
-def test_what_takes_an_expression_long_is_left_to_python():
-    router = make((r"/<x:(?:a+)+b>", {}), (r"/<x:\bcc*\b>", {}), ("/<x:path>/d", {}))
+@pytest.mark.parametrize("expression, text", [
+    (r"\bcc*\b", "c" * 300),
+    # What takes many steps, or calls one inside another, is not taken for no match.
+    ("(?:a+)+b|a+c", "a" * 18 + "c"), ("(?:a|aa)+b|a+c", "a" * 18 + "c"), ("(?:a+?)+?b|a+c", "a" * 18 + "c"),
+    ("(?:a-)+b", "a-" * 90 + "b"), ("(?:a-)+b", "a-" * 250 + "b"),
+])
+def test_expressions_that_python_matches(expression, text):
+    router = make((f"/<x:{expression}>", {}), ("/<y:path>", {}))
     table = native_routes(router)
-    assert compare(table, router, "/aab") and compare(table, router, "/cc") and compare(table, router, "/aa/d")
-    for path in "/" + "a" * 18 + "!b", "/" + "c" * 300:
-        assert table.get(path.encode(), "GET", None) is None
-    assert outcome(router, "/" + "c" * 300, "GET")[2] == {"x": "c" * 300}
+    assert compare(table, router, "/" + text)[2] == {"x": text}
+    assert compare(table, router, "/" + text + "!")[2] == {"y": text + "!"}
 
 
-@pytest.mark.parametrize("long", ["(?:a+)+b", "(?:a|aa)+b", "(?:a+?)+?b"])
-def test_what_was_left_is_not_taken_for_no_match(long):
-    router = make((f"/<x:{long}|a+c>", {}), ("/<y:path>", {}))
-    path = "/" + "a" * 18 + "c"
-    assert native_routes(router).get(path.encode(), "GET", None) is None
-    assert outcome(router, path, "GET")[2] == {"x": path[1:]}
-
-
-def test_what_is_too_deep_is_not_taken_for_no_match():
-    router = make((r"/<x:(?:a-)+b>", {}), ("/<y:path>", {}))
+def test_a_path_without_a_route():
+    router = make(("/a/b", {}), ("/a/<n:int>/c", {}), ("/<p:path>/<n:int>", {"methods": ["POST"]}), ("/end/", {}))
     table = native_routes(router)
-    assert compare(table, router, "/" + "a-" * 90 + "b")[2].keys() == {"x"}
-    path = "/" + "a-" * 250 + "b"
-    assert table.get(path.encode(), "GET", None) is None
-    assert outcome(router, path, "GET")[2] == {"x": path[1:]}
+    for path, no_route in {"/": "", "/x": "/x", "/x/": "/x", "/x///": "/x", "/a/x/c?y": "/a/x/c"}.items():
+        for method in "GET", "POST", "HEAD", "OPTIONS":
+            compare(table, router, path.partition("?")[0], method)
+        assert table.get(path.encode(), "GET", None) == no_route
+        assert table.get(path.encode(), "PUT", None) is None  # that no route has
+    # The router says which methods there are.
+    for path in b"/a/b", b"/a/b/", b"/end/":
+        assert table.get(path, "POST", None) is None
+    assert table.get(b"/x/1", "GET", None) is None and table.get(b"/x/1", "POST", None)
 
 
 @pytest.mark.parametrize("route", ["/<x:int>", "/<x:path>/end", r"/<x:[a-z/]+\d>"])
 def test_slashes_at_the_end_take_no_time_each(route):
     table = native_routes(make((route, {})))
     started = time.thread_time()
-    assert table.get(b"/a" + b"/" * 60000, "GET", None) is None
+    assert table.get(b"/a" + b"/" * 60000, "GET", None) == "/a"
     assert time.thread_time() - started < .1
 
 
@@ -313,6 +317,23 @@ def test_random_tables(seed):
     assert answered > 600 and spanning > 120
 
 
+def test_another_handler_in_the_place_of_a_routes():
+    router = make(("/a", {}), ("/b/<n:int>", {}))
+    table = native_routes(router)
+    for path in "/a", "/b/1":
+        before = compare(table, router, path)
+        before[0].handler = handler = lambda request, **params: ...
+        assert compare(table, router, path)[1] is compare(table, router, path)[1] is handler is not before[1]
+
+
+def test_a_path_with_what_ends_a_parameter():
+    # The router makes one part of "b>/c", and so never finds it.
+    router = make(("/a/b%3E/c", {}), ("/a/<x>", {}))
+    table = native_routes(router)
+    for path in "/a/b%3E/c", "/a/b>/c", "/a/b":
+        compare(table, router, path)
+
+
 def test_a_table_goes_with_its_router():
     router = make(("/a/<b>", {}))
     router._native_table = native_routes(router)
@@ -343,8 +364,8 @@ def table_of_costly(size, **options):
     def asked(*paths, method="GET", host=None):
         calls.clear()
         for path in paths:
-            found = table.get(path.encode(), method, host)
-            assert found is None or found[2]["name"] == path.split("/")[1].upper()
+            found = table.get(path.encode(), method, host, method == "HEAD")
+            assert type(found) is not tuple or found[2]["name"] == path.split("/")[1].upper()
         return calls[:]
     return asked
 
@@ -363,6 +384,22 @@ def test_a_path_is_remembered_for_its_method_and_host():
     assert asked("/a", "/a", host="two.example") == ["a"]
     assert asked("/a", "/a", host="one.example", method="POST") == ["a"]
     assert asked("/a", host="one.example") == asked("/a", host="two.example") == []
+    # Whatever else a client says is one host: none of the routes'.
+    app = new_app()
+    calls = []
+    app.router.register_pattern("costly", costly(calls), r"^[a-z]+$")
+    app.router.add("/<name:costly>", ["GET"], lambda request, name: ...)
+    app.router.add("/a", ["GET"], lambda request: ..., host="one.example")
+    app.router.finalize()
+    table = native_routes(app.router)
+    assert all(table.get(b"/b", "GET", host) for host in ("x", "y" * 9000, "\udcff", None, "one.example"))
+    assert calls == ["b", "b"]
+
+
+def test_a_head_request_asks_no_more_than_a_get_request():
+    asked = table_of_costly(8)
+    assert asked("/a", "/a", "/a", method="HEAD") == ["a"]
+    assert asked("/no", method="HEAD") == ["no"]
 
 
 def test_nothing_is_remembered():
@@ -370,7 +407,43 @@ def test_nothing_is_remembered():
     assert table_of_costly(8, cache_match=False)("/a", "/a", "/a/b", "/a/b") == ["a"] * 4
 
 
-def test_a_route_that_is_not_kept_after_one_that_would_be():
+def test_a_route_that_is_not_kept_is_not_hidden_by_one_that_is():
+    published, sections = [], []
+
+    def article(value):
+        if value not in published:
+            raise ValueError(value)
+        return value
+
+    def section(value):
+        sections.append(value)
+        if value == "none":
+            raise ValueError(value)
+        return value
+
+    app = new_app()
+    app.router.register_pattern("published", article, r"^[a-z]+$")
+    app.router.register_pattern("section", section, r"^[a-z]+$")
+    app.router.add("/<s:section>/<a:published>", ["GET"], lambda request, s, a: ..., cache_match=False)
+    app.router.add("/<s:section>/<rest:str>", ["GET"], lambda request, s, rest: ...)
+    app.router.add("/<s:section>/<rest:str>/x", ["GET"], lambda request, s, rest: ...)
+    app.router.add("/<all:path>", ["GET"], lambda request, all: ...)
+    app.router.finalize()
+    table = native_routes(app.router)
+
+    def params(path):
+        return compare(table, app.router, path)[2]
+    assert params("/news/one") == params("/news/one") == {"s": "news", "rest": "one"}
+    published.append("one")
+    assert params("/news/one") == {"s": "news", "a": "one"}
+    # Nor by one found after the first of its types has refused the path.
+    assert params("/none/two") == {"all": "none/two"}
+    sections.clear()
+    assert table.get(b"/none/two", "GET", None)[2] == {"all": "none/two"} and sections
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_route_after_one_that_would_be_kept(kept):
     first, second, app = [], [], new_app()
     app.router.register_pattern("second", costly(second), r"^[a-z]+$")
 
@@ -380,14 +453,15 @@ def test_a_route_that_is_not_kept_after_one_that_would_be():
 
     app.router.register_pattern("first", number, r"^[a-z]+$")
     app.router.add("/<a:first>", ["GET"], lambda request, a: ...)
-    app.router.add("/<b:second>", ["GET"], lambda request, b: ..., cache_match=False)
+    app.router.add("/<b:second>", ["GET"], lambda request, b: ..., cache_match=kept)
     app.router.finalize()
     table = native_routes(app.router)
     assert [table.get(b"/x", "GET", None)[2] for _ in range(2)] == [{"b": "X"}] * 2
-    assert first == second == ["x", "x"]
+    assert first == second == ["x"] * (1 if kept else 2)
 
 
-@pytest.mark.parametrize("how", ["route", "add_route", "get", "blueprint", "websocket"])
+@pytest.mark.parametrize("how", ["route", "add_route", "get", "post", "put", "head", "options", "patch", "delete",
+                                 "blueprint", "websocket", "add_websocket_route"])
 def test_the_option_of_a_route(how):
     app = new_app()
 
@@ -399,9 +473,9 @@ def test_the_option_of_a_route(how):
         blueprint.get("/<x>", cache_match=False)(handler)
         blueprint.get("/a/<x>")(handler)
         app.blueprint(blueprint)
-    elif how == "add_route":
-        app.add_route(handler, "/<x>", cache_match=False)
-        app.add_route(handler, "/a/<x>", name="other")
+    elif how.startswith("add_"):
+        getattr(app, how)(handler, "/<x>", cache_match=False)
+        getattr(app, how)(handler, "/a/<x>", name="other")
     else:
         getattr(app, how)("/<x>", cache_match=False)(handler)
         getattr(app, how)("/a/<x>", name="other")(handler)
@@ -490,14 +564,15 @@ def test_a_cache_size_that_is_none(size):
         native_config(app_factory(f"native_routes_size_{next(numbers)}"))
 
 
-@pytest.mark.parametrize("how", ["int", "a query", "a full URL", "headers read before routing", "a host", "preflight"])
+@pytest.mark.parametrize("how", ["int", "a query", "a full URL", "HEAD", "no route", "headers read before routing",
+                                 "a host", "preflight", "preflight for a host"])
 def test_ordinary_requests_do_not_ask_the_python_router(monkeypatch, how):
     asked = []
 
     def app_factory(name):
         app = OldmanServer(name, configure_logging=False)
 
-        @app.get("/<n:int>", host="x" if how == "a host" else None, cors=CORS(origins="*") if how == "preflight" else None)
+        @app.get("/<n:int>", host="x" if how.endswith("a host") else None, cors=CORS(origins="*") if "preflight" in how else None)
         async def handler(request, n):
             return text(str(n))
         if how == "headers read before routing":
@@ -520,14 +595,28 @@ def test_ordinary_requests_do_not_ask_the_python_router(monkeypatch, how):
                 head = f"GET /{n}?a=/x?y HTTP/1.1\r\nHost: x\r\n"
             elif how == "a full URL":
                 head = f"GET http://x/{n}?a HTTP/1.1\r\nHost: x\r\n"
-            elif how == "preflight":
+            elif how == "HEAD":
+                head = f"HEAD /{n} HTTP/1.1\r\nHost: x\r\n"
+            elif how == "no route":
+                head = f"GET /{n}/x HTTP/1.1\r\nHost: x\r\n"
+            elif "preflight" in how:
                 head = f"OPTIONS /{n} HTTP/1.1\r\nHost: x\r\nOrigin: http://o\r\nAccess-Control-Request-Method: GET\r\n"
             writer.write((head + "\r\n").encode())
-            answers.append((await read_response(reader))[::2])
+            if how == "HEAD":
+                assert b"\r\nContent-Length: 1\r\n" in (line := await reader.readuntil(b"\r\n\r\n"))
+                answers.append((int(line.split()[1]), b""))
+            else:
+                status, headers, body = await read_response(reader)
+                allowed = "access-control-allow-methods" in {name.lower() for name, _ in headers}
+                answers.append((status, b"allowed" if allowed else body))
         return answers
 
-    expected = [(204, b"")] * 3 if how == "preflight" else [(200, b"%d" % n) for n in range(3)]
-    assert run(f"native_routes_ordinary_{next(numbers)}", ask, app_factory=app_factory) == [expected]
+    answers, = run(f"native_routes_ordinary_{next(numbers)}", ask, app_factory=app_factory)
+    if how == "no route":
+        assert [status for status, _ in answers] == [404] * 3 and b"Requested URL /2/x not found" in answers[2][1]
+    else:
+        assert answers == ([(204, b"allowed")] * 3 if "preflight" in how else
+                           [(200, b"" if how == "HEAD" else b"%d" % n) for n in range(3)])
     assert not asked
 
 

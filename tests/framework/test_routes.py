@@ -1370,3 +1370,20 @@ def test_whether_the_router_keeps_what_a_path_led_to(app, options, asked):
     if options:
         with pytest.raises(NotFound):
             app.router.get("/news", "GET", None)
+
+
+def test_a_route_that_is_not_kept_is_not_hidden_by_one_that_is(app):
+    published = []
+
+    def article(value):
+        if value not in published:
+            raise ValueError(value)
+        return value
+
+    app.router.register_pattern("published", article, r"^[a-z]+$")
+    app.add_route(lambda request, name: text(name), "/<name:published>", name="article", cache_match=False)
+    app.add_route(lambda request, name: text("soon"), "/<name:str>", name="soon")
+    app.finalize()
+    assert app.router.get("/news", "GET", None)[0].name.endswith("soon")
+    published.append("news")
+    assert app.router.get("/news", "GET", None)[0].name.endswith("article")

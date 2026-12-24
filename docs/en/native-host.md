@@ -14,13 +14,12 @@ For a regular expression, the structure is read by Python's own `re` parser and 
 
 | Case | Who does it |
 |---|---|
-| No route (404), another method (405) and the automatic `OPTIONS` | The Python router, which raises the error |
-| An expression with `\b`, `\B`, a lookbehind, a back-reference, or a group that may be missing | Python's `re`, called from C++; the Python router for a path of more than 256 characters |
-| An expression that takes too many steps on a path | The Python router |
+| A method that the path does not have (405) and the automatic `OPTIONS` | The Python router, which lists the methods |
+| An expression with `\b`, `\B`, a lookbehind, a back-reference, or a group that may be missing; one that takes too many steps on a path | Python's `re`, called from C++ |
 | A parameter type the application registers (`app.router.register_pattern()`) | Its function, called from C++ |
 | A route of more than 32 segments | The Python router, for all routes of the application |
 
-The function of a registered type may be expensive, a database query for example. The host therefore keeps the route and the arguments it found for the last 4,096 different paths of such routes (`NATIVE_ROUTE_CACHE_SIZE`; paths of up to 1,024 characters), and does not call the function when one of them is requested again. For a function whose result changes, turn that off for the route:
+The function of a registered type may be expensive, a database query for example. The host therefore keeps the route and the arguments it found for the last 4,096 different paths of such routes (`NATIVE_ROUTE_CACHE_SIZE`; paths of up to 1,024 characters), and does not call the function when one of them is requested again. For a function whose result changes, or depends on more than the text it is given (the request's `Host`, for example), turn that off for the route:
 
 ```python
 @app.get("/articles/<article:published>", cache_match=False)
@@ -28,7 +27,9 @@ async def show(request, article):
     ...
 ```
 
-`cache_match` is an option of every way to add a route: the decorators, `add_route()` and blueprints. Other routes are never kept: finding them again costs about as much as looking them up in a cache.
+The function is then called for every request, and a route found because this one refused the path is not kept either. `cache_match` is an option of the route decorators, `add_route()` and `add_websocket_route()`, of the application and of blueprints. Other routes are never kept: finding them again costs about as much as looking them up in a cache.
+
+The Python router keeps its last 1,024 results, for all kinds of routes; in an application that has a route with `cache_match=False`, only those of fixed paths.
 
 Applications that the fast path does not serve (the log says why when the server starts), such as those with a router or request class of their own, use the Python router.
 

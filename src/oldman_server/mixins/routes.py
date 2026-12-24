@@ -85,11 +85,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             ctx_kwargs (Any): Keyword arguments that begin with a `ctx_*`
                 prefix will be appended to the route context (`route.ctx`).
 
@@ -267,11 +267,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
             unquote (bool): Boolean specifying if the handler requires unquoting.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             ctx_kwargs (Any): Keyword arguments that begin with a `ctx_*` prefix will be appended to the route context (``route.ctx``). See below for examples.
 
         Returns:
@@ -376,11 +376,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_* prefix` will be appended to the route
                 context (`route.ctx`).
@@ -439,11 +439,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -502,11 +502,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -567,11 +567,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -632,11 +632,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -695,11 +695,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -758,11 +758,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a `ctx_*`
                 prefix will be appended to the route context (`route.ctx`).
 
@@ -819,11 +819,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             version_prefix (str): URL path that should be before the version
                 value. Defaults to `"/v"`.
             error_format (Optional[str]): Custom error format string.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with
                 a `ctx_* prefix` will be appended to the route
                 context (`route.ctx`).
@@ -877,11 +877,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             version_prefix (str): URL path before the version value.
                 Defaults to `"/v"`.
             error_format (Optional[str]): Format for error handling.
-            cache_match (bool): Whether the native host may keep the route and
-                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
-                It keeps them only where finding them runs Python code, as a
-                parameter type of the application's own does: False runs that
-                code for every request. Defaults to `True`.
+            cache_match (bool): Whether the route and the arguments found
+                for a path may be kept for the next request
+                (NATIVE_ROUTE_CACHE_SIZE). With False, the function of a
+                parameter type that the application registered runs for every
+                request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments beginning with `ctx_*`
                 prefix will be appended to the route context (`route.ctx`).
 

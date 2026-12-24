@@ -300,9 +300,11 @@ class CorsTable:
         if self.route_policies:
             method, host = method.strip().upper(), request._get_routing_host()
             table = app.router._native_table
+            found = table and table.get(request.path.encode(), method, host)
+            if type(found) is str:  # no route
+                return False
             try:
-                route, _, _ = (table and table.get(request.path.encode(), method, host)
-                               or app.router.get(request.path, method, host))
+                route, _, _ = found or app.router.get(request.path, method, host)
             except (NotFound, MethodNotAllowed):
                 return False
         policy = self.policy(getattr(route.extra, "cors_code", 0) if route is not None else 0)

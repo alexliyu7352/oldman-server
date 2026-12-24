@@ -35,6 +35,7 @@ class Router(BaseRouter):
     _routing_requires_host = True
     # Of all routes, once finalized.
     _route_methods: frozenset[str] = frozenset()
+    _some_not_kept = False  # with cache_match=False
     # The finalized route table in the form that the native host matches itself
     # (native.routes), made when that starts; none after a reset.
     _native_table = None
@@ -129,7 +130,9 @@ class Router(BaseRouter):
         self, path: str, method: str, host: str | None
     ) -> tuple[Route, RouteHandler, dict[str, Any]]:
         found = self._get(path, method, host)
-        if not found[0].extra.cache_match:
+        # Another route than a fixed path's may be here because one that is
+        # not kept refused the path, which it may take the next time.
+        if self._some_not_kept and found[2]:
             raise _NotKept(found)  # lru_cache keeps no exception
         return found
 
@@ -374,6 +377,7 @@ class Router(BaseRouter):
 
         self._routing_requires_host = any(route.requirements for route in self.routes)
         self._route_methods = frozenset().union(*(route.methods for route in self.routes))
+        self._some_not_kept = not all(route.extra.cache_match for route in self.routes)
         self._native_table = None
         # What they found before (the caches are the class's: every router's).
         Router._kept.cache_clear()
