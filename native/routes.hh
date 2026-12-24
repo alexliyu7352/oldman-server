@@ -23,6 +23,12 @@
 // the path as text where no route takes it, with any method, or None: then
 // Router.get() has an error to raise (another method), or to look itself.
 namespace probe::routes {
+struct Owned {
+    PyObject* object;
+    explicit Owned(PyObject* object) : object(object) {}
+    Owned(const Owned&) = delete;
+    ~Owned() { Py_XDECREF(object); }
+};
 // How the text of a parameter becomes its value.
 struct Type {
     enum Kind {
@@ -47,8 +53,13 @@ struct Param {
     Type stem;          // of the file name without it
     PyObject* process;  // sets the parameters from a value that is a tuple
 };
+// A route of the router, whose handler the application may replace.
+struct Route {
+    PyObject* object = nullptr;
+    Py_ssize_t handler = -1;  // where that is in the object, if it has a slot for it
+};
 struct Choice {
-    PyObject* route;
+    Route route;
     std::vector<std::string> methods;
     std::vector<Param> params;
     bool unquote;
@@ -150,7 +161,7 @@ public:
 
 struct Static {  // for one method
     std::string method;
-    PyObject* answer;  // (route, route.handler, {})
+    Route route;
     bool exact;
 };
 struct Table {
@@ -182,6 +193,13 @@ struct TableObject {
     PyObject_HEAD
     Table* table;
 };
+// Where a request of the framework's has what its route is found by, and gets
+// what is found (bridge.cc's set_sanic_types()).
+inline struct Requests {
+    PyTypeObject* type = nullptr;
+    Py_ssize_t target = 0, method = 0, app = 0, route = 0, match_info = 0;
+    PyObject* not_found = nullptr;  // the exception
+} requests;
 
 constexpr std::size_t most_segments = expression::most_values;
 enum class Found {
@@ -190,7 +208,8 @@ enum class Found {
     refused,  // there is none for this method and host, but perhaps for the
               // path without its last slash
     error,
-    known,  // `answer`: of a fixed path, or in the cache
+    fixed,  // `route`: of a fixed path
+    known,  // `answer`: in the cache
 };
 
 // The segments of the path, and what they are for the route's parameters.
@@ -411,17 +430,17 @@ class Search {
     bool keeps = true;       // what is found
     bool elsewhere = false;  // a route takes the path, with another method, host or end
     std::string key;
-    PyObject* renewed = nullptr;
 
 public:
-    PyObject* answer = nullptr;  // borrowed
+    const Route* route = nullptr;
+    PyObject* answer = nullptr;  // (route, params)
     std::string_view tried;      // of the path, last
 
     Search(Table& table, std::string_view method, PyObject* host, std::string_view path)
         : table(table), named(method), host(host), asked(path) {}
     ~Search() {
         Py_XDECREF(text);
-        Py_XDECREF(renewed);
+        Py_XDECREF(answer);
     }
 
     // Before a type of the application's is called: whether this URL is known.
@@ -441,14 +460,14 @@ public:
         }
         key.reserve(named.size() + asked.size() + name.size() + 2);
         key.append(named).append(1, ' ').append(asked).append(1, '\n').append(name);
-        answer = table.cache.find(key);
+        answer = Py_XNewRef(table.cache.find(key));
         return answer;
     }
-    void keep(PyObject* found) {
-        if (looked && keeps && !key.empty() && choice->cached) table.cache.keep(std::move(key), found);
-    }
+    // Whether what run() found is for the cache, and then into it.
+    bool for_cache() const { return looked && keeps && !key.empty() && choice->cached; }
+    void keep(PyObject* found) { table.cache.keep(std::move(key), found); }
 
-    // yes: `choice`; known: `answer`; no: no route takes the path, whatever
+    // yes: `choice`; fixed: `route`; known: `answer`; no: no route takes the path, whatever
     // the method and the host; refused: one does.
     Found run(std::string_view by) {
         method = by;
@@ -458,7 +477,10 @@ public:
             const bool shorter = path.size() != asked.size();
             if (const auto fixed = table.paths.find(path); fixed != table.paths.end()) {
                 for (const auto& one : fixed->second) {
-                    if (one.method == method && !(shorter && one.exact)) return known(one);
+                    if (one.method == method && !(shorter && one.exact)) {
+                        route = &one.route;
+                        return Found::fixed;
+                    }
                 }
                 return Found::refused;
             }
@@ -469,7 +491,10 @@ public:
                 found = ends(group, path, true);
             }
             if (found != Found::yes && found != Found::no && found != Found::refused) return found;
-            if (found == Found::yes) return has(*choice) && !(shorter && choice->exact) ? found : Found::refused;
+            if (found == Found::yes) {
+                route = &choice->route;
+                return has(*choice) && !(shorter && choice->exact) ? found : Found::refused;
+            }
             elsewhere |= found == Found::refused;
             // Once more without the slash at the end, with one less each time
             // but not with a number that no route's end takes.
@@ -482,23 +507,6 @@ public:
     }
 
 private:
-    // The application may have put another handler in the place of the route's.
-    Found known(const Static& one) {
-        auto* route = PyTuple_GET_ITEM(one.answer, 0);
-        auto* handler = PyObject_GetAttr(route, handler_name());
-        if (!handler) return Found::error;
-        answer = one.answer;
-        if (handler != PyTuple_GET_ITEM(answer, 1)) {
-            Py_XSETREF(renewed, Py_BuildValue("(OO{})", route, handler));
-            answer = renewed;
-        }
-        Py_DECREF(handler);
-        return answer ? Found::known : Found::error;
-    }
-    static PyObject* handler_name() {
-        static PyObject* const name = PyUnicode_InternFromString("handler");
-        return name;
-    }
     // A function of the application's has refused this path to a route that
     // asks it each time: what is found after that is not kept either.
     Found asks(const Type& type, Found found, bool uncached) {
@@ -706,20 +714,9 @@ private:
     static PyObject* object(std::string_view text) { return text.data() ? string(text) : Py_NewRef(Py_None); }
 
 public:
-    // (route, route.handler, params) for what run() found.
-    PyObject* result() {
+    // The parameters of `choice`, into the empty `params`.
+    bool parameters(PyObject* params) const {
         static PyObject* const extension_name = PyUnicode_InternFromString("ext");
-        auto* params = PyDict_New();
-        auto* handler = params ? PyObject_GetAttr(choice->route, handler_name()) : nullptr;
-        auto* result = handler ? PyTuple_New(3) : nullptr;
-        if (!result) {
-            Py_XDECREF(params);
-            Py_XDECREF(handler);
-            return nullptr;
-        }
-        PyTuple_SET_ITEM(result, 0, Py_NewRef(choice->route));
-        PyTuple_SET_ITEM(result, 1, handler);
-        PyTuple_SET_ITEM(result, 2, params);
         const auto store = [params](PyObject* name, PyObject* value) {
             const int stored = value ? PyDict_SetItem(params, name, value) : -1;
             Py_XDECREF(value);
@@ -744,13 +741,9 @@ public:
             } else {
                 stored = store(param.name, value ? Py_NewRef(value) : string(text));
             }
-            if (!stored) {
-                Py_DECREF(result);
-                return nullptr;
-            }
+            if (!stored) return false;
         }
-        if (choice->unquote && !decode(params)) Py_CLEAR(result);
-        return result;
+        return !choice->unquote || decode(params);
     }
 
 private:
@@ -796,6 +789,58 @@ inline PyObject* left_to_python() {
     PyErr_Clear();
     Py_RETURN_NONE;
 }
+// (A line feed is not in a <name:path>, and could be after its end.)
+inline bool for_table(std::string_view path) {
+    return !path.empty() && path.front() == '/' && ascii(path) && !std::memchr(path.data(), '\n', path.size());
+}
+inline PyObject* handler_of(const Route& route) {
+    if (route.handler >= 0)
+        if (auto* handler = *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(route.object) + route.handler))
+            return Py_NewRef(handler);
+    static PyObject* const name = PyUnicode_InternFromString("handler");
+    return PyObject_GetAttr(route.object, name);
+}
+// `automatic`: a route with GET will do, unless that is a WebSocket's (Router._automatic).
+inline Found look(Search& search, const Table& table, std::string_view method, bool automatic, PyObject** handler) {
+    bool again = automatic && !table.has(method);  // with GET, for a HEAD request
+    Found found;
+    for (;; again = true) {
+        found = search.run(again ? "GET" : method);
+        if (found != Found::refused || !automatic || again) break;
+    }
+    if (found == Found::yes || found == Found::fixed)
+        *handler = handler_of(*search.route);
+    else if (found == Found::known)
+        *handler = handler_of({PyTuple_GET_ITEM(search.answer, 0)});
+    else
+        return found == Found::no && table.methods.empty() ? Found::refused : found;  // the routes are not here
+    if (!*handler) return Found::error;
+    if (!again || !PyObject_HasAttrString(*handler, "is_websocket")) return found;
+    Py_CLEAR(*handler);
+    return Found::refused;
+}
+// The route (borrowed) that look() found; its parameters into *params, a dict
+// that is empty and nobody else's, or a new one when that is null.
+inline PyObject* settle(Search& search, Found found, PyObject** params) {
+    if (!*params && !(*params = PyDict_New())) return nullptr;
+    if (found == Found::known)  // what is kept is every request's
+        return PyDict_Update(*params, PyTuple_GET_ITEM(search.answer, 1)) < 0 ? nullptr
+                                                                               : PyTuple_GET_ITEM(search.answer, 0);
+    auto* route = search.route->object;
+    if (found == Found::fixed) return route;
+    if (!search.parameters(*params)) {
+        auto* error = PyErr_GetRaisedException();
+        PyDict_Clear(*params);
+        PyErr_SetRaisedException(error);
+        return nullptr;
+    }
+    if (search.for_cache()) {
+        const Owned kept{Py_BuildValue("(ON)", route, PyDict_Copy(*params))};
+        if (!kept.object) return nullptr;
+        search.keep(kept.object);
+    }
+    return route;
+}
 inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* host, bool automatic) {
     Py_ssize_t size;
     const char* data = PyUnicode_AsUTF8AndSize(name, &size);
@@ -807,38 +852,29 @@ inline PyObject* find(Table& table, PyObject* target, PyObject* name, PyObject* 
     if (!PyBytes_CheckExact(target)) Py_RETURN_NONE;
     std::string_view path(PyBytes_AS_STRING(target), static_cast<std::size_t>(PyBytes_GET_SIZE(target)));
     path = path.substr(0, path.find('?'));
-    // (A line feed is not in a <name:path>, and could be after its end.)
-    if (path.empty() || path.front() != '/' || !ascii(path) || std::memchr(path.data(), '\n', path.size()))
-        Py_RETURN_NONE;
+    if (!for_table(path)) Py_RETURN_NONE;
     Search search(table, method, host == Py_None || !PyUnicode_GET_LENGTH(host) ? nullptr : host, path);
-    Found found;
-    bool again = automatic && !table.has(method);  // with GET, for a HEAD request
-    for (;; again = true) {
-        found = search.run(again ? "GET" : method);
-        if (found != Found::refused || !automatic || again) break;
-    }
-    automatic = again;
+    PyObject* handler = nullptr;
+    const auto found = look(search, table, method, automatic, &handler);
     if (found == Found::error) return left_to_python();
     if (found == Found::refused) Py_RETURN_NONE;
-    if (found == Found::no) {
-        if (table.methods.empty()) Py_RETURN_NONE;  // the routes are not here
-        return string(search.tried);
+    if (found == Found::no) return string(search.tried);
+    Owned params{nullptr};
+    auto* route = settle(search, found, &params.object);
+    if (!route) {
+        Py_DECREF(handler);
+        return left_to_python();
     }
-    auto* result = found == Found::known ? Py_NewRef(search.answer) : search.result();
-    if (!result) return left_to_python();
-    if (automatic && PyObject_HasAttrString(PyTuple_GET_ITEM(result, 1), "is_websocket")) {
-        Py_DECREF(result);
-        Py_RETURN_NONE;
-    }
-    if (found == Found::yes) search.keep(result);
-    return result;
+    return Py_BuildValue("(ONN)", route, handler, Py_NewRef(params.object));
 }
 // table.get(path, method, host[, automatic]): (route, route.handler, params);
 // text when there is no route for the path, which it is, as Router.get() has
 // it in its NotFound; or None.
 // The path may have its query after it. `host`: None unless the router's
 // routes ask for one. `automatic`: a route with GET will do, unless that is a
-// WebSocket's (Router._automatic).
+// WebSocket's (Router._automatic). (What the host asks is route(); this is for
+// CORS preflights, which ask for a method that is not the request's, and for
+// the tests, which compare it with Router.get() for any path.)
 inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
     auto* table = reinterpret_cast<TableObject*>(self)->table;
     if (count < 3 || count > 4 || !PyUnicode_Check(args[1]) || (args[2] != Py_None && !PyUnicode_Check(args[2]))) {
@@ -849,6 +885,81 @@ inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
     if (automatic < 0) return nullptr;
     if (!table) Py_RETURN_NONE;
     return find(*table, args[0], args[1], args[2], automatic != 0);
+}
+inline PyObject*& slot(PyObject* object, Py_ssize_t offset) {
+    return *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(object) + offset);
+}
+// table.route(request): the handler of its route, with request.route and its
+// match info set, for a request of the framework's; NotFound raised when no
+// route takes its path; or None, with nothing set: Router.get() has the error.
+// All of it in one call: each step in Python costs the common request more
+// than finding the route does.
+inline PyObject* route(PyObject* self, PyObject* request) {
+    auto* table = reinterpret_cast<TableObject*>(self)->table;
+    if (!requests.type || !PyObject_TypeCheck(request, requests.type)) {
+        PyErr_SetString(PyExc_TypeError, "route(request)");
+        return nullptr;
+    }
+    // Held: what the application's types do may put others there.
+    Owned target{Py_XNewRef(slot(request, requests.target))}, name{Py_XNewRef(slot(request, requests.method))};
+    Owned path_of{nullptr}, host{nullptr};
+    if (!table || !target.object || !name.object || !PyUnicode_Check(name.object)) Py_RETURN_NONE;
+    std::string_view path;
+    if (PyBytes_CheckExact(target.object)) {  // (then it is a plain one: Request._target)
+        path = {PyBytes_AS_STRING(target.object), static_cast<std::size_t>(PyBytes_GET_SIZE(target.object))};
+        path = path.substr(0, path.find('?'));
+        if (path.empty()) Py_RETURN_NONE;
+    } else {
+        path_of.object = PyObject_GetAttrString(target.object, "path");
+        if (!path_of.object) return nullptr;
+        if (!PyBytes_CheckExact(path_of.object)) Py_RETURN_NONE;
+        path = {PyBytes_AS_STRING(path_of.object), static_cast<std::size_t>(PyBytes_GET_SIZE(path_of.object))};
+        if (!for_table(path)) Py_RETURN_NONE;
+    }
+    Py_ssize_t size;
+    const char* data = PyUnicode_AsUTF8AndSize(name.object, &size);
+    if (!data) {
+        PyErr_Clear();
+        Py_RETURN_NONE;
+    }
+    const std::string_view method(data, static_cast<std::size_t>(size));
+    if (PySet_GET_SIZE(table->hosts)) {
+        host.object = PyObject_CallMethod(request, "_get_routing_host", nullptr);
+        if (!host.object) return nullptr;
+        if (!PyUnicode_Check(host.object) || !PyUnicode_GET_LENGTH(host.object)) Py_CLEAR(host.object);
+    }
+    int automatic = 0;
+    if (method == "HEAD") {
+        Owned app{Py_XNewRef(slot(request, requests.app))};
+        Owned config{app.object ? PyObject_GetAttrString(app.object, "config") : nullptr};
+        Owned value{config.object ? PyObject_GetAttrString(config.object, "HTTP_AUTO_HEAD") : nullptr};
+        automatic = value.object ? PyObject_IsTrue(value.object) : -1;
+        if (automatic < 0) {
+            if (!PyErr_Occurred()) PyErr_SetString(PyExc_AttributeError, "app");
+            return nullptr;
+        }
+    }
+    Search search(*table, method, host.object, path);
+    Owned handler{nullptr};
+    const auto found = look(search, *table, method, automatic != 0, &handler.object);
+    if (found == Found::error) return left_to_python();
+    if (found == Found::refused) Py_RETURN_NONE;
+    if (found == Found::no) {
+        Owned message{PyUnicode_FromFormat("Requested URL %.*s not found", static_cast<int>(search.tried.size()),
+                                           search.tried.data())};
+        if (message.object) PyErr_SetObject(requests.not_found, message.object);
+        return nullptr;
+    }
+    // The dict that the request was made with will do while it is empty and
+    // nobody else has it.
+    auto*& info = slot(request, requests.match_info);
+    const bool fresh = info && PyDict_CheckExact(info) && !PyDict_GET_SIZE(info) && Py_REFCNT(info) == 1;
+    Owned params{fresh ? Py_NewRef(info) : nullptr};
+    auto* found_route = settle(search, found, &params.object);
+    if (!found_route) return left_to_python();
+    if (params.object != info) Py_XSETREF(info, Py_NewRef(params.object));
+    Py_XSETREF(slot(request, requests.route), Py_NewRef(found_route));
+    return std::exchange(handler.object, nullptr);
 }
 
 // ---- from oldman_server.native.routes ----
@@ -868,6 +979,20 @@ void each(PyObject* list, Each each) {
     for (Py_ssize_t i = 0; i < PyList_GET_SIZE(list); ++i) each(PyList_GET_ITEM(list, i));
 }
 inline PyObject* held(Table& table, PyObject* value) { return value == Py_None ? nullptr : table.hold(value); }
+inline Route read_route(Table& table, PyObject* value) {
+    auto* type = Py_TYPE(value);
+    Owned member{type->tp_getattro == PyObject_GenericGetAttr
+                     ? PyObject_GetAttrString(reinterpret_cast<PyObject*>(type), "handler")
+                     : nullptr};
+    PyErr_Clear();
+    Route route{table.hold(value)};
+    if (member.object && Py_IS_TYPE(member.object, &PyMemberDescr_Type) &&
+        PyType_IsSubtype(type, PyDescr_TYPE(member.object))) {
+        const auto* slot = reinterpret_cast<PyMemberDescrObject*>(member.object)->d_member;
+        if (slot->type == Py_T_OBJECT_EX) route.handler = slot->offset;
+    }
+    return route;
+}
 // (kind, cast)
 inline Type read_type(Table& table, PyObject* value) {
     int kind;
@@ -947,7 +1072,7 @@ inline Group read_group(Table& table, PyObject* value) {
         PyObject *route, *methods, *params, *host;
         int unquote, exact, cached;
         read(item, "OOOpppO", &route, &methods, &params, &unquote, &exact, &cached, &host);
-        Choice choice{table.hold(route), read_texts(methods), {}, unquote != 0, exact != 0, cached != 0,
+        Choice choice{read_route(table, route), read_texts(methods), {}, unquote != 0, exact != 0, cached != 0,
                       held(table, host)};
         each(params, [&](PyObject* one) {
             PyObject *name, *stem, *process;
@@ -989,7 +1114,7 @@ inline Node read_node(Table& table, PyObject* value, std::size_t depth) {
             if (node.children[i].type.kind == Type::literal) node.texts.emplace(node.children[i].part, i);
     return node;
 }
-// Routes({path: [(method, answer, exact), ...]}, node, [group, ...], empty_ends, unquote, cache_size, {host, ...})
+// Routes({path: [(method, route, exact), ...]}, node, [group, ...], empty_ends, unquote, cache_size, {host, ...})
 inline PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
     PyObject *paths, *root, *wholes, *unquote, *hosts;
     Py_ssize_t empty_ends, cache_size;
@@ -1010,10 +1135,10 @@ inline PyObject* make(PyTypeObject* type, PyObject* args, PyObject*) {
         for (Py_ssize_t at = 0; PyDict_Next(paths, &at, &path, &methods);) {
             auto& known = table->paths[read_text(path)];
             each(methods, [&](PyObject* item) {
-                PyObject *method, *answer;
+                PyObject *method, *route;
                 int exact;
-                read(item, "UOp", &method, &answer, &exact);
-                known.push_back({read_text(method), table->hold(answer), exact != 0});
+                read(item, "UOp", &method, &route, &exact);
+                known.push_back({read_text(method), read_route(*table, route), exact != 0});
                 table->add(known.back().method);
             });
         }
@@ -1048,6 +1173,7 @@ inline void dealloc(PyObject* self) {
 inline PyObject* make_type(const char* name) {
     static PyMethodDef methods[] = {
         {"get", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(get)), METH_FASTCALL, nullptr},
+        {"route", route, METH_O, nullptr},
         {nullptr, nullptr, 0, nullptr},
     };
     static PyType_Slot slots[] = {

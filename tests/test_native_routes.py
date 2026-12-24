@@ -9,12 +9,14 @@ import weakref
 import pytest
 
 from oldman_server import CORS, Blueprint, OldmanServer
-from oldman_server.exceptions import NotFound
+from oldman_server.compat import Header
+from oldman_server.exceptions import BadURL, NotFound, ServerError
 from oldman_server.native.host import native_config
 from oldman_server.native.routes import native_routes
+from oldman_server.request import Request
 from oldman_server.response import text
 from oldman_server.router import Router
-from oldman_server.routing import patterns
+from oldman_server.routing import Route, patterns
 
 from test_sanic_http1 import read_response, run
 
@@ -46,6 +48,7 @@ def compare(table, router, path, method="GET", host=None):
     and for a path that is not ASCII, has a line feed or begins with no slash."""
     found = table.get(path.encode(), method, host, method == "HEAD")  # as the host asks
     expected = outcome(router, path, method, host)
+    compare_request(table, router, path, method, host, found)
     if type(found) is str:  # no route
         assert type(expected) is NotFound and str(expected) == f"Requested URL {found} not found", (path, method, host)
         return None
@@ -53,9 +56,41 @@ def compare(table, router, path, method="GET", host=None):
         assert isinstance(expected, Exception) or not path.isascii() or "\n" in path or path[:1] != "/", (path, method, host)
         return None
     assert found == expected, (path, method, host)
-    assert list(found[2]) == list(expected[2]) and \
-        list(map(type, found[2].values())) == list(map(type, expected[2].values())), (path, method, host)
+    assert same_parameters(found[2], expected[2]), (path, method, host)
     return found
+
+
+def same_parameters(one, other):
+    return one == other and list(one) == list(other) and \
+        list(map(type, one.values())) == list(map(type, other.values()))
+
+
+def new_request(router, path, method="GET", host=None, rewritten=False):
+    """None when there is no such request."""
+    headers = Header({"host": host} if host else {})
+    try:
+        request = Request(b"/" if rewritten else path.encode(), headers, "1.1", method, None, router.ctx.app)
+        if rewritten:
+            request._set_path(path)
+    except (BadURL, ServerError):
+        return None
+    return request if request.path == path else None  # (or it has a query or a fragment)
+
+
+def compare_request(table, router, path, method, host, found):
+    """What route() makes of such a request is what get() found."""
+    for rewritten in False, True:
+        request = new_request(router, path, method, host, rewritten)
+        if request is None:
+            continue
+        case, error = (path, method, host, rewritten), None
+        try:
+            handler = table.route(request)
+        except NotFound as raised:
+            handler, error = None, str(raised)
+        assert error == (f"Requested URL {found} not found" if type(found) is str else None), case
+        route, *others = found if type(found) is tuple else (None, None, {})
+        assert [request.route, handler] == [route, others[0]] and same_parameters(request.match_info, others[1]), case
 
 
 def test_what_it_finds_and_what_it_leaves_to_python():
@@ -393,6 +428,109 @@ def test_another_handler_in_the_place_of_a_routes():
         before = compare(table, router, path)
         before[0].handler = handler = lambda request, **params: ...
         assert compare(table, router, path)[1] is compare(table, router, path)[1] is handler is not before[1]
+
+
+def test_another_handler_in_the_place_of_a_remembered_routes():
+    app, calls = new_app(), []
+    app.router.register_pattern("costly", costly(calls), r"^[a-z]+$")
+    app.router.add("/<name:costly>", ["GET"], lambda request, name: ...)
+    app.router.finalize()
+    table = native_routes(app.router)
+    compare(table, app.router, "/a")
+    app.router.routes[0].handler = handler = lambda request, **params: ...
+    calls.clear()
+    assert table.route(new_request(app.router, "/a")) is handler and calls == []
+
+
+@pytest.mark.parametrize("path", ["/fixed", "/7", "/own/a"])
+def test_what_a_request_gets_is_its_own(path):
+    app = new_app()
+    app.router.register_pattern("own", str.upper, r"^[a-z]+$")
+    for route in "/fixed", "/<n:int>", "/own/<name:own>":
+        app.router.add(route, ["GET"], lambda request, **params: ...)
+    app.router.finalize()
+    table = native_routes(app.router)
+    first, second, third = (new_request(app.router, path) for _ in range(3))
+    given, third._match_info = first.match_info, {"left": 1}
+    assert table.route(first) and given == {}  # someone else has that dict
+    expected = dict(first.match_info)
+    first.match_info["more"] = 1
+    for request in second, third, third:
+        assert table.route(request)
+        assert request.match_info == expected and request.match_info is not first.match_info
+        request.match_info["more"] = 1  # (the one that is kept gave it, for the last)
+
+
+def test_a_request_of_the_applications_own_type():
+    class Own(Request):
+        def _get_routing_host(self):
+            return "one.example"
+    app = new_app()
+    app.router.add("/a", ["GET"], lambda request: ..., host="one.example")
+    app.router.finalize()
+    table = native_routes(app.router)
+    request = Own(b"/a", Header({"host": "two.example"}), "1.1", "GET", None, app)
+    assert table.route(request) is request.route.handler
+    for other in None, app, Request:
+        with pytest.raises(TypeError):
+            table.route(other)
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+def test_a_head_request_as_the_application_has_it(automatic):
+    router = make(("/a", {}), ("/b/<n:int>", {}))
+    router.ctx.app.config.HTTP_AUTO_HEAD = automatic
+    table = native_routes(router)
+    for path in "/a", "/b/1":
+        request = new_request(router, path, "HEAD")
+        assert (table.route(request) is not None) is automatic is (request.route is not None)
+
+
+@pytest.mark.parametrize("where", ["cast", "process"])
+def test_a_type_that_fails_leaves_the_request_as_it_was(where):
+    def fails(value):
+        if where == "cast":
+            raise KeyError(value)
+        return value,
+
+    class Info(patterns.ParamInfo):
+        def process(self, params, value):
+            params[self.name] = params["more"] = 1
+            raise KeyError(value)
+    app = new_app()
+    app.router.register_pattern("fails", fails, r"^[a-z]+$", Info)
+    app.router.add("/<n:int>/<name:fails>", ["GET"], lambda request, **params: ...)
+    app.router.finalize()
+    request = new_request(app.router, "/1/a")
+    assert native_routes(app.router).route(request) is None
+    assert request.route is None and request.match_info == {}
+
+
+@pytest.mark.parametrize("how", ["property", "getattribute", "slot"])
+def test_a_route_that_says_itself_what_its_handler_is(how):
+    def other(request):
+        ...
+    if how == "property":
+        class Own(Route):
+            handler = property(lambda self: other, lambda self, value: None)
+    elif how == "getattribute":
+        class Own(Route):
+            def __getattribute__(self, name):
+                return other if name == "handler" else super().__getattribute__(name)
+    else:
+        class Own(Route):
+            ...
+
+        class Another:
+            __slots__ = "handler",
+    app = new_app()
+    app.router.route_class = Own
+    app.router.add("/a", ["GET"], lambda request: ...)
+    app.router.finalize()
+    if how == "slot":  # is none of the route's
+        Own.handler = Another.handler
+    request = new_request(app.router, "/a")
+    assert native_routes(app.router).route(request) is (other if how != "slot" else None)
 
 
 def test_a_path_with_what_ends_a_parameter():

@@ -432,14 +432,16 @@ Py_ssize_t slot_offset(PyTypeObject* type, const char* name) {
 void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, py::handle stage_handler,
                      py::handle current, py::handle http_response,
                      py::handle json_response, py::handle stage_idle, py::handle sent_types,
-                     py::handle sent_content_type, py::handle parse_url, py::handle json_dumps) {
+                     py::handle sent_content_type, py::handle parse_url, py::handle json_dumps,
+                     py::handle not_found) {
     if (!PyType_Check(request.ptr()) || !PyType_Check(exchange.ptr())
             || !PyContextVar_CheckExact(current.ptr()) || !PyType_Check(http_response.ptr())
             || !PyType_Check(json_response.ptr()) || !PyDict_CheckExact(sent_types.ptr())
-            || !PyCallable_Check(sent_content_type.ptr()) || !PyCallable_Check(parse_url.ptr()))
+            || !PyCallable_Check(sent_content_type.ptr()) || !PyCallable_Check(parse_url.ptr())
+            || !PyExceptionClass_Check(not_found.ptr()))
         throw py::type_error("set_sanic_types(Request, _BufferedExchange, unset, Stage.HANDLER, ContextVar, "
                              "HTTPResponse, JSONResponse, Stage.IDLE, dict, _sent_content_type, parse_url, "
-                             "json_dumps)");
+                             "json_dumps, NotFound)");
     auto* r = reinterpret_cast<PyTypeObject*>(request.ptr());
     auto* x = reinterpret_cast<PyTypeObject*>(exchange.ptr());
     auto* h = reinterpret_cast<PyTypeObject*>(http_response.ptr());
@@ -486,6 +488,8 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.sent_content_type = keep(sent_content_type);
     sanic.parse_url = keep(parse_url);
     sanic.json_dumps = keep(json_dumps);
+    probe::routes::requests = {sanic.request, sanic.r.target, sanic.r.method, sanic.r.app, sanic.r.route,
+                               sanic.r.match_info, keep(not_found)};
 }
 
 inline PyObject* slot(PyObject* object, Py_ssize_t offset) {

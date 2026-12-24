@@ -1062,25 +1062,26 @@ class NativeApplication:
                         raise _Answered
                     router = app.router
                     # While its route table stands, its routes in native form
-                    # answer; router.get() has the errors for other methods.
-                    if self._standard_router and router.finalized:
-                        path, method = request._target, request.method
-                        if type(path) is not bytes:  # not plain
-                            path = path.path
-                        table = router._native_table or build_routes(app)
-                        host = request._get_routing_host() if router._routing_requires_host else None
-                        found = table.get(path, method, host, method == "HEAD" and app.config.HTTP_AUTO_HEAD)
-                        if type(found) is str:
-                            raise NotFound(f"Requested URL {found} not found")
-                        route, handler, kwargs = found or router.get(request.path, method, host)
-                    else:
+                    # answer, and set the request's route and match info;
+                    # router.get() has the errors for other methods.
+                    handler = None
+                    if self._standard_router:
+                        table = router._native_table
+                        if table is None and router.finalized:
+                            table = build_routes(app)
+                        if table is not None:
+                            handler = table.route(request)
+                    if handler is None:
                         route, handler, kwargs = router.get(
-                            request.path, request.method, request._get_routing_host())
-                    request._match_info = {**kwargs}
-                    request.route = route
-                    # kwargs as router.get() (lru_cache) gave it on the other path.
+                            request.path, request.method,
+                            None if self._standard_router and not router._routing_requires_host
+                            else request._get_routing_host())
+                        request._match_info = {**kwargs}
+                        request.route = route
+                    route = request.route
                     await app.dispatch("http.routing.after", inline=True, context={
-                        "request": request, "route": route, "kwargs": kwargs, "handler": handler})
+                        "request": request, "route": route,
+                        "kwargs": {**request._match_info}, "handler": handler})
                     extra = route.extra
                     if exchange.request_body and not extra.ignore_body:
                         if hasattr(handler, "is_stream"):
@@ -1681,6 +1682,6 @@ async def serve(app, config):
 # sanic_finish handle them.
 _native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER,
                         Request._current, HTTPResponse, JSONResponse, Stage.IDLE, _SENT_CONTENT_TYPES,
-                        _sent_content_type, parse_url, json_dumps)
+                        _sent_content_type, parse_url, json_dumps, NotFound)
 # json(), text(), raw() and html() make their responses natively.
 _convenience.native_plain, _convenience.native_json = _native.plain_response, _native.json_response
