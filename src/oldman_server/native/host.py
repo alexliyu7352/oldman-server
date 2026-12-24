@@ -1307,6 +1307,7 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
     bodies) and NATIVE_REACTOR_BACKEND (engine.Config.reactor_backend).
     """
     config = app.config
+    route_cache_size(config)  # refused here, not with the first request
     group = process_group(config)
     if group.same_thread and parse_cpus(config.get("NATIVE_SHARD_CPUS")) is not None:
         raise ValueError("NATIVE_SHARD_CPUS places shard threads: the same-thread mode has none")
@@ -1354,12 +1355,16 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
                   **({} if backend is None else {"reactor_backend": str(backend)}))
 
 
-def build_routes(app):
-    """The application's route table in native form, for its host's requests."""
-    size = app.config.get("NATIVE_ROUTE_CACHE_SIZE")
+def route_cache_size(config):
+    size = config.get("NATIVE_ROUTE_CACHE_SIZE")
     if type(size) is not int or size < 0:
         raise ValueError(f"NATIVE_ROUTE_CACHE_SIZE is a number of paths, 0 for none, not {size!r}")
-    app.router._native_table = table = native_routes(app.router, size)
+    return size
+
+
+def build_routes(app):
+    """The application's route table in native form, for its host's requests."""
+    app.router._native_table = table = native_routes(app.router, route_cache_size(app.config))
     return table
 
 

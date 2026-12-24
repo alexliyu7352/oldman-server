@@ -9,6 +9,7 @@ import weakref
 import pytest
 
 from oldman_server import CORS, Blueprint, OldmanServer
+from oldman_server.native.host import native_config
 from oldman_server.native.routes import native_routes
 from oldman_server.response import text
 from oldman_server.router import Router
@@ -484,6 +485,9 @@ def test_a_cache_size_that_is_none(size):
 
     with pytest.raises(ValueError, match="NATIVE_ROUTE_CACHE_SIZE"):
         run(f"native_routes_size_{next(numbers)}", app_factory=app_factory)
+    # Before anything listens: create_server() makes the table when it is asked.
+    with pytest.raises(ValueError, match="NATIVE_ROUTE_CACHE_SIZE"):
+        native_config(app_factory(f"native_routes_size_{next(numbers)}"))
 
 
 @pytest.mark.parametrize("how", ["int", "a query", "a full URL", "headers read before routing", "a host", "preflight"])
