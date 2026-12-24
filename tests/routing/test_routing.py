@@ -599,6 +599,21 @@ def test_the_routes_of_one_path_name_their_parameters(handler, label):
     assert list(router.get(url, "POST")[2]) == ["two"]
 
 
+def test_a_dot_beside_a_path_is_a_dot(handler):
+    # The route's text went into its expression as it was, where a dot is
+    # any character.
+    router = Router()
+    router.add("/v1.0/<rest:path>", handler)
+    router.add("/<other>/<rest:path>/end.txt", handler)
+    router.finalize()
+
+    assert router.get("/v1.0/a/b", "BASE")[2] == {"rest": "a/b"}
+    assert router.get("/x/a/end.txt", "BASE")[2] == {"other": "x", "rest": "a"}
+    for url in ("/v1x0/a/b", "/x/a/end_txt"):
+        with pytest.raises(NotFound):
+            router.get(url, "BASE")
+
+
 @pytest.mark.parametrize(
     "path, url, expected",
     (

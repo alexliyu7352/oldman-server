@@ -313,7 +313,7 @@ class Route:
                     components.append(f"(?P<{name}>{pattern})")
                 spanning += 1
             else:
-                components.append(part)
+                components.append(re.escape(part))
             by_segment.append(components[-1])
 
         self.pattern = self._join(components)
