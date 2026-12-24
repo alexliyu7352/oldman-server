@@ -54,11 +54,12 @@ class Router(BaseRouter):
             if not allowed:
                 raise NotFound(f"Requested URL {e.path} not found") from None
         except NoMethod as e:
-            # A dynamic group of several routes does not say which methods
-            # it has.
-            allowed = frozenset(map(str, e.allowed_methods or ())) or (
-                self._methods_at(path, extra)
-            )
+            # It names the methods of the group where it stopped, unless that
+            # has several routes; one for the path without its last slash may
+            # have others.
+            allowed = frozenset(map(str, e.allowed_methods or ()))
+            if not allowed or path.endswith("/"):
+                allowed = self._methods_at(path, extra) or allowed
         # HEAD and OPTIONS are methods of the same resource (RFC 9110 9.3.2,
         # 9.3.7), not routes of their own: only here, where the method was not
         # found, do they come in, so other requests route as before.

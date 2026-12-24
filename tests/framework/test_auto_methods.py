@@ -70,6 +70,34 @@ def test_an_explicit_head_route_wins():
     assert response.headers["content-length"] == "10"
 
 
+def test_head_beside_a_route_for_the_path_without_its_last_slash():
+    app = OldmanServer("auto_head_slash")
+
+    @app.get("/<name:path>")
+    async def get(request, name):
+        return text(name)
+
+    @app.delete("/<name:path>")
+    async def delete(request, name):
+        return text("deleted")
+
+    @app.post("/page")
+    async def post(request):
+        return text("posted")
+
+    _, response = app.test_client.post("/page/")
+    assert (response.status, response.text) == (200, "posted")
+    _, response = app.test_client.get("/page/")
+    assert (response.status, response.text) == (200, "page/")
+    _, response = app.test_client.head("/page/")
+    assert (response.status, response.headers["content-length"]) == (200, "5")
+    _, response = app.test_client.put("/page/")
+    assert (response.status, response.headers["allow"]) == (
+        405,
+        "DELETE, GET, HEAD, OPTIONS, POST",
+    )
+
+
 def test_head_and_options_with_several_hosts():
     app = OldmanServer("auto_hosts")
 
