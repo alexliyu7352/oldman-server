@@ -323,9 +323,7 @@ class Request(Generic[sanic_type, ctx_type]):
         query string and fragment stay, raw_url keeps what the client sent."""
         if not isinstance(path, str) or not path.startswith("/"):
             raise ServerError(f"A rewritten path must start with '/': {path!r}")
-        url = self._target
-        if type(url) is bytes:
-            url = parse_url(url)
+        url = self._parsed_url
         target = path.encode("utf-8")
         if url.schema:  # an absolute-form request target
             authority = url.host or b""
@@ -340,6 +338,17 @@ class Request(Generic[sanic_type, ctx_type]):
             self._target = parse_url(target)
         except HttpParserInvalidURLError:
             raise ServerError(f"A rewritten path is not a valid URL path: {path!r}")
+
+    # Request classes of applications read this and set it, to route a request
+    # under another path.
+    @property
+    def _parsed_url(self) -> Any:
+        target = self._target
+        return parse_url(target) if type(target) is bytes else target
+
+    @_parsed_url.setter
+    def _parsed_url(self, url: Any) -> None:
+        self._target = url
 
     def _get_routing_host(self):
         if self._native_request is not None and self._headers is _NATIVE_UNSET:
