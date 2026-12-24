@@ -106,10 +106,12 @@ def _stem(param):
 def _whole(pattern, route, types, alone):
     """What BaseRouter.regex_matches does with the values of `pattern`, which
     are named as `route`'s parameters; `alone`: no tree has converted any."""
-    values = []
+    values, names = [], []
     for index, param in route.params.items():
-        own, kept = route.own_patterns.get(param.name), not alone and param.cast is not str
-        if own or not kept:
+        kept = not alone and param.cast is not str
+        if param.name in route.own_patterns or not kept:
             values.append((index, pattern.groupindex[param.name], (_ANY if param.cast is str else types[index], param.cast),
-                           own, kept))
-    return structure(pattern, [value[1] for value in values]), pattern, values
+                           kept))
+            names.append(param.name)
+    return (structure(pattern, [value[1] for value in values]), pattern, values,
+            [(names.index(name), own) for name, own in route.own_patterns.items()])

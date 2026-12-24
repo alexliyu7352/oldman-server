@@ -72,13 +72,14 @@ struct Whole {
         std::size_t segment;
         Py_ssize_t group;
         Type type;
-        // The expression of an application's type, which has to match all of it.
-        PyObject* own;
-        bool kept;  // the value is what the segment gave: here for `own`
+        bool kept;  // the value is what the segment gave: here for `owns`
     };
     std::unique_ptr<expression::Expression> native;  // null: `pattern` tells
     PyObject* pattern;
     std::vector<Value> values;  // but those the segments gave
+    // Expressions of the application's types, each of which has to match all
+    // of the value with the number, in the router's order.
+    std::vector<std::pair<std::size_t, PyObject*>> owns;
 };
 // Routes of the same segments.
 struct Group {
@@ -660,13 +661,11 @@ private:
                PyObject* result) {
         if (whole.values.empty()) return Found::yes;
         std::string_view text;
-        for (std::size_t i = 0; i < whole.values.size(); ++i) {
-            const auto& value = whole.values[i];
-            if (!value.own) continue;
-            if (!group_of(result, slots, i, value.group, path, text)) return Found::error;
+        for (const auto& [i, own] : whole.owns) {
+            if (!group_of(result, slots, i, whole.values[i].group, path, text)) return Found::error;
             static PyObject* const fullmatch_name = PyUnicode_InternFromString("fullmatch");
             auto* argument = object(text);
-            PyObject* const arguments[] = {value.own, argument};
+            PyObject* const arguments[] = {own, argument};
             auto* said = argument ? PyObject_VectorcallMethod(fullmatch_name, arguments, 2, nullptr) : nullptr;
             Py_XDECREF(argument);
             if (!said) return Found::error;
@@ -910,17 +909,25 @@ inline Group read_group(Table& table, PyObject* value) {
             {segment_of(segment), dots, read_texts(extensions), read_type(table, stem), held(table, asks)});
     });
     each(wholes, [&](PyObject* item) {
-        PyObject *items, *pattern, *values;
-        read(item, "OOO", &items, &pattern, &values);
-        Whole whole{nullptr, table.hold(pattern), {}};
+        PyObject *items, *pattern, *values, *owns;
+        read(item, "OOOO", &items, &pattern, &values, &owns);
+        Whole whole{nullptr, table.hold(pattern), {}, {}};
         each(values, [&](PyObject* one) {
             Py_ssize_t segment, number;
-            PyObject *type, *own;
+            PyObject* type;
             int kept;
-            read(one, "nnOOp", &segment, &number, &type, &own, &kept);
-            whole.values.push_back({segment_of(segment), number, read_type(table, type), held(table, own), kept != 0});
+            read(one, "nnOp", &segment, &number, &type, &kept);
+            whole.values.push_back({segment_of(segment), number, read_type(table, type), kept != 0});
         });
         if (whole.values.size() > expression::most_values) throw std::invalid_argument("a long route");
+        each(owns, [&](PyObject* one) {
+            Py_ssize_t index;
+            PyObject* own;
+            read(one, "nO", &index, &own);
+            if (index < 0 || static_cast<std::size_t>(index) >= whole.values.size())
+                throw std::invalid_argument("no such value");
+            whole.owns.emplace_back(static_cast<std::size_t>(index), table.hold(own));
+        });
         if (items != Py_None) {
             auto native = std::make_unique<expression::Expression>();
             try {

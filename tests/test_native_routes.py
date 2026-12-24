@@ -273,6 +273,17 @@ def test_when_python_is_asked_about_an_expression(expression, texts, python):
     assert [text.strip("/") for text in asked] == python
 
 
+def test_a_type_that_does_not_fit_before_a_group_that_is_not_there():
+    router = new_app().router
+    router.register_pattern("digits", str, r"^\d+$")
+    router.register_pattern("path", str, r"^[a-z./]+$")
+    for path in "/<n:digits>/<x:(a)|b>/<p:path>", "/<s:str>/<p:path>":
+        router.add(path, ["GET"], lambda request, **params: ...)
+    router.finalize()
+    table = native_routes(router)
+    assert compare(table, router, "/s/a/x")[2] == {"s": "s", "p": "a/x"}
+
+
 def test_a_file_name_that_does_not_fit_before_a_group_that_is_not_there():
     # "|" divides the route's expression: "/a/7.y/a" fits with nothing for <g>.
     router = make(("/<p:path>/<f:ext=js>/<x:(a)|b>/<g=float:ext>", {}), ("/<s:str>/<p:path>", {}))
