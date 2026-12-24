@@ -909,7 +909,7 @@ inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
 }
 // table.route(request): the handler of its route, with request.route and its
 // match info set, for a request of the framework's; NotFound raised when no
-// route takes its path; or None, with nothing set: Router.get() has the error.
+// route takes its path; or None: Router.get() is to be asked, for its error.
 // All of it in one call: each step in Python costs the common request more
 // than finding the route does.
 inline PyObject* route(PyObject* self, PyObject* request) {
@@ -1012,7 +1012,7 @@ inline Type read_type(Table& table, PyObject* value) {
         constexpr std::string_view text = "12345678-1234-5678-1234-56781234567f";
         auto* made = uuid(text, type.cast);
         PyErr_Clear();
-        auto* right = PyObject_CallFunction(type.cast, "s#", text.data(), static_cast<Py_ssize_t>(text.size()));
+        auto* right = PyObject_CallFunction(type.cast, "s", text.data());
         const bool same = made && right && Py_TYPE(made) == Py_TYPE(right) &&
                           PyObject_RichCompareBool(made, right, Py_EQ) == 1;
         Py_XDECREF(made);

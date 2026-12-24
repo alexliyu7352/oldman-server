@@ -4,6 +4,7 @@ import gc
 from itertools import count
 import random
 import time
+from uuid import UUID
 import weakref
 
 import pytest
@@ -471,6 +472,9 @@ def test_a_uuid_with_any_character_at_any_place():
     for at in range(len(text)):
         for character in "0f9aAF-gG:@`{% ":
             compare(table, router, f"/{text[:at]}{character}{text[at + 1:]}")
+    made, again = (table.get(f"/{text}".encode(), "GET", None)[2]["u"] for _ in range(2))
+    assert made is not again  # what the class itself has been called for is kept
+    assert (made.int, made.is_safe, str(made), hash(made)) == (UUID(text).int, UUID(text).is_safe, text, hash(UUID(text)))
 
 
 def test_a_text_that_takes_its_name_away_while_it_is_decoded():
