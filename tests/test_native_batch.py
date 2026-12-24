@@ -467,6 +467,33 @@ def test_every_kind_of_answer():
     run(scenario)
 
 
+def test_a_body_that_the_application_keeps_stays_as_it_was():
+    # What held the body of a request that is over holds that of a later one.
+    async def scenario():
+        app = make_app()
+        kept = []
+
+        @app.post("/<how>")
+        async def take(request, how):
+            copy = bytes(bytearray(request.body))
+            assert hash(request.body) == hash(copy)
+            if how != "none":
+                kept.append((request.body if how == "body" else memoryview(request.body), copy))
+            return raw(request.body)
+        sent = []
+        async with serving(app, 2) as (engine, peers):
+            for i in range(120):
+                peer, how = peers[i // 2 % 2], ("none", "body", "view", "none", "none")[i % 5]
+                size = (600, 1024, 16384, 900, 1025, 513, 700, 512, 16385, 700, 8000)[i % 11]
+                sent.append(bytes([33 + i % 90]) * (size - 1) + b".")
+                peer.sock.sendall(f"POST /{how} HTTP/1.1\r\nHost: x\r\nContent-Length: {size}\r\n\r\n".encode() + sent[-1])
+                if i % 4 == 3:  # two of each connection at once
+                    answers = await bodies([*peers, *peers])
+                    assert answers == [(200, body) for body in (sent[-4], sent[-2], sent[-3], sent[-1])]
+            assert len(kept) == 48 and all(body == copy for body, copy in kept)
+    run(scenario)
+
+
 def test_the_response_timeout_counts_from_the_request():
     # The time its handler and those before it held the thread counts too.
     async def scenario():

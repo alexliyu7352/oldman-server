@@ -45,9 +45,9 @@ struct ApplicationRequest {
         if (event.parameter.starts_with("error:")) error = event.parameter.substr(6);
     }
     ApplicationRequest(uint64_t request_id, unsigned request_shard, const std::string& request_method,
-                       probe::ApplicationInput&& input, std::string&& content)
+                       probe::ApplicationInput&& input)
         : method(request_method), target(std::move(input.target)), headers(std::move(input.headers)),
-          body(std::move(content)), http_version(std::move(input.http_version)),
+          http_version(std::move(input.http_version)),
           client(std::move(input.client)), server(std::move(input.server)),
           id(request_id), shard(request_shard), connection(input.connection), sequence(input.sequence),
           unix_socket(input.unix_socket) {}
@@ -182,10 +182,10 @@ struct ApplicationRequest {
 
     // validate_sanic_request() followed by the reads a native framework request
     // needs first, in one call: (target, http_version, method, body, more_body).
-    py::tuple sanic_request() const {
+    py::tuple sanic_request(py::object content) const {
         validate_sanic_request();
         return py::make_tuple(py::bytes(target), py::str(http_version), py::str(method),
-                              py::bytes(body), py::bool_(more_body));
+                              std::move(content), py::bool_(more_body));
     }
 
     void validate_sanic_request() const {
@@ -210,6 +210,10 @@ struct ApplicationRequest {
 struct RequestObject {
     PyObject_HEAD
     probe::BatchSlot* slot;  // where to answer while its connection waits for the batch
+    // The body of a request of a batch, made as it came (value.body is empty
+    // then), and how much there is room for in it; null for another's.
+    PyObject* body;
+    Py_ssize_t room;
     ApplicationRequest value;
 };
 
@@ -217,6 +221,60 @@ PyTypeObject* request_type = nullptr;
 
 const ApplicationRequest& request_of(PyObject* self) {
     return reinterpret_cast<RequestObject*>(self)->value;
+}
+
+// The bodies of requests that are over, for those of the next: bytes of more
+// than half a KiB are malloc's, and it takes the long way for those past 1 KiB,
+// at every request. One is written anew once nobody else has it, which is when
+// _PyBytes_Resize changes bytes too; an application that keeps a body has it
+// for itself.
+struct Bodies {
+    // At most `count` of `most` bytes stay: as many as a batch usually has.
+    static constexpr Py_ssize_t least = 512, most = 16384;
+    static constexpr std::size_t count = 64;
+    std::vector<std::pair<PyObject*, Py_ssize_t>> kept;
+
+    // New bytes, and their room; null with an exception set.
+    PyObject* make(std::string_view content, Py_ssize_t& room) {
+        room = static_cast<Py_ssize_t>(content.size());
+        if (!kept.empty() && room >= least && room <= most) {
+            const auto [body, had] = kept.back();
+            kept.pop_back();
+            // (Not one that is much larger: an application may keep it.)
+            if (Py_REFCNT(body) == 1 && had >= room && had / 2 <= room) {
+                std::memcpy(PyBytes_AS_STRING(body), content.data(), content.size());
+                PyBytes_AS_STRING(body)[room] = '\0';
+                Py_SET_SIZE(body, room);
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+                reinterpret_cast<PyBytesObject*>(body)->ob_shash = -1;
+#pragma GCC diagnostic pop
+                room = had;
+                return body;
+            }
+            Py_DECREF(body);
+        }
+        return PyBytes_FromStringAndSize(content.data(), room);
+    }
+    // Takes the caller's reference.
+    void keep(PyObject* body, Py_ssize_t room) {
+        if (room < least || room > most || kept.size() >= count) {
+            Py_DECREF(body);
+            return;
+        }
+        try {
+            kept.emplace_back(body, room);
+        } catch (const std::bad_alloc&) {
+            Py_DECREF(body);
+        }
+    }
+} bodies;
+
+// A request's body, as bytes.
+py::object body_of(PyObject* self) {
+    if (auto* body = reinterpret_cast<RequestObject*>(self)->body)
+        return py::reinterpret_borrow<py::object>(body);
+    return py::bytes(request_of(self).body);
 }
 
 // A Python result of `body`, or nullptr with its exception set.
@@ -241,6 +299,7 @@ py::object make_request(Args&&... args) {
     auto* self = PyObject_New(RequestObject, request_type);
     if (!self) throw py::error_already_set();
     self->slot = nullptr;
+    self->body = nullptr;
     try {
         new (&self->value) ApplicationRequest(std::forward<Args>(args)...);
     } catch (...) {
@@ -253,8 +312,10 @@ py::object make_request(Args&&... args) {
 
 void request_dealloc(PyObject* self) {
     auto* type = Py_TYPE(self);
-    if (auto* slot = reinterpret_cast<RequestObject*>(self)->slot) slot->holder = nullptr;
-    reinterpret_cast<RequestObject*>(self)->value.~ApplicationRequest();
+    auto* request = reinterpret_cast<RequestObject*>(self);
+    if (request->slot) request->slot->holder = nullptr;
+    if (request->body) bodies.keep(request->body, request->room);
+    request->value.~ApplicationRequest();
     type->tp_free(self);
     Py_DECREF(type);
 }
@@ -365,7 +426,8 @@ PyGetSetDef request_attributes[] = {
      nullptr},
     {"error", [](PyObject* self, void*) { return text_or_none(request_of(self).error); }, nullptr, nullptr,
      nullptr},
-    {"body", request_get<[](const Request& r) { return py::bytes(r.body); }>, nullptr, nullptr, nullptr},
+    {"body", [](PyObject* self, void*) { return guarded([self] { return body_of(self); }); }, nullptr, nullptr,
+     nullptr},
     {"http_version", request_get<[](const Request& r) { return py::str(r.http_version); }>, nullptr, nullptr,
      nullptr},
     {"client", [](PyObject* self, void*) { return address_or_none(request_of(self).client); }, nullptr,
@@ -555,7 +617,7 @@ PyObject* request_sanic_prepare(PyObject* self, PyObject* const* args, Py_ssize_
             }
         }
         py::str version(r.http_version), method(r.method);
-        py::bytes body(r.body);
+        const py::object body = body_of(self);
         auto match_info = py::reinterpret_steal<py::object>(PyDict_New());
         auto request = py::reinterpret_steal<py::object>(sanic.request->tp_alloc(sanic.request, 0));
         auto exchange = py::reinterpret_steal<py::object>(sanic.exchange->tp_alloc(sanic.exchange, 0));
@@ -598,7 +660,7 @@ PyObject* request_sanic_prepare(PyObject* self, PyObject* const* args, Py_ssize_
         PyObject* more_body = r.more_body ? Py_True : Py_False;
         fill(x, e.stage, sanic.stage_handler);
         fill(x, e.response, Py_None);
-        fill(x, e.request_body, r.body.empty() ? more_body : Py_True);  // bool(body) or more_body
+        fill(x, e.request_body, PyBytes_GET_SIZE(body.ptr()) ? Py_True : more_body);  // bool(body) or more_body
         fill(x, e.body, body.ptr());
         fill(x, e.max_body, args[1]);
         fill(x, e.result, Py_None);
@@ -968,7 +1030,9 @@ PyMethodDef request_methods[] = {
          r.validate_sanic_request();
          return py::none();
      }>, METH_NOARGS, nullptr},
-    {"sanic_request", request_call<[](const Request& r) { return r.sanic_request(); }>, METH_NOARGS, nullptr},
+    {"sanic_request", [](PyObject* self, PyObject*) {
+         return guarded([self] { return request_of(self).sanic_request(body_of(self)); });
+     }, METH_NOARGS, nullptr},
     {nullptr, nullptr, 0, nullptr},
 };
 
@@ -1271,7 +1335,7 @@ struct Batch {
 };
 
 bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, const std::string& method,
-                probe::ApplicationInput& input, std::string& body, probe::BatchSlot& slot) {
+                probe::ApplicationInput& input, std::string_view body, probe::BatchSlot& slot) {
     if (!holds_gil()) return false;  // the poller waits in a stop: the queue takes it
     auto& requests = static_cast<Batch*>(config.batch)->requests;
     const auto before = requests.size();
@@ -1283,8 +1347,13 @@ bool batch_take(const probe::ServerConfig& config, uint64_t id, unsigned shard, 
             auto key = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLongLong(input.connection));
             if (!key || PyDict_SetItem(registry, key.ptr(), Py_None) < 0) throw py::error_already_set();
         }
-        auto* request = make_request(id, shard, method, std::move(input), std::move(body)).release().ptr();
+        Py_ssize_t room = 0;
+        auto content = py::reinterpret_steal<py::object>(body.empty() ? nullptr : bodies.make(body, room));
+        if (!body.empty() && !content) throw py::error_already_set();
+        auto* request = make_request(id, shard, method, std::move(input)).release().ptr();
         auto* object = reinterpret_cast<RequestObject*>(request);
+        object->body = content.release().ptr();
+        object->room = room;
         object->slot = &slot;
         slot.holder = &object->slot;
         requests.back() = request;

@@ -101,9 +101,9 @@ struct ApplicationInput {
 };
 // Makes the request's Python object, linked to `slot`, for the next batch of
 // ServerConfig::batch; false without having taken anything (Python cannot be
-// called now).
+// called now). The body is copied.
 using BatchTake = bool (*)(const ServerConfig& config, uint64_t id, unsigned shard, const std::string& method,
-                           ApplicationInput& input, std::string& body, BatchSlot& slot);
+                           ApplicationInput& input, std::string_view body, BatchSlot& slot);
 // A response the host writes itself, without Python (a fixed or cached one):
 // its Content-Length, Date and Connection headers are added as for any other.
 struct StoredResponse {

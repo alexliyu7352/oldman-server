@@ -1414,6 +1414,9 @@ public:
                 // request; otherwise the request goes now with this prefix and the
                 // rest follows as application_data events while Python runs.
                 std::string body;
+                // Or how much of it, all of it, still lies in `buffer` at `start`:
+                // Python's batch takes it from there.
+                size_t unmoved = 0;
                 http1::ChunkedDecoder decoder;
                 bool complete = false;
                 const bool framework_errors = config.framework_errors;
@@ -1462,13 +1465,17 @@ public:
                         if (buffer.size() - start < length) break;  // peer closed or deadline
                     }
                     const size_t available = std::min(length, buffer.size() - start);
-                    body = buffer.substr(start, available);
-                    buffer.erase(start, available);
                     complete = available == length;
+                    if (complete && length && shared.config.batch_take && admissible(request_bytes(length))) {
+                        unmoved = length;
+                    } else {
+                        body = buffer.substr(start, available);
+                        buffer.erase(start, available);
+                    }
                 }
                 consumed = start;
                 request_started = 0;
-                if (complete && body.empty()) {
+                if (complete && body.empty() && !unmoved) {
                     // A CORS preflight, answered here when only the default
                     // policy applies (no route has its own): from an allowed
                     // origin; any other goes on as an ordinary OPTIONS request.
@@ -1508,20 +1515,27 @@ public:
                         continue;
                     }
                 }
-                if (complete && shared.config.batch_take && admissible(request_bytes(body.size()))) {
+                if (complete && shared.config.batch_take && (unmoved || admissible(request_bytes(body.size())))) {
                     // Same-thread mode: the request waits here for Python's
                     // batch. (One that is not admissible is refused below.)
                     Asked asked{(++next_id << 16) | shard, monotonic_ms()};
-                    if (shared.config.response_cache && method == "GET" && body.empty() && !credentialed(input))
+                    const auto content = unmoved ? std::string_view(buffer).substr(start, unmoved)
+                                                 : std::string_view(body);
+                    const auto size = content.size();
+                    if (shared.config.response_cache && method == "GET" && !size && !credentialed(input))
                         asked.cache_key = cache_key(input);
                     auto& slot = connection.slot;
                     slot.state = BatchSlot::taken;
                     slot.config = &shared.config;
-                    const auto size = body.size();
                     batch.push_back(&slot);
-                    if (!shared.config.batch_take(shared.config, asked.id, shard, method, input, body, slot)) {
-                        batch.pop_back();
-                    } else {
+                    const bool taken =
+                        shared.config.batch_take(shared.config, asked.id, shard, method, input, content, slot);
+                    if (!taken) {
+                        batch.pop_back();  // before the copy, which may fail
+                        if (unmoved) body = content;
+                    }
+                    if (unmoved) buffer.erase(start, unmoved);
+                    if (taken) {
                         Lease lease(counts, request_bytes(size));
                         ++counts.decisions;
                         counts.body_bytes_to_python += size;
