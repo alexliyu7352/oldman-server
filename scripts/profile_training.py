@@ -43,6 +43,14 @@ def serve(mode, port):
     async def user(request, user_id):
         return json({"id": user_id, "name": "someone", "tags": ["a", "b"]})
 
+    @app.get("/docs/<page:path>")
+    async def docs(request, page):
+        return text(page)
+
+    @app.get("/images/<name:ext=png|jpg>")
+    async def image(request, name, ext):
+        return raw(b"x" * 500, content_type="image/" + ext)
+
     @app.post("/items")
     async def items(request):
         return json(request.json, status=201)
@@ -110,6 +118,7 @@ REQUESTS = [(request("GET /"), 200), (request("GET /user/12"), 200), (request("G
             (request("GET /wait?for=it"), 200), (request("GET /timer", BROWSER), 200)] * 3 + [
             (request("POST /items", BROWSER, JSON), 201), (request("HEAD /page"), 200), (request("DELETE /items/a"), 204),
             (request("GET /stream"), 200), (request("GET /large"), 200), (request("GET /file", BROWSER), 200),
+            (request("GET /docs/guide/7", BROWSER), 200), (request("GET /images/7.png", BROWSER), 200),
             (request("GET /missing"), 404)]
 
 
@@ -135,7 +144,7 @@ def train(port, rounds):
         sent = [REQUESTS[(round_ + i) % len(REQUESTS)] for i in range(CONNECTIONS)]
         for i, (sock, ((data, _), _)) in enumerate(zip(sockets, sent)):
             # Many URLs come once: an id of their own.
-            sock.sendall(data.replace(b"/user/7 ", b"/user/%d " % (round_ * CONNECTIONS + i)))
+            sock.sendall(data.replace(b"/7", b"/%d" % (round_ * CONNECTIONS + i), 1))
         for sock, ((_, method), status) in zip(sockets, sent):
             answer(sock, method, status)
         index = round_ % CONNECTIONS  # some connections are new
