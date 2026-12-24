@@ -297,11 +297,11 @@ BODY_CASES = ("received", "streamed", "ignored", "streamed since", "ignored sinc
 
 @pytest.mark.parametrize("case", BODY_CASES)
 def test_what_becomes_of_a_body(case):
-    """What the handler finds received, and what it can still read. "since": the
-    route or its handler said so once the adapter was made."""
+    """What the handler finds received, whether there is more to read, and what.
+    "since": the route or its handler said so once the adapter was made."""
     async def takes(request):
-        received = request.body
-        return json([received.decode(), [part.decode() async for part in request.stream]])
+        received, more = request.body.decode(), request.stream.request_body
+        return json([received, more, [part.decode() async for part in request.stream]])
 
     async def streams(request):
         return await takes(request)
@@ -338,12 +338,12 @@ def test_what_becomes_of_a_body(case):
 
     flat, generic = uvloop.run(scenario(True)), uvloop.run(scenario(False))
     assert flat == generic
-    received = b'["payload",[]]'
+    received = b'["payload",false,[]]'
     for status, body, _ in flat:
         assert (status, body) == {
-            "streamed": (200, b'["",["payload"]]'), "streamed since": (200, b'["",["payload"]]'),
-            "ignored": (200, b'["",["payload"]]'), "ignored since": (200, b'["",["payload"]]'),
-            "another handler since": (200, b'["",["payload"]]'), "set already": (200, b'["set",["payload"]]'),
+            "streamed": (200, b'["",true,["payload"]]'), "streamed since": (200, b'["",true,["payload"]]'),
+            "ignored": (200, b'["",true,["payload"]]'), "ignored since": (200, b'["",true,["payload"]]'),
+            "another handler since": (200, b'["",true,["payload"]]'), "set already": (200, b'["set",true,["payload"]]'),
             "too large": (413, body)}.get(case, (200, received))
 
 
