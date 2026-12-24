@@ -307,6 +307,14 @@ def test_head_of_a_websocket():
     assert table.get(b"/ws/x", "HEAD", None, True)
 
 
+def test_a_route_with_more_segments_than_a_table_takes():
+    router = make(("/a", {}), ("/x" * 33 + "/<n:int>", {}))
+    table = native_routes(router)
+    for path in "/a", "/x" * 33 + "/1", "/none":
+        for method in "GET", "HEAD", "PUT":
+            assert table.get(path.encode(), method, None, method == "HEAD") is None
+
+
 def test_a_path_without_a_route():
     router = make(("/a/b", {}), ("/a/<n:int>/c", {}), ("/<p:path>/<n:int>", {"methods": ["POST"]}), ("/end/", {}))
     table = native_routes(router)
