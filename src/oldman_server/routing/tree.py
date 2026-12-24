@@ -177,7 +177,6 @@ class Node:
         # Get ready to return some handlers
         if self.groups:
             return_indent = indent + return_bump
-            route_idx: t.Union[int, str] = 0
             location = delayed
 
             # Do any missing equality_check
@@ -204,6 +203,7 @@ class Node:
 
             for group in sorted(self.groups, key=self._group_sorting):
                 group_bump = 0
+                route_idx: t.Union[int, str] = 0
 
                 # An ext parameter that limits the extension or the filename's
                 # type: a segment that does not meet it is not this route, so

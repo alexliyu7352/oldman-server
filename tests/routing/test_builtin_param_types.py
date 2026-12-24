@@ -4,7 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 from oldman_server.routing import BaseRouter
-from oldman_server.routing.exceptions import InvalidUsage, NotFound
+from oldman_server.routing.exceptions import InvalidUsage, NoMethod, NotFound
 
 
 @pytest.fixture
@@ -431,6 +431,25 @@ def test_each_ext_parameter_has_its_own_limits():
     for path in ("/a.png/b.jpg", "/n/a.md/7.jpg", "/n/7.txt/a.txt"):
         with pytest.raises(NotFound):
             router.get(path, "BASE")
+
+
+def test_an_ext_route_after_a_limited_one_of_two_methods():
+    # It took the variable for the method's route from the one before it,
+    # which had not set it: the request ended in an UnboundLocalError.
+    router = Router()
+    router.add("/<file:ext=js>", Mock(return_value="js"), methods=["GET"])
+    router.add("/<file:ext=js>", Mock(return_value="new js"), methods=["POST"])
+    router.add("/<file:ext>", Mock(return_value="any"), methods=["GET"])
+    router.finalize()
+
+    for path, method, expected in (
+        ("/a.js", "GET", "js"),
+        ("/a.js", "POST", "new js"),
+        ("/a.css", "GET", "any"),
+    ):
+        assert router.get(path, method)[1]() == expected
+    with pytest.raises(NoMethod):
+        router.get("/a.css", "POST")
 
 
 def test_ext_miss_names_the_path():
