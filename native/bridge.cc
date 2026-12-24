@@ -461,6 +461,9 @@ struct SanicTypes {
     PyObject* sent_types = nullptr;  // _SENT_CONTENT_TYPES: content type -> _sent_content_type()
     PyObject* sent_content_type = nullptr;  // _sent_content_type
     PyObject* json_dumps = nullptr;  // the default encoder
+    // Whose response middleware runs: the route's, or else the application's.
+    PyTypeObject *route = nullptr, *app = nullptr;
+    Py_ssize_t extra = 0, response_middleware = 0;
     struct {
         Py_ssize_t body, content_type, status, headers, stream, cookies;
     } h;  // a JSONResponse's too, but its body
@@ -490,15 +493,15 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
                      py::handle current, py::handle http_response,
                      py::handle json_response, py::handle stage_idle, py::handle sent_types,
                      py::handle sent_content_type, py::handle parse_url, py::handle json_dumps,
-                     py::handle not_found) {
+                     py::handle not_found, py::handle route, py::handle app) {
     if (!PyType_Check(request.ptr()) || !PyType_Check(exchange.ptr())
             || !PyContextVar_CheckExact(current.ptr()) || !PyType_Check(http_response.ptr())
             || !PyType_Check(json_response.ptr()) || !PyDict_CheckExact(sent_types.ptr())
             || !PyCallable_Check(sent_content_type.ptr()) || !PyCallable_Check(parse_url.ptr())
-            || !PyExceptionClass_Check(not_found.ptr()))
+            || !PyExceptionClass_Check(not_found.ptr()) || !PyType_Check(route.ptr()) || !PyType_Check(app.ptr()))
         throw py::type_error("set_sanic_types(Request, _BufferedExchange, unset, Stage.HANDLER, ContextVar, "
                              "HTTPResponse, JSONResponse, Stage.IDLE, dict, _sent_content_type, parse_url, "
-                             "json_dumps, NotFound)");
+                             "json_dumps, NotFound, Route, OldmanServer)");
     auto* r = reinterpret_cast<PyTypeObject*>(request.ptr());
     auto* x = reinterpret_cast<PyTypeObject*>(exchange.ptr());
     auto* h = reinterpret_cast<PyTypeObject*>(http_response.ptr());
@@ -545,6 +548,10 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.sent_content_type = keep(sent_content_type);
     sanic.parse_url = keep(parse_url);
     sanic.json_dumps = keep(json_dumps);
+    sanic.route = reinterpret_cast<PyTypeObject*>(keep(route));
+    sanic.app = reinterpret_cast<PyTypeObject*>(keep(app));
+    sanic.extra = slot_offset(sanic.route, "extra");
+    sanic.response_middleware = slot_offset(sanic.app, "response_middleware");
     probe::routes::requests = {sanic.request, sanic.r.target, sanic.r.method, sanic.r.app, sanic.r.route,
                                sanic.r.match_info, sanic.r.body, sanic.r.stream, keep(not_found), sanic.exchange,
                                {sanic.x.body, sanic.x.request_body, sanic.x.more_body, sanic.x.request_max_size}};
@@ -873,14 +880,36 @@ int settle(probe::BatchSlot* slot, PyObject* id, PyObject* shard, PyObject* stat
     return count(application.stats, application.finished);
 }
 
+// Whether response middleware may run for a request: (request.route and
+// request.route.extra.response_middleware) or app.response_middleware. Also when
+// it cannot be told here.
+bool has_response_middleware(PyObject* request) {
+    auto some = [](PyObject* middleware) {
+        const int truth = middleware ? PyObject_IsTrue(middleware) : -1;
+        if (truth < 0) PyErr_Clear();
+        return truth != 0;
+    };
+    static PyObject* const name = PyUnicode_InternFromString("response_middleware");
+    auto* app = slot(request, sanic.r.app);
+    auto* route = slot(request, sanic.r.route);
+    if (!route || !app || !PyObject_TypeCheck(app, sanic.app)) return true;
+    if (route != Py_None) {
+        auto* extra = PyObject_TypeCheck(route, sanic.route) ? slot(route, sanic.extra) : nullptr;
+        auto own = py::reinterpret_steal<py::object>(extra && name ? PyObject_GetAttr(extra, name) : nullptr);
+        if (some(own.ptr())) return true;
+    }
+    return some(slot(app, sanic.response_middleware));
+}
+
 // request.sanic_finish(request, exchange, response, engine=None): the flat path's
 // Request.respond(response) followed by send(end_stream=True), for the case
 // _BufferedExchange.complete takes at once (a plain response, its headers
 // never read, a bytes body within max_body, a status with a body): the
 // state both leave, and 1; with the Engine set_application_state named, the
 // request also settled there (its answer queued) and Request._current reset
-// with `token`, and 2. 0, with nothing changed, for anything else (the Python
-// path then runs, and raises where it raises).
+// with `token`, and 2. 0, with nothing changed, for anything else, and when
+// response middleware is to run (the Python path then runs, and raises where it
+// raises).
 PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
     if (nargs < 3 || nargs > 5) {
         PyErr_SetString(PyExc_TypeError, "sanic_finish(request, exchange, response, engine=None, token=None)");
@@ -903,6 +932,7 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
         return Py_NewRef(declined);
     const bool plain = Py_TYPE(response) == sanic.http_response;
     if (!plain && Py_TYPE(response) != sanic.json_response) return Py_NewRef(declined);
+    if (has_response_middleware(q)) return Py_NewRef(declined);
     PyObject* values[] = {slot(response, plain ? sanic.h.body : sanic.j.body), slot(response, sanic.h.status),
                           slot(response, sanic.h.content_type), slot(response, sanic.h.headers)};
     for (auto* value : values)

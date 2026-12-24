@@ -40,6 +40,7 @@ from oldman_server.signals import RESERVED_NAMESPACES
 from oldman_server.touchup.schemes.base import BaseScheme
 from oldman_server.touchup.schemes.ode import RemoveDispatch
 from oldman_server.routing.exceptions import NotFound as RoutingNotFound
+from oldman_server.routing.route import Route
 
 from . import _native
 from .cpus import confine, named, parse_cpus, process_group, usable
@@ -1131,13 +1132,12 @@ class NativeApplication:
                         await app.dispatch("http.handler.after", inline=True, context={"request": request})
 
                     if (self._finish_natively
-                            and not ((request.route and request.route.extra.response_middleware)
-                                     or app.response_middleware)
                             and (finished := native.sanic_finish(
                                 request, exchange, response, engine if self._settle_natively else None,
                                 token))):
                         # Request.respond(response), then send(end_stream=True) completing
-                        # the exchange at once, as below: for a plain response, natively;
+                        # the exchange at once, as below: for a plain response, natively,
+                        # when no response middleware runs;
                         # 2: and the request settled (nothing below changes its answer)
                         # with Request._current reset.
                         if finished == 2:
@@ -1176,7 +1176,7 @@ class NativeApplication:
                             # An exception from response middleware goes to
                             # app.handle_exception below (not handling an exception yet).
                             middleware = (request.route and request.route.extra.response_middleware
-                                          ) or app.response_middleware
+                                          ) or request.app.response_middleware
                             if middleware and not request._response_middleware_started:
                                 request._response_middleware_started = True
                                 # ---- OldmanServer._run_response_middleware ----
@@ -1689,6 +1689,6 @@ async def serve(app, config):
 # sanic_finish handle them.
 _native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER,
                         Request._current, HTTPResponse, JSONResponse, Stage.IDLE, _SENT_CONTENT_TYPES,
-                        _sent_content_type, parse_url, json_dumps, NotFound)
+                        _sent_content_type, parse_url, json_dumps, NotFound, Route, OldmanServer)
 # json(), text(), raw() and html() make their responses natively.
 _convenience.native_plain, _convenience.native_json = _native.plain_response, _native.json_response

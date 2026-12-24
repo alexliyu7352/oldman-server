@@ -15,6 +15,7 @@ from oldman_server.native.engine import ApplicationRequest, Engine
 from oldman_server.native.host import NativeApplication, _BufferedExchange, _sent_content_type
 from oldman_server.request import Request
 from oldman_server.request.types import _plain_target, _read_target
+from oldman_server.routing.route import Route
 
 _UNSET = object()
 
@@ -154,10 +155,13 @@ def test_sanic_prepare_leaves_a_refused_request_to_the_python_path():
         request.sanic_request()
 
 
+FINISHED_FOR = OldmanServer("finished_for", configure_logging=False)  # without middleware
+
+
 def made(response, max_body=1 << 20):
     """A prepared request and exchange (Python path), ready for sanic_finish."""
     request = native("GET", b"/finish")
-    made_request, exchange = python_prepare(request, object(), max_body, float("inf"))
+    made_request, exchange = python_prepare(request, FINISHED_FOR, max_body, float("inf"))
     return request, made_request, exchange, response
 
 
@@ -210,6 +214,7 @@ class TextResponse(HTTPResponse):
     "responded", "headers read", "cookie", "redirect", "no content", "not modified", "informational",
     "too large", "str body", "no content type", "subclass", "streaming", "other response",
     "stage", "result", "failure", "not a response", "other stream",
+    "application middleware", "route middleware", "route without middleware", "another application",
 ])
 def test_sanic_finish_changes_nothing_it_does_not_finish(case):
     response = {"headers read": headers_read, "redirect": lambda: redirect("/x"), "no content": empty,
@@ -238,6 +243,15 @@ def test_sanic_finish_changes_nothing_it_does_not_finish(case):
         exchange.failure = RuntimeError()
     elif case == "other stream":
         made_request.stream = None
+    elif case == "application middleware":
+        made_request.app = OldmanServer("finished_with_middleware", configure_logging=False)
+        made_request.app.on_response(lambda request, response: None)
+    elif case in ("route middleware", "route without middleware"):  # without: nobody has set its attribute
+        made_request.route = Route(FINISHED_FOR.router, "/finish", "finish", lambda request: None, ["GET"])
+        if case == "route middleware":
+            made_request.route.extra.response_middleware = [lambda request, response: None]
+    elif case == "another application":
+        made_request.app = object()
     before = state(made_request, exchange, response) if case != "not a response" else state(made_request, exchange)
     assert request.sanic_finish(made_request, exchange, response) == 0
     after = state(made_request, exchange, response) if case != "not a response" else state(made_request, exchange)

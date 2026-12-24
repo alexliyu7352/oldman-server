@@ -345,3 +345,29 @@ def test_what_becomes_of_a_body(case):
             "ignored": (200, b'["",["payload"]]'), "ignored since": (200, b'["",["payload"]]'),
             "another handler since": (200, b'["",["payload"]]'), "set already": (200, b'["set",["payload"]]'),
             "too large": (413, body)}.get(case, (200, received))
+
+
+@pytest.mark.parametrize("where", ["there", "here"])
+def test_the_response_middleware_is_that_of_the_request_s_application(where):
+    async def scenario(flat):
+        served, other = (OldmanServer(f"{name}_{where}_{flat}", configure_logging=False)
+                         for name in ("served", "other"))
+
+        @served.get("/")
+        async def handler(request):
+            request.app = other
+            return text("x")
+        served.state.native_loop = asyncio.get_running_loop()
+        await served._startup()
+        adapter = NativeApplication(served, 65536)
+        assert adapter._flat
+        adapter._flat = flat
+
+        async def mark(request, response):
+            response.headers["x-marked"] = "1"
+        (other if where == "there" else served).response_middleware.append(mark)  # (its routes have theirs already)
+        return await adapter(native("GET", b"/"))
+
+    flat, generic = uvloop.run(scenario(True)), uvloop.run(scenario(False))
+    assert flat == generic
+    assert (b"x-marked" in dict(flat[2])) == (where == "there")
