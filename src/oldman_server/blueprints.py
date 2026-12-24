@@ -27,6 +27,7 @@ from oldman_server.models.handler_types import (
     MiddlewareType,
     RouteHandler,
 )
+from oldman_server.types import HashableDict
 
 
 if TYPE_CHECKING:
@@ -552,13 +553,14 @@ class Blueprint(BaseApp):
             if any(future in r.futures for r in same_app):
                 continue
             applied.add(future)
-            future.condition.update({"__blueprint__": self.name})
             # Force exclusive to be False
             app._apply_signal(
                 FutureSignal(
                     future.handler,
                     future.event,
-                    future.condition,
+                    HashableDict(
+                        {**future.condition, "__blueprint__": self.name}
+                    ),
                     False,
                     future.priority,
                 )

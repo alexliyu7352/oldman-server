@@ -433,6 +433,28 @@ async def test_dispatch_signal_triggers_on_bp(app):
 
 
 @pytest.mark.asyncio
+async def test_a_blueprint_registered_twice_handles_a_signal_once(app):
+    # The signal was not found among those applied before, as its hash had
+    # changed since: with it applied, its condition names the blueprint.
+    # (Before Python 3.14; there a tuple keeps the hash it had.)
+    bp = Blueprint("bp")
+    called = []
+
+    @bp.signal("foo.bar.baz")
+    def bp_signal():
+        called.append("handler")
+
+    app.blueprint(bp, url_prefix="/one")
+    app.blueprint(bp, url_prefix="/two", name_prefix="two")
+    app.signal_router.finalize()
+
+    await app.dispatch("foo.bar.baz")
+    assert called == ["handler"]
+    await bp.dispatch("foo.bar.baz")
+    assert called == ["handler"] * 2
+
+
+@pytest.mark.asyncio
 async def test_dispatch_signal_triggers_on_bp_alone(app):
     bp = Blueprint("bp")
 
