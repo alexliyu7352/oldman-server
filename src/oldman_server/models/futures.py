@@ -31,6 +31,8 @@ class FutureRoute(NamedTuple):
     route_context: HashableDict
     # The route's CORS policy (oldman_server.cors): None inherits, False none.
     cors: Any = None
+    # Whether the native host may keep what it found for a path.
+    cache_match: bool = True
 
 
 class FutureListener(NamedTuple):

@@ -823,6 +823,8 @@ class NativeApplication:
         # Route tables may be reset and refinalized; their Host demand is read
         # per request. Router methods replaced after startup are not supported.
         self._standard_router = self._flat and app.router._native_routing_methods_standard
+        if self._standard_router and app.router.finalized:
+            build_routes(app)
         self._cached_routes = cached_routes(app)
         # A route with a CORS policy of its own: answers name it (_with_cors).
         global _cors_codes
@@ -1059,26 +1061,19 @@ class NativeApplication:
                             and await app._cors_table.preflight(app, request)):
                         raise _Answered
                     router = app.router
-                    # While its route table stands, and unless a route names a
-                    # Host, the router keeps the routes found for the last URLs
-                    # and, for a URL not among them, its routes in native form;
-                    # router.get() finds what those leave to it.
-                    routes = router._native_routes
-                    if (self._standard_router and routes is not None
-                            and request._headers is _NATIVE_UNSET):
-                        key = path, method = request._parsed_url.path, request.method
-                        found = routes.get(key)
-                        if found is None:
-                            table = router._native_table
-                            if table is None:
-                                table = router._native_table = native_routes(router)
-                            found = table.get(path, method)
-                            if found is None:
-                                found = router.get(request.path, method, None)
-                            if len(routes) >= 1024:
-                                routes.clear()
-                            routes[key] = found
-                        route, handler, kwargs = found
+                    # While its route table stands, its routes in native form
+                    # answer; router.get() then has the errors to raise.
+                    if self._standard_router and router.finalized:
+                        path, method = request._parsed_url.path, request.method
+                        table = router._native_table or build_routes(app)
+                        host = request._get_routing_host() if router._routing_requires_host else None
+                        found = table.get(path, method, host)
+                        if found is None and method == "HEAD" and app.config.HTTP_AUTO_HEAD:
+                            # Router._automatic: by the GET route, unless that is a WebSocket's.
+                            found = table.get(path, "GET", host)
+                            if found is not None and hasattr(found[1], "is_websocket"):
+                                found = None
+                        route, handler, kwargs = found or router.get(request.path, method, host)
                     else:
                         route, handler, kwargs = router.get(
                             request.path, request.method, request._get_routing_host())
@@ -1355,6 +1350,15 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
     backend = config.get("NATIVE_REACTOR_BACKEND")
     return Config(shard_cpus=group.shards, server=server, same_thread=group.same_thread,
                   **({} if backend is None else {"reactor_backend": str(backend)}))
+
+
+def build_routes(app):
+    """The application's route table in native form, for its host's requests."""
+    size = app.config.get("NATIVE_ROUTE_CACHE_SIZE")
+    if type(size) is not int or size < 0:
+        raise ValueError(f"NATIVE_ROUTE_CACHE_SIZE is a number of paths, 0 for none, not {size!r}")
+    app.router._native_table = table = native_routes(app.router, size)
+    return table
 
 
 # Reentrant: the garbage collector may close a start that was left halfway, and

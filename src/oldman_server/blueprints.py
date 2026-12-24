@@ -470,6 +470,7 @@ class Blueprint(BaseApp):
                 route_error_format,
                 future.route_context,
                 cors,
+                future.cache_match,
             )
 
             # Another registration with other options may have added the

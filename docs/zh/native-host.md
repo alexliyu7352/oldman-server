@@ -2,9 +2,35 @@
 
 # 原生主机
 
-原生主机在当前进程内服务明文 HTTP/1.1，监听 TCP 或 unix socket，包括 keep-alive、pipelining、chunked 请求体、流式请求与流式响应、背压、100-continue 和 WebSocket。网络 IO、HTTP 解析与写出由原生 shard 承担，路由、中间件、异常处理、生命周期和业务代码仍在 Python 中执行。
+原生主机在当前进程内服务明文 HTTP/1.1，监听 TCP 或 unix socket，包括 keep-alive、pipelining、chunked 请求体、流式请求与流式响应、背压、100-continue 和 WebSocket。网络 IO、HTTP 解析与写出由原生 shard 承担，请求的路由在 C++ 里查找，中间件、异常处理、生命周期和业务代码仍在 Python 中执行。
 
 `app.run()`、`app.create_server()`、测试客户端 `app.test_client`（`oldman_server.testing`）都会走原生主机，默认运行的 `main_process_*` 监听器照常触发。要用 asyncio 服务器，见[安装](installation.md#选择服务器)。
+
+## 路由
+
+原生主机启动时，用应用的路由建一张表，在 C++ 里查找每个请求的路由（`native/routes.hh`）：固定路径、所有内置类型的参数、带扩展名的文件名、一条路由里的多个 `<name:path>`、正则表达式、限定 host 的路由、`strict_slashes`、`unquote` 和自动 HEAD。找到的路由与参数和 Python 路由器（`Router.get`，asyncio 服务器使用它）相同。
+
+正则表达式的结构由 Python 自己的 `re` 解析器读出，每个部分接受哪些字符也由 `re` 回答，所以含义与 Python 相同。以下情况交给 Python：
+
+| 情况 | 由谁处理 |
+|---|---|
+| 没有路由（404）、方法不符（405）和自动 `OPTIONS` | Python 路由器，由它抛出错误 |
+| 含 `\b`、`\B`、后行断言、反向引用，或某个分组可能不存在的正则 | Python 的 `re`，从 C++ 调用；路径超过 256 个字符时由 Python 路由器处理 |
+| 匹配某条路径需要太多步骤的正则 | Python 路由器 |
+| 应用注册的参数类型（`app.router.register_pattern()`） | 它的函数，从 C++ 调用 |
+| 超过 32 段的路由 | 该应用的所有路由都由 Python 路由器查找 |
+
+注册类型的函数可能很贵，例如查询数据库。因此对使用这种类型的路由，原生主机保留最近 4,096 条不同路径找到的路由与参数（`NATIVE_ROUTE_CACHE_SIZE`；路径最长 1,024 个字符），再次请求其中一条时不再调用这个函数。函数的结果会变化时，可以为这条路由关掉：
+
+```python
+@app.get("/articles/<article:published>", cache_match=False)
+async def show(request, article):
+    ...
+```
+
+登记路由的各种方式都有 `cache_match` 选项：装饰器、`add_route()` 和蓝图。其他路由从不保留，因为重新查找一次的成本与查缓存相近。
+
+不能走快速路径的应用（启动时日志会说明原因），例如使用自定义路由器或请求类的，由 Python 路由器查找。
 
 ## 文件响应
 

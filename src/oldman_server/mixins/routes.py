@@ -56,6 +56,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteWrapper:
         """Decorate a function to be registered as a route.
@@ -84,6 +85,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             ctx_kwargs (Any): Keyword arguments that begin with a `ctx_*`
                 prefix will be appended to the route context (`route.ctx`).
 
@@ -190,6 +196,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 error_format,
                 route_context,
                 cors,
+                cache_match,
             )
             overwrite = getattr(self, "_allow_route_overwrite", False)
             if overwrite:
@@ -240,6 +247,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         error_format: str | None = None,
         cors: Any = None,
         unquote: bool = False,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """A helper method to register class-based view or functions as a handler to the application url routes.
@@ -259,6 +267,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
             unquote (bool): Boolean specifying if the handler requires unquoting.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             ctx_kwargs (Any): Keyword arguments that begin with a `ctx_*` prefix will be appended to the route context (``route.ctx``). See below for examples.
 
         Returns:
@@ -322,6 +335,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             error_format=error_format,
             cors=cors,
             unquote=unquote,
+            cache_match=cache_match,
             **ctx_kwargs,
         )(handler)
         return handler
@@ -338,6 +352,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """Decorate a function handler to create a route definition using the **GET** HTTP method.
@@ -361,6 +376,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_* prefix` will be appended to the route
                 context (`route.ctx`).
@@ -381,6 +401,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 version_prefix=version_prefix,
                 error_format=error_format,
                 cors=cors,
+                cache_match=cache_match,
                 **ctx_kwargs,
             ),
         )
@@ -396,6 +417,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """Decorate a function handler to create a route definition using the **POST** HTTP method.
@@ -417,6 +439,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -437,6 +464,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 version_prefix=version_prefix,
                 error_format=error_format,
                 cors=cors,
+                cache_match=cache_match,
                 **ctx_kwargs,
             ),
         )
@@ -452,6 +480,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """Decorate a function handler to create a route definition using the **PUT** HTTP method.
@@ -473,6 +502,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -493,6 +527,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 version_prefix=version_prefix,
                 error_format=error_format,
                 cors=cors,
+                cache_match=cache_match,
                 **ctx_kwargs,
             ),
         )
@@ -508,6 +543,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """Decorate a function handler to create a route definition using the **HEAD** HTTP method.
@@ -531,6 +567,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -551,6 +592,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 version_prefix=version_prefix,
                 error_format=error_format,
                 cors=cors,
+                cache_match=cache_match,
                 **ctx_kwargs,
             ),
         )
@@ -566,6 +608,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """Decorate a function handler to create a route definition using the **OPTIONS** HTTP method.
@@ -589,6 +632,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -609,6 +657,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 version_prefix=version_prefix,
                 error_format=error_format,
                 cors=cors,
+                cache_match=cache_match,
                 **ctx_kwargs,
             ),
         )
@@ -624,6 +673,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """Decorate a function handler to create a route definition using the **PATCH** HTTP method.
@@ -645,6 +695,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a
                 `ctx_*` prefix will be appended to the route
                 context (`route.ctx`).
@@ -665,6 +720,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 version_prefix=version_prefix,
                 error_format=error_format,
                 cors=cors,
+                cache_match=cache_match,
                 **ctx_kwargs,
             ),
         )
@@ -680,6 +736,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         version_prefix: str = "/v",
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ) -> RouteHandler:
         """Decorate a function handler to create a route definition using the **DELETE** HTTP method.
@@ -701,6 +758,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             cors (Optional[Union[bool, CORS]]): The route's CORS policy
                 (oldman_server.cors): None takes the blueprint's or the
                 application's, False none. Defaults to `None`.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with a `ctx_*`
                 prefix will be appended to the route context (`route.ctx`).
 
@@ -720,6 +782,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 version_prefix=version_prefix,
                 error_format=error_format,
                 cors=cors,
+                cache_match=cache_match,
                 **ctx_kwargs,
             ),
         )
@@ -735,6 +798,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         apply: bool = True,
         version_prefix: str = "/v",
         error_format: str | None = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ):
         """Decorate a function to be registered as a websocket route.
@@ -755,6 +819,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             version_prefix (str): URL path that should be before the version
                 value. Defaults to `"/v"`.
             error_format (Optional[str]): Custom error format string.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments that begin with
                 a `ctx_* prefix` will be appended to the route
                 context (`route.ctx`).
@@ -774,6 +843,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             websocket=True,
             version_prefix=version_prefix,
             error_format=error_format,
+            cache_match=cache_match,
             **ctx_kwargs,
         )
 
@@ -788,6 +858,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         name: str | None = None,
         version_prefix: str = "/v",
         error_format: str | None = None,
+        cache_match: bool = True,
         **ctx_kwargs: Any,
     ):
         """A helper method to register a function as a websocket route.
@@ -806,6 +877,11 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             version_prefix (str): URL path before the version value.
                 Defaults to `"/v"`.
             error_format (Optional[str]): Format for error handling.
+            cache_match (bool): Whether the native host may keep the route and
+                the arguments it found for a path (NATIVE_ROUTE_CACHE_SIZE).
+                It keeps them only where finding them runs Python code, as a
+                parameter type of the application's own does: False runs that
+                code for every request. Defaults to `True`.
             **ctx_kwargs (Any): Keyword arguments beginning with `ctx_*`
                 prefix will be appended to the route context (`route.ctx`).
 
@@ -821,6 +897,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
             name=name,
             version_prefix=version_prefix,
             error_format=error_format,
+            cache_match=cache_match,
             **ctx_kwargs,
         )(handler)
 

@@ -414,22 +414,19 @@ def test_hostless_routing_before_header_effects_keep_the_original_path(change, t
                 request.headers = Header({"host": "changed.example"})
             else:
                 request.headers = None
-        @app.exception(AttributeError)
-        async def invalid_header(request, error): return text("invalid", status=418)
         @app.get("/")
         async def handler(request):
-            return text(request.headers["host"])
+            return text("none" if request.headers is None else request.headers["host"])
         await app._startup()
         source = ObservedRequest()
         result = await NativeApplication(app, 65536)(source)
-        assert result[:2] == ((418, b"invalid") if change == "invalid" else
-                             (200, b"original.example" if change == "read" else b"changed.example"))
+        assert result[:2] == (200, {"read": b"original.example", "invalid": b"none"}.get(change, b"changed.example"))
         assert seen == (["original.example"] if change == "read" else [])
         assert source.reads["header_bytes"] == 0
         # A change builds the whole Header; reads look the header up: the
-        # signal's, routing's (headers were read before it) and the handler's.
+        # signal's and the handler's. No route asks for a host, so routing has none.
         assert source.reads["sanic_headers"] == (1 if change == "modify" else 0)
-        assert source.reads["sanic_header"] == (3 if change == "read" else 0)
+        assert source.reads["sanic_header"] == (2 if change == "read" else 0)
     uvloop.run(scenario())
 
 

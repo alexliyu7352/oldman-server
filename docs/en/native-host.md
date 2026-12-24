@@ -2,9 +2,35 @@ English | [简体中文](../zh/native-host.md)
 
 # Native host
 
-The native host serves plain HTTP/1.1 inside the current process, listening on TCP or a unix socket, including keep-alive, pipelining, chunked request bodies, streaming requests and streaming responses, backpressure, 100-continue and WebSocket. Native shards do the network IO and the HTTP parsing and writing; routing, middleware, exception handling, the lifecycle and application code still run in Python.
+The native host serves plain HTTP/1.1 inside the current process, listening on TCP or a unix socket, including keep-alive, pipelining, chunked request bodies, streaming requests and streaming responses, backpressure, 100-continue and WebSocket. Native shards do the network IO and the HTTP parsing and writing, and a request's route is found in C++; middleware, exception handling, the lifecycle and application code still run in Python.
 
 `app.run()`, `app.create_server()` and the test client `app.test_client` (`oldman_server.testing`) all go through the native host, and the default run's `main_process_*` listeners fire as usual. To use the asyncio server, see [Installation](installation.md#choosing-the-server).
+
+## Routing
+
+The host finds a request's route in C++ (`native/routes.hh`), from a table made of the application's routes when it starts: fixed paths, parameters of every built-in type, file names with an extension, several `<name:path>` in one route, regular expressions, routes for a host, `strict_slashes`, `unquote` and the automatic HEAD. The route and the arguments are the ones the Python router finds (`Router.get`), which the asyncio server uses.
+
+For a regular expression, the structure is read by Python's own `re` parser and `re` is asked which characters each part of it takes, so it means the same as in Python. Some work is left to Python:
+
+| Case | Who does it |
+|---|---|
+| No route (404), another method (405) and the automatic `OPTIONS` | The Python router, which raises the error |
+| An expression with `\b`, `\B`, a lookbehind, a back-reference, or a group that may be missing | Python's `re`, called from C++; the Python router for a path of more than 256 characters |
+| An expression that takes too many steps on a path | The Python router |
+| A parameter type the application registers (`app.router.register_pattern()`) | Its function, called from C++ |
+| A route of more than 32 segments | The Python router, for all routes of the application |
+
+The function of a registered type may be expensive, a database query for example. The host therefore keeps the route and the arguments it found for the last 4,096 different paths of such routes (`NATIVE_ROUTE_CACHE_SIZE`; paths of up to 1,024 characters), and does not call the function when one of them is requested again. For a function whose result changes, turn that off for the route:
+
+```python
+@app.get("/articles/<article:published>", cache_match=False)
+async def show(request, article):
+    ...
+```
+
+`cache_match` is an option of every way to add a route: the decorators, `add_route()` and blueprints. Other routes are never kept: finding them again costs about as much as looking them up in a cache.
+
+Applications that the fast path does not serve (the log says why when the server starts), such as those with a router or request class of their own, use the Python router.
 
 ## File responses
 

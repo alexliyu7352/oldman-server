@@ -29,12 +29,8 @@ class Router(BaseRouter):
     ALLOWED_METHODS = HTTP_METHODS
     # Unfinalized and reset routers must read the actual Host conservatively.
     _routing_requires_host = True
-    # The native host's cache of what (raw path, method) leads to, as get(path,
-    # method, None) gives it, while the finalized route table stands and needs
-    # no Host; None otherwise. A new one with each finalize, none after a reset.
-    _native_routes = None
-    # The table in the form the native host matches itself (native.routes),
-    # made with the first request, for what the cache does not hold.
+    # The finalized route table in the form that the native host matches itself
+    # (native.routes), made when that starts; none after a reset.
     _native_table = None
 
     def _get(
@@ -190,6 +186,7 @@ class Router(BaseRouter):
         overwrite: bool = False,
         error_format: str | None = None,
         cors: Any = None,
+        cache_match: bool = True,
     ) -> Route | list[Route]:
         """Add a handler to the router
 
@@ -254,6 +251,7 @@ class Router(BaseRouter):
             route.extra.error_format = error_format
             # Its CORS policy option (oldman_server.cors resolves it at finalize).
             route.extra.cors = cors
+            route.extra.cache_match = cache_match
 
             if error_format:
                 check_error_format(route.extra.error_format)
@@ -356,7 +354,6 @@ class Router(BaseRouter):
                 )
 
         self._routing_requires_host = any(route.requirements for route in self.routes)
-        self._native_routes = None if self._routing_requires_host else {}
         self._native_table = None
         # What they found before (the caches are the class's: every router's).
         Router._standard_get.cache_clear()
@@ -364,7 +361,7 @@ class Router(BaseRouter):
 
     def reset(self) -> None:
         self._routing_requires_host = True
-        self._native_routes = self._native_table = None
+        self._native_table = None
         super().reset()
 
     def _normalize(self, uri: str, handler: RouteHandler) -> str:

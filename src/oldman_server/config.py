@@ -60,6 +60,9 @@ DEFAULT_CONFIG = {
     "NATIVE_MAX_REQUESTS": None,  # no limit on the requests in flight
     "NATIVE_MAX_RESPONSE_SIZE": 128 * 1024 * 1024,
     "NATIVE_REACTOR_BACKEND": "epoll",
+    # For how many paths the route found is kept, where that has a parameter
+    # type of the application's own (oldman_server.native.routes); 0: none.
+    "NATIVE_ROUTE_CACHE_SIZE": 4096,
     "NATIVE_SAME_THREAD": None,  # chosen by the cores per worker (oldman_server.native.cpus)
     "NATIVE_SERVER": None,
     "NATIVE_SHARD_CPUS": None,
@@ -207,6 +210,7 @@ class Config(dict, metaclass=DescriptorMeta):
     NATIVE_MAX_REQUESTS: int | None
     NATIVE_MAX_RESPONSE_SIZE: int
     NATIVE_REACTOR_BACKEND: str
+    NATIVE_ROUTE_CACHE_SIZE: int
     NATIVE_SAME_THREAD: bool | None
     NATIVE_SERVER: bool | None
     NATIVE_SHARD_CPUS: str | int | Sequence[int] | None

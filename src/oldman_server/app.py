@@ -80,7 +80,6 @@ from oldman_server.models.futures import (
 from oldman_server.models.handler_types import ListenerType, MiddlewareType
 from oldman_server.models.handler_types import AppVar
 from oldman_server.request import Request
-from oldman_server.request.types import _NATIVE_UNSET
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, ResponseStream
 from oldman_server.router import Router
 from oldman_server.server.websockets.impl import ConnectionClosed, ConnectionClosedOK
@@ -1439,11 +1438,10 @@ class OldmanServer(
             route, handler, kwargs = self.router.get(
                 request.path,
                 request.method,
+                # Only routes of a host ask for it.
                 None
                 if (
                     type(request) is Request
-                    and request._native_request is not None
-                    and request._headers is _NATIVE_UNSET
                     and getattr(self.router, "_native_routing_host_optional", False)
                 )
                 else request._get_routing_host(),
