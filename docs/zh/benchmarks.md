@@ -6,23 +6,24 @@ oldman-server 与原版 Sanic 25.12.1 在同一台机器、同样 CPU 下的完�
 
 ## 一览
 
-全部为 2026-12-22 所测，本项目为 0.1.1（`0fffb4e`），原生扩展的构建方式与发布的 wheel 相同。标 * 的格子压测客户端已接近用满它的 3 个核，本项目的 RPS 可能只是下限。
+全部为 2026-12-24 所测，本项目为 0.1.3，原生扩展的构建方式与发布的 wheel 相同：单进程与 4 个 worker 的 epoll 各行和静态文件测的是 `630c89c`，其余测的是 `b84cd34`，两者只在提供文件的方式上不同。压测客户端可以用服务端以外的所有核；0.1.1 及以前只有 3 个核，最快的几个服务因此受限，所以绝对 RPS 不能与本页以前的版本比较。
 
 | 场景 | 本项目 RPS | 原版 Sanic RPS | 倍数 |
 |---|---:|---:|---:|
-| 单进程（3 核），小 JSON | 161,664 | 76,120 | 2.12 |
-| 单进程（3 核），回显 1 KiB 请求体 | 135,405 | 66,306 | 2.04 |
-| 单进程（3 核），handler 等 1 ms 计时器 | 119,545 | 84,570 | 1.42 |
-| 4 个 worker（4 核），小 JSON | 312,597* | 100,142 | 3.13 |
-| 4 个 worker（4 核），回显 1 KiB 请求体 | 275,074 | 85,826 | 3.21 |
-| 4 个 worker（4 核），handler 等 1 ms 计时器 | 194,409 | 104,714 | 1.86 |
-| wrk，空文本路由，256 连接 | 314,201* | 131,868 | 2.38 |
-| wrk，handler 自己花 25 µs CPU | 110,441 | 71,128 | 1.55 |
-| wrk，每个请求一条新连接，256 并发 | 53,757* | 24,565 | 2.19 |
-| wrk，静态文件 4 KiB | 26,285 | 12,029 | 2.19 |
-| wrk，静态文件 256 KiB | 9,916 | 7,286 | 1.36 |
+| 单进程（3 核），小 JSON | 167,556 | 74,685 | 2.25 |
+| 单进程（3 核），回显 1 KiB 请求体 | 134,048 | 63,738 | 2.10 |
+| 单进程（3 核），handler 等 1 ms 计时器 | 120,801 | 78,925 | 1.53 |
+| 4 个 worker（4 核），小 JSON | 310,738 | 96,651 | 3.20 |
+| 4 个 worker（4 核），回显 1 KiB 请求体 | 271,277 | 83,002 | 3.27 |
+| 4 个 worker（4 核），handler 等 1 ms 计时器 | 197,798 | 98,590 | 2.00 |
+| wrk，空文本路由，256 连接 | 391,857 | 130,777 | 3.00 |
+| wrk，每个请求的网址都不同（`/user/<编号>`），服务端 2 个 CPU | 186,838 | 56,352 | 3.32 |
+| wrk，handler 自己花 25 µs CPU | 111,509 | 71,182 | 1.57 |
+| wrk，每个请求一条新连接，256 并发 | 56,871 | 19,686 | 2.89 |
+| wrk，静态文件 4 KiB | 32,415 | 11,766 | 2.75 |
+| wrk，静态文件 256 KiB | 10,787 | 6,819 | 1.58 |
 
-每请求的服务端 CPU 都低于原版（原版的 0.31–0.72 倍）。
+每请求的服务端 CPU 都低于原版（原版的 0.31–0.64 倍）。每个请求一条新连接时两边都没有用满服务端的核，那一行的倍数还受客户端影响；按每请求 CPU 计算，本项目是原版的一半。
 
 2026-10-26 的 `9b600a7`–`6fcf554`：shard 上每请求更少的内存分配，快速路径的几处精简，原生主机交给 Python 的请求对象从 pybind11 类改为普通的 C 扩展类型；直接挂在原生主机上的普通函数不再经过 Task，同线程模式下由 shard 在连接循环里直接调用并写回（框架的 handler 仍各在一个 Task 里运行）。与 2026-10-25 相比回显提高最多（1.42 → 1.57 倍）。
 
@@ -36,17 +37,19 @@ oldman-server 与原版 Sanic 25.12.1 在同一台机器、同样 CPU 下的完�
 
 `f8a9c38`–`0fffb4e`，直到 0.1.1 发布：同线程模式下，同时到达的请求一起解析，handler 依次执行，响应一起写出；一个请求的请求头各字段放在同一块内存里；CPU 按物理核分配（见 [CPU 分配](native-host.md#cpu-分配)）；发布的 wheel 按训练运行的剖析数据编译。4 个 worker 的三项从 2.49 / 2.59 / 1.78 提高到 3.13 / 3.21 / 1.86 倍；单进程的请求要在线程之间交接，提高不多（2.12 / 2.04 / 1.42）。服务端 2 个 CPU 满载时，经过框架的请求从 13.6 降到 10.4 µs，裸函数从 9.1 降到 8.5 µs。
 
+`0fffb4e`–`630c89c`，0.1.2 与 0.1.3 两次发布：所有普通请求的路由都在 C++ 里查找，不论参数是什么类型（包括正则表达式），没有对应路由时也由 C++ 判定。路由、参数与已经到齐的请求体在一次原生调用里交给请求；普通响应由原生代码建立；请求体只复制一次（原先两次），所用的内存会重复使用。静态文件的路径只解析一次（原先两次），大小与修改时间在解析时一并取得，不再另派文件线程去读。与 0.1.1 并排比较（两个版本的构建在同样的 CPU 上每 0.2 秒轮流受压），同线程 worker 的每请求 CPU：每个请求的网址都不同时少 31%，小 JSON 少 8%，回显少 5%，等计时器少 8%。有 shard 线程时，Python 线程在前三项上分别少用 24%、8%、5%。静态文件的每请求 CPU，4 KiB 少 21%，256 KiB 少 15%。
+
 ## 环境
 
 - 机器：AMD Ryzen 7 3800X（8 核 16 线程），32 GB 内存，Ubuntu 20.04.6，Linux 5.15。
 - CPython 3.14.7（普通 GIL 构建），两边都运行在 uvloop 0.22.1 上（对照驱动逐个窗口检查）。换用目前最新的 uvloop 0.24.0，本项目一样快：同线程模式与有 shard 线程时，直接回答、挂起一次、等 1 ms 计时器的 handler，相差都在 2% 以内。
-- 本项目 0.1.1，原生主机用默认的 epoll，另测了 io_uring。原版 Sanic 25.12.1（`upstream/sanic.json` 的归档，对照前逐个文件核对）。
+- 本项目 0.1.3，原生主机用默认的 epoll，另测了 io_uring。原版 Sanic 25.12.1（`upstream/sanic.json` 的归档，对照前逐个文件核对）。
 - `json()` 用各自的默认：本项目 orjson 3.13.0，原版 ujson 6.0.0。
-- 服务端、客户端、驱动各自绑定不同的物理核。测量时机器空闲：配对对照的每个窗口里，服务端核上其他进程的占用都是 0，wrk 各组最多 0.18 核。
+- 服务端与客户端各自绑定不同的物理核；驱动在客户端运行时空闲，与客户端共用一个核。测量时机器空闲：配对对照中，服务端核上其他进程的占用在单进程时为 0，4 个 worker 时最多 0.21 核；wrk 各组最多 0.16 核。
 
 ## 方法
 
-**配对对照**（`probes/sanic_comparison/run.py --python-only`）：
+**配对对照**（`probes/sanic_comparison/run.py --python-only --wide-client`）：
 
 - 客户端是本仓库的 `build/http_load`（基于 Asio）：持久连接、闭环，逐个校验每个响应（状态、正文、进程号）。
 - 每种业务先跑 2 个 A/A 窗，再让本项目与原版交替跑 4 对；每窗 2 秒预热、5 秒测量。倍数是 4 对吞吐比的几何平均。
@@ -54,14 +57,14 @@ oldman-server 与原版 Sanic 25.12.1 在同一台机器、同样 CPU 下的完�
   - 小 JSON：返回 `{"message":"Hello, World!"}`。
   - 回显：POST 1 KiB 请求体，响应带回它。
   - 等计时器：handler `await asyncio.sleep(0.001)` 后返回小 JSON，代表等数据库或其他服务的 I/O 型业务，不含客户端库自身的开销（那部分对任何框架都一样）。
-- 单进程：服务端 3 核。本项目 1 个进程（1 个 Python 线程 + 2 个 shard 线程），原版 3 个 worker。客户端 3 核，128 条连接（等计时器 512 条）。
-- 多 worker：服务端 4 核。本项目 4 个 worker（与核数相同，所以都是同线程模式），原版 4 个 worker。客户端 3 核，256 条连接（等计时器 1024 条）。
+- 单进程：服务端 3 核。本项目 1 个进程（1 个 Python 线程 + 2 个 shard 线程），原版 3 个 worker。客户端用另外 5 核，128 条连接（等计时器 512 条）。
+- 多 worker：服务端 4 核。本项目 4 个 worker（与核数相同，所以都是同线程模式），原版 4 个 worker。客户端用另外 4 核，256 条连接（等计时器 1024 条）。
 - 每请求 CPU：服务端进程树用掉的 CPU 时间除以请求数。延迟：客户端记录的每个请求的 p50 / p99；闭环测量下主要是排队（连接数 ÷ 吞吐）。
 
 **wrk 参照**（`probes/wrk_comparison/run.py`）：
 
 - 路由与 [web-frameworks-benchmark](https://web-frameworks-benchmark.netlify.app/) 相同（`/` 空文本），另加 handler 自己花 25 µs CPU 的 `/work` 和 `app.static` 的两个文件。
-- 服务端 4 核，wrk 在另外 3 核。wrk 不校验内容，只统计非 2xx（全部为 0）。
+- 服务端 4 核，wrk 在另外 4 核。wrk 不校验内容，只统计非 2xx（全部为 0）。
 - 每格 2 轮、交替顺序，每轮 3 秒预热、10 秒测量，取平均。
 - 服务：
   - 本项目 4 个 worker（与核数相同，所以都是同线程模式）；
@@ -71,58 +74,58 @@ oldman-server 与原版 Sanic 25.12.1 在同一台机器、同样 CPU 下的完�
 
 ## 配对对照
 
-2026-12-22，本项目 0.1.1。
+2026-12-24，本项目 0.1.3。
 
 ### 单进程（3 核）
 
 | 业务 | 后端 | 本项目 RPS | 原版 RPS | 倍数（4 对最低–最高） | 每请求 CPU µs（本项目 / 原版） | p50 ms（本项目 / 原版） | p99 ms（本项目 / 原版） |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 小 JSON | epoll | 161,664 | 76,120 | 2.12（2.10–2.14） | 15.6 / 39.4 | 0.79 / 1.50 | 0.94 / 3.24 |
-| 回显 | epoll | 135,405 | 66,306 | 2.04（2.04–2.05） | 18.1 / 45.2 | 0.94 / 1.73 | 1.12 / 4.02 |
-| 等计时器 | epoll | 119,545 | 84,570 | 1.42（1.40–1.43） | 20.8 / 35.4 | 4.27 / 6.20 | 5.12 / 8.17 |
-| 小 JSON | io_uring | 155,022 | 77,456 | 2.00（1.98–2.03） | 15.7 / 38.7 | 0.80 / 1.51 | 1.11 / 3.15 |
-| 回显 | io_uring | 131,706 | 66,144 | 2.00（1.97–2.02） | 18.6 / 45.3 | 0.95 / 1.79 | 1.31 / 3.78 |
-| 等计时器 | io_uring | 120,902 | 84,352 | 1.43（1.42–1.45） | 20.6 / 35.5 | 4.21 / 5.87 | 5.20 / 9.48 |
+| 小 JSON | epoll | 167,556 | 74,685 | 2.25（2.23–2.28） | 15.9 / 40.2 | 0.76 / 1.66 | 0.92 / 3.58 |
+| 回显 | epoll | 134,048 | 63,738 | 2.10（2.09–2.12） | 18.6 / 47.0 | 0.94 / 1.84 | 1.35 / 4.21 |
+| 等计时器 | epoll | 120,801 | 78,925 | 1.53（1.51–1.56） | 20.8 / 38.0 | 4.21 / 6.33 | 5.43 / 9.98 |
+| 小 JSON | io_uring | 156,547 | 75,806 | 2.06（2.04–2.08） | 15.7 / 39.5 | 0.78 / 1.61 | 1.12 / 3.45 |
+| 回显 | io_uring | 134,018 | 65,008 | 2.06（2.04–2.09） | 18.5 / 46.1 | 0.94 / 1.81 | 1.33 / 4.16 |
+| 等计时器 | io_uring | 123,912 | 83,046 | 1.49（1.48–1.51） | 20.2 / 36.1 | 4.07 / 5.99 | 5.39 / 9.66 |
 
-每一对的吞吐都领先原版。等计时器的 p99 在每一对都低于原版（两种后端合计，本项目为 5.1–5.2 ms，原版 8.0–9.5 ms）。`16fd826` 时这一格在各对之间起伏大，epoll 时还高于原版（8.97 对 8.32 ms，本项目四次为 7.9–11.0 ms），原因是 Python 的垃圾回收：512 个在途请求的对象在每次年轻代回收时都还活着，默认门槛（2000）下约每 7 ms 回收一次并把它们升代，于是约每 0.75 秒触发一次完整回收，每次 7–8 ms、什么都收不回，期间所有在途请求一起等。现在原生主机开始服务时把第一代门槛调高到 10000（`NATIVE_GC_THRESHOLD`，见[配置](configuration.md#原生主机的设置)），完整回收不再出现，主线程每请求的时间也少了约 8%。单进程的吞吐由 Python 主线程决定（它总是接近满一核），约为 1e6 ÷ 主线程每请求的 µs。
+每一对的吞吐都领先原版。等计时器的 p99 在每一对都低于原版（两种后端合计，本项目为 5.1–5.9 ms，原版 9.4–10.4 ms）。`16fd826` 时这一格在各对之间起伏大，epoll 时还高于原版（8.97 对 8.32 ms，本项目四次为 7.9–11.0 ms），原因是 Python 的垃圾回收：512 个在途请求的对象在每次年轻代回收时都还活着，默认门槛（2000）下约每 7 ms 回收一次并把它们升代，于是约每 0.75 秒触发一次完整回收，每次 7–8 ms、什么都收不回，期间所有在途请求一起等。现在原生主机开始服务时把第一代门槛调高到 10000（`NATIVE_GC_THRESHOLD`，见[配置](configuration.md#原生主机的设置)），完整回收不再出现，主线程每请求的时间也少了约 8%。单进程的吞吐由 Python 主线程决定（它总是接近满一核），约为 1e6 ÷ 主线程每请求的 µs。
 
 ### 多 worker（4 核）
 
 | 业务 | 后端 | 本项目 RPS | 原版 RPS | 倍数（4 对最低–最高） | 每请求 CPU µs（本项目 / 原版） | p50 ms（本项目 / 原版） | p99 ms（本项目 / 原版） |
 |---|---|---:|---:|---:|---:|---:|---:|
-| 小 JSON | epoll | 312,597 | 100,142 | 3.13（3.10–3.16） | 12.8 / 39.9 | 0.82 / 2.37 | 0.93 / 5.05 |
-| 回显 | epoll | 275,074 | 85,826 | 3.21（3.20–3.21） | 14.5 / 46.5 | 0.93 / 2.74 | 1.07 / 6.13 |
-| 等计时器 | epoll | 194,409 | 104,714 | 1.86（1.84–1.88） | 20.5 / 38.2 | 5.23 / 10.77 | 6.61 / 12.69 |
-| 小 JSON | io_uring | 279,559 | 98,622 | 2.83（2.80–2.86） | 14.3 / 40.5 | 0.90 / 2.40 | 1.11 / 5.20 |
-| 回显 | io_uring | 248,708 | 86,124 | 2.87（2.81–2.90） | 16.1 / 46.4 | 1.00 / 2.79 | 1.25 / 5.70 |
-| 等计时器 | io_uring | 187,312 | 104,510 | 1.79（1.76–1.81） | 21.3 / 38.2 | 5.35 / 10.72 | 6.98 / 12.61 |
+| 小 JSON | epoll | 310,738 | 96,651 | 3.20（3.13–3.32） | 12.9 / 41.4 | 0.81 / 2.55 | 1.12 / 5.22 |
+| 回显 | epoll | 271,277 | 83,002 | 3.27（3.22–3.35） | 14.7 / 48.1 | 0.93 / 2.96 | 1.26 / 6.02 |
+| 等计时器 | epoll | 197,798 | 98,590 | 2.00（1.97–2.03） | 20.2 / 40.5 | 5.10 / 10.21 | 6.83 / 15.70 |
+| 小 JSON | io_uring | 304,874 | 99,607 | 3.06（3.04–3.07） | 13.1 / 40.1 | 0.83 / 2.49 | 1.00 / 5.03 |
+| 回显 | io_uring | 268,096 | 84,886 | 3.16（3.13–3.19） | 14.9 / 47.1 | 0.95 / 2.94 | 1.20 / 5.96 |
+| 等计时器 | io_uring | 199,237 | 104,842 | 1.90（1.88–1.91） | 20.0 / 38.1 | 5.11 / 9.63 | 5.74 / 14.90 |
 
-每一对都领先原版。两边都跑满服务端的 4 个核。测本项目时客户端用掉它 3 个核中的 2.2–3.0 核；epoll 的小 JSON 已接近客户端上限（2.95 核），这一格的倍数可能略低于实际。Linux 5.15 上，4 个 worker 时 epoll 领先（小 JSON 约 12%，回显 11%，等计时器 4%），单进程的小 JSON 也领先 4%，其余两项相差在 3% 以内。默认仍是 epoll。
+每一对都领先原版。两边都跑满服务端的 4 个核。测本项目时客户端用掉它 8 个 CPU 中的 3.5–5.1 个。两种后端接连测量时（`b84cd34`，Linux 5.15），4 个 worker 时 epoll 领先（小 JSON 约 4%，回显 5%，等计时器 2%），单进程的小 JSON 也领先 8%，其余两项相差在 1% 以内。默认仍是 epoll。
 
 ## wrk 参照
 
-2026-12-22，本项目 0.1.1。标 * 的格子 wrk 已接近用满它的 3 个核（2.9 核以上），结果受它限制，RPS 只是下限。下文[与其他 Python 框架](#与其他-python-框架wrk)另有服务端 2 个 CPU 的一组，那里 wrk 不是瓶颈。
+2026-12-24，本项目 0.1.3。长连接时 wrk 最多用掉它 8 个 CPU 中的 6.8 个，不是瓶颈。
 
 ### 空文本路由（长连接）
 
 | 服务 | 64 连接 | 256 连接 | 512 连接 | 每请求 CPU µs（256） | p99 ms（256） |
 |---|---:|---:|---:|---:|---:|
-| 本项目，4 个 worker | 317,913* | 314,201* | 311,074* | 12.4 | 0.83 |
-| 本项目，4 个 worker，io_uring | 305,081* | 309,861* | 306,222* | 12.8 | 0.87 |
-| 本项目，2 × (1 + 1) | 199,918 | 201,051 | 200,546 | 16.0 | 1.34 |
-| 裸函数，4 个进程 | 316,962* | 316,095* | 317,701* | 9.9 | 0.79 |
-| 裸函数，2 × (1 + 1) | 202,053 | 204,232 | 204,650 | 12.8 | 1.37 |
-| 原版 Sanic，4 个 worker | 126,878 | 131,868 | 131,858 | 30.1 | 3.84 |
+| 本项目，4 个 worker | 381,940 | 391,857 | 391,041 | 10.1 | 0.81 |
+| 本项目，4 个 worker，io_uring | 361,170 | 372,855 | 362,203 | 10.6 | 0.85 |
+| 本项目，2 × (1 + 1) | 197,327 | 195,891 | 179,828 | 16.1 | 1.42 |
+| 裸函数，4 个进程 | 468,846 | 459,956 | 446,461 | 8.6 | 0.66 |
+| 裸函数，2 × (1 + 1) | 196,299 | 197,727 | 188,672 | 13.2 | 1.42 |
+| 原版 Sanic，4 个 worker | 128,223 | 130,777 | 127,372 | 30.4 | 3.78 |
 
-框架层（路由、Request、Response、每请求 Task）每请求约花 2 µs CPU：服务端 2 个 CPU 满载时，经过框架为 10.4 µs，裸函数为 8.5 µs（见[下文](#服务端-2-个-cpu)）。
+框架层（路由、Request、Response、每请求 Task）每请求约花 1.5 µs CPU：服务端 2 个 CPU 满载时，经过框架为 10.3 µs，裸函数为 8.7 µs（见[下文](#服务端-2-个-cpu)）。
 
 ### handler 自己花 25 µs CPU（`/work`，256 连接）
 
 | 服务 | RPS | 每请求 CPU µs | p99 ms |
 |---|---:|---:|---:|
-| 本项目，4 个 worker | 110,441 | 35.9 | 3.62 |
-| 本项目，2 × (1 + 1) | **68,603 ↓** | 44.2 | 3.76 |
-| 原版 Sanic，4 个 worker | 71,128 | 55.7 | 6.99 |
+| 本项目，4 个 worker | 111,509 | 35.7 | 2.54 |
+| 本项目，2 × (1 + 1) | **69,754 ↓** | 43.5 | 3.75 |
+| 原版 Sanic，4 个 worker | 71,182 | 55.8 | 6.98 |
 
 业务本身越重，框架省下的那部分占比越小。2 × (1 + 1) 只有两个核跑 Python，在这里低于原版的 4 个 worker：handler 自己要计算、又想用满机器时，应多开 worker（`fast=True` 为每个 CPU 一个）。
 
@@ -130,34 +133,34 @@ oldman-server 与原版 Sanic 25.12.1 在同一台机器、同样 CPU 下的完�
 
 | 服务 | 32 并发 | 256 并发 | 每请求 CPU µs（256） | p99 ms（256） |
 |---|---:|---:|---:|---:|
-| 本项目，4 个 worker | 53,515* | 53,757* | 57.5 | 4.06 |
-| 本项目，4 个 worker，io_uring | 55,451* | 55,706* | 52.0 | 3.96 |
-| 本项目，2 × (1 + 1) | 22,704 | 34,639 | 64.9 | 14.23 |
-| 裸函数，4 个进程 | 53,775* | 54,077* | 54.2 | 4.13 |
-| 原版 Sanic，4 个 worker | 19,255 | 24,565 | 113.3 | 459.50 |
+| 本项目，4 个 worker | 34,729 | 56,871 | 59.2 | 6.37 |
+| 本项目，4 个 worker，io_uring | 24,244 | 61,973 | 52.1 | 6.46 |
+| 本项目，2 × (1 + 1) | 17,085 | 26,874 | 71.6 | 20.04 |
+| 裸函数，4 个进程 | 40,773 | 61,910 | 53.8 | 5.31 |
+| 原版 Sanic，4 个 worker | 19,789 | 19,686 | 118.6 | 286.75 |
 
-每条连接的建立与关闭（内核 TCP 的成本占大头）远贵于一个请求，所以吞吐只有长连接的约六分之一。部署在 nginx 之后、上游开了 keepalive 时，新连接很少到达应用（见[部署](deployment.md#放在-nginx-之后)）。
+每条连接的建立与关闭（内核 TCP 的成本占大头）远贵于一个请求，所以吞吐只有长连接的约七分之一。这里没有服务用满服务端的 4 个核（本项目 4 个 worker 用 2.2–3.4 核，原版 2.1–2.6 核），wrk 则占用它 8 个 CPU 中的 5–7 个，RPS 还受客户端影响，应比较每请求 CPU。部署在 nginx 之后、上游开了 keepalive 时，新连接很少到达应用（见[部署](deployment.md#放在-nginx-之后)）。
 
 ### 静态文件（`app.static`）
 
 | 服务 | 4 KiB，256 连接 | 每请求 CPU µs | 256 KiB，64 连接 | 每请求 CPU µs |
 |---|---:|---:|---:|---:|
-| 本项目，4 个 worker | 26,285 | 150.1 | 9,916 | 386.2 |
-| 本项目，4 个 worker，io_uring | 26,389 | 149.7 | 9,961 | 385.3 |
-| 本项目，2 × (1 + 1) | 19,076 | 145.8 | 9,033 | 375.8 |
-| 原版 Sanic，4 个 worker | 12,029 | 327.6 | 7,286 | 537.5 |
+| 本项目，4 个 worker | 32,415 | 122.3 | 10,787 | 361.8 |
+| 本项目，4 个 worker，io_uring | 32,096 | 123.4 | 10,680 | 363.3 |
+| 本项目，2 × (1 + 1) | 23,675 | 115.4 | 9,197 | 359.6 |
+| 原版 Sanic，4 个 worker | 11,766 | 334.2 | 6,819 | 572.5 |
 
 `378f09e` 之前，`file()`（`app.static` 也用它）把整个文件读成 Python 的 bytes，原生主机再复制一份写出，文件内容在内存里多复制了几次，还要为每个响应重新分配大块内存（剖析里缺页与内存分配约占三成 CPU）。256 KiB 的文件在 4 个 worker 时因此比原版慢 14%（6,092 对 7,057，每请求 CPU 655.5 对 555.9 µs）。现在 128 KiB 以上的文件不经 Python，由原生主机的文件线程读出、shard 直接写入连接（与 `file_stream()` 相同），改动后当时是原版的 1.42 倍。更小的文件读进响应反而更省（逐个大小比较，两种做法大约在 100 KiB 打平），所以照旧。
 
 ## 与其他 Python 框架（wrk）
 
-2026-12-22，本项目 0.1.1。[web-frameworks-benchmark](https://web-frameworks-benchmark.netlify.app/) 的 Python 应用（the-benchmarker/web-frameworks 的提交 `26106b6`，weft 的取自 `eb2f909`；网站同样用 CPython 3.14）照它们自己的写法与配置运行，与本项目同机、同样的服务端 CPU：
+2026-12-24，本项目 0.1.3。[web-frameworks-benchmark](https://web-frameworks-benchmark.netlify.app/) 的 Python 应用（the-benchmarker/web-frameworks 的提交 `26106b6`，weft 的取自 `eb2f909`；网站同样用 CPython 3.14）照它们自己的写法与配置运行，与本项目同机、同样的服务端 CPU：
 
 - 三条路由与网站相同：`GET /` 空响应、`GET /user/0` 回 `0`、`POST /user` 空响应。每个服务启动后先核对三条路由的响应，本项目另查运行在 uvloop 上。
 - 网站上没有 Django-Bolt。它的应用是本仓库写的（`probes/framework_comparison/django-bolt`），三条路由相同，同步与 `async` 的 handler 各量一次。
 - 服务端 2 个 CPU 与 4 个 CPU 各量一组。每个服务的 worker 或进程数等于服务端 CPU 数（按 CPU 数决定的设 `PYTHON_CPU_COUNT`）；本项目为同线程 worker，每个 CPU 一个。
-- wrk 3 个线程在另外 3 个 CPU；64 与 256 连接，每格 2 轮、交替顺序，每轮 2 秒预热、6 秒测量。全部 2xx，没有 socket 错误；服务端 CPU 上其他程序的占用不超过 0.11 核。
-- 版本：fastpysgi 0.6、weft-server 0.3.0、wred 0.15、oxapy 0.11.7、Django-Bolt 0.14.0（Django 6.1.4）、veil 0.11.0、Robyn 0.88.0、Emmett 2.8.3（Granian 2.8.10）、Sanic 25.12.1、BlackSheep 2.6.4、Starlette 1.11.2、Litestar 2.25.0、FastAPI 0.168.4、lihil 0.2.41、asgineer 0.9.5；ASGI 应用由 uvicorn 0.58.0 服务。
+- wrk 8 个线程在另外 4 个核的 8 个 CPU；64 与 256 连接，每格 2 轮、交替顺序，每轮 2 秒预热、6 秒测量。全部 2xx，没有 socket 错误；服务端 CPU 上其他程序的占用不超过 0.07 核。
+- 版本：fastpysgi 0.6、weft-server 0.3.0、wred 0.15、oxapy 0.11.7、Django-Bolt 0.14.0（Django 6.1.4）、veil 0.11.0、Robyn 0.88.0、Emmett 2.8.3（Granian 2.8.10）、Sanic 25.12.1、BlackSheep 2.7.0、Starlette 1.11.2、Litestar 2.25.0、FastAPI 0.168.4、lihil 0.2.41、asgineer 0.9.5；ASGI 应用由 uvicorn 0.58.0 服务。
 - uvloop：uvicorn、Emmett、Django-Bolt 用 0.24.0；本项目、原版 Sanic 与 Robyn（它要求低于 0.23）用 0.22.1。uvicorn 在新版上较慢：换回 0.22.1，asgineer 与 Starlette 的每请求 CPU 比表中少 16–18%。本项目与 Django-Bolt 在两个版本之间相差不到 2%。
 - 网站上的 peregrine（只有 manylinux_2_35 的 wheel）与 socketify（没有 CPython 3.14 的 wheel）在 Ubuntu 20.04 上装不上，没有测。
 
@@ -165,76 +168,89 @@ oldman-server 与原版 Sanic 25.12.1 在同一台机器、同样 CPU 下的完�
 
 ### 服务端 2 个 CPU
 
-每个服务都把服务端的 2 个 CPU 跑满（客户端最多用到 2.7 核），每请求 CPU 是满载时的成本，最能比出服务器与框架本身的差别。
+每个服务都把服务端的 2 个 CPU 跑满（wrk 最多用掉它 8 个 CPU 中的 4.7 个），每请求 CPU 是满载时的成本，最能比出服务器与框架本身的差别。
 
 **不经框架的函数**（服务器上直接挂一个手写判断路径的函数）
 
 | 服务 | 服务器 | 每请求 CPU µs | RPS，64 连接 | RPS，256 连接 |
 |---|---|---:|---:|---:|
-| 本项目裸函数 | 原生主机，同线程进程 | 8.5 | 234,063 | 230,550 |
-| weft-wsgi | weft（Rust） | 8.7 | 226,287 | 226,490 |
-| fastpysgi-wsgi | fastpysgi（C） | 10.2 | 195,387 | 194,472 |
-| weft-asgi | weft（Rust） | 11.1 | 176,121 | 179,706 |
+| 本项目裸函数 | 原生主机，同线程进程 | 8.7 | 229,856 | 224,648 |
+| weft-wsgi | weft（Rust） | 9.0 | 220,712 | 218,993 |
+| fastpysgi-wsgi | fastpysgi（C） | 10.5 | 189,513 | 190,005 |
+| weft-asgi | weft（Rust） | 11.4 | 171,641 | 175,523 |
 
 **框架**
 
 | 服务 | 服务器 | 每请求 CPU µs | RPS，64 连接 | RPS，256 连接 |
 |---|---|---:|---:|---:|
-| 本项目 | 原生主机，同线程 worker | 10.4 | 189,170 | 191,198 |
-| Django-Bolt，同步 handler | Actix（Rust） | 12.3 | 162,570 | 159,129 |
-| wred | weft（Rust） | 12.6 | 154,998 | 161,325 |
-| Django-Bolt，`async` handler | Actix（Rust） | 13.2 | 152,322 | 148,889 |
-| oxapy | oxapy（Rust），同步 handler | 16.1 | 124,595 | 121,184 |
-| veil | veil（Rust），同步 handler | 24.6 | 80,678 | 79,910 |
-| asgineer | uvicorn | 29.4 | 67,973 | 68,497 |
-| 原版 Sanic | Sanic | 29.5 | 67,190 | 67,255 |
-| lihil | uvicorn | 30.9 | 65,416 | 66,457 |
-| BlackSheep | uvicorn | 33.9 | 59,340 | 59,445 |
-| Starlette | uvicorn | 38.2 | 52,353 | 52,390 |
-| Emmett | Granian（Rust） | 39.6 | 56,910 | 49,392 |
-| Robyn | Robyn（Rust） | 54.5 | 36,738 | 36,024 |
-| Litestar | uvicorn | 58.5 | 34,165 | 34,546 |
-| FastAPI | uvicorn | 78.5 | 25,635 | 25,548 |
+| 本项目 | 原生主机，同线程 worker | 10.3 | 192,499 | 194,942 |
+| Django-Bolt，同步 handler | Actix（Rust） | 12.6 | 159,175 | 157,986 |
+| wred | weft（Rust） | 12.9 | 152,188 | 157,248 |
+| Django-Bolt，`async` handler | Actix（Rust） | 13.4 | 149,677 | 147,964 |
+| oxapy | oxapy（Rust），同步 handler | 15.5 | 129,040 | 127,547 |
+| veil | veil（Rust），同步 handler | 24.8 | 78,671 | 80,321 |
+| asgineer | uvicorn | 29.3 | 67,611 | 69,914 |
+| 原版 Sanic | Sanic | 29.4 | 67,760 | 67,761 |
+| lihil | uvicorn | 31.1 | 64,990 | 66,226 |
+| BlackSheep | uvicorn | 34.1 | 58,686 | 59,521 |
+| Starlette | uvicorn | 37.6 | 52,870 | 53,768 |
+| Emmett | Granian（Rust） | 46.3 | 44,096 | 44,024 |
+| Robyn | Robyn（Rust） | 55.6 | 35,713 | 35,723 |
+| Litestar | uvicorn | 57.5 | 34,783 | 35,011 |
+| FastAPI | uvicorn | 78.3 | 25,506 | 25,885 |
+
+**每个请求的网址都不同**
+
+路由 `/user/<编号>`，64 连接：一组始终用同一个编号，另一组每次从一百万个编号里随机取一个。列出上表中每请求 CPU 最少的五个框架和原版 Sanic。会记住近期网址对应路由的服务器，只在第一组得益；本项目每次都重新查找路由。
+
+| 服务 | 同一网址：每请求 CPU µs | 网址都不同：每请求 CPU µs | 同一网址：RPS | 网址都不同：RPS |
+|---|---:|---:|---:|---:|
+| 本项目 | 10.7 | 10.7 | 186,907 | 186,838 |
+| Django-Bolt，同步 handler | 13.4 | 13.6 | 149,349 | 146,550 |
+| wred | 14.0 | 13.9 | 142,129 | 143,654 |
+| Django-Bolt，`async` handler | 14.4 | 14.4 | 138,822 | 138,759 |
+| oxapy | 14.8 | 15.9 | 134,711 | 124,757 |
+| 原版 Sanic | 30.0 | 35.5 | 66,492 | 56,352 |
 
 ### 服务端 4 个 CPU
 
-标 * 的格子 wrk 的 3 个核已跑满（客户端 2.9–3.0 核），服务端没有满载，RPS 只是下限；这时服务端每次醒来处理的请求少，每请求 CPU 也比满载时高。
+除 veil 外，每个服务都把服务端的 4 个 CPU 跑满（3.8 以上）；wrk 最多用掉它 8 个 CPU 中的 6.8 个。
 
 **不经框架的函数**
 
 | 服务 | 服务器 | 每请求 CPU µs | RPS，64 连接 | RPS，256 连接 |
 |---|---|---:|---:|---:|
-| weft-wsgi | weft（Rust） | 10.2 | 323,057* | 320,370* |
-| 本项目裸函数 | 原生主机，同线程进程 | 10.3 | 316,014* | 315,003* |
-| fastpysgi-wsgi | fastpysgi（C） | 11.7 | 317,091* | 313,171* |
-| weft-asgi | weft（Rust） | 12.4 | 312,068* | 319,617* |
+| 本项目裸函数 | 原生主机，同线程进程 | 8.7 | 460,880 | 454,438 |
+| weft-wsgi | weft（Rust） | 9.1 | 433,093 | 438,888 |
+| fastpysgi-wsgi | fastpysgi（C） | 10.5 | 374,103 | 379,167 |
+| weft-asgi | weft（Rust） | 12.0 | 319,365 | 342,670 |
 
 **框架**
 
 | 服务 | 服务器 | 每请求 CPU µs | RPS，64 连接 | RPS，256 连接 |
 |---|---|---:|---:|---:|
-| Django-Bolt，同步 handler | Actix（Rust） | 12.4 | 314,540* | 311,659* |
-| 本项目 | 原生主机，同线程 worker | 12.5 | 317,608* | 311,992* |
-| Django-Bolt，`async` handler | Actix（Rust） | 13.2 | 301,335* | 299,377* |
-| wred | weft（Rust） | 13.5 | 280,102 | 307,695* |
-| oxapy | oxapy（Rust），同步 handler | 15.6 | 250,417 | 251,800 |
-| Emmett | Granian（Rust） | 30.3 | 115,010 | 146,787 |
-| asgineer | uvicorn | 30.8 | 127,496 | 132,512 |
-| 原版 Sanic | Sanic | 31.0 | 125,328 | 130,571 |
-| lihil | uvicorn | 32.4 | 122,853 | 128,453 |
-| BlackSheep | uvicorn | 35.5 | 110,184 | 116,062 |
-| Starlette | uvicorn | 39.3 | 99,806 | 103,548 |
-| veil | veil（Rust），同步 handler | 45.7 | 51,368 | 51,778 |
-| Robyn | Robyn（Rust） | 48.8 | 74,208 | 88,771 |
-| Litestar | uvicorn | 60.3 | 65,920 | 66,814 |
-| FastAPI | uvicorn | 81.4 | 49,205 | 49,319 |
+| 本项目 | 原生主机，同线程 worker | 10.4 | 375,425 | 386,668 |
+| Django-Bolt，同步 handler | Actix（Rust） | 12.8 | 309,015 | 310,111 |
+| wred | weft（Rust） | 13.6 | 279,994 | 305,680 |
+| Django-Bolt，`async` handler | Actix（Rust） | 13.7 | 291,430 | 288,897 |
+| oxapy | oxapy（Rust），同步 handler | 15.7 | 248,293 | 255,195 |
+| Emmett | Granian（Rust） | 29.8 | 118,140 | 146,034 |
+| 原版 Sanic | Sanic | 30.8 | 127,212 | 130,874 |
+| asgineer | uvicorn | 30.9 | 126,676 | 133,816 |
+| lihil | uvicorn | 32.8 | 121,124 | 127,535 |
+| BlackSheep | uvicorn | 35.8 | 109,928 | 114,642 |
+| Starlette | uvicorn | 39.5 | 100,004 | 102,892 |
+| veil | veil（Rust），同步 handler | 46.2 | 48,797 | 52,812 |
+| Robyn | Robyn（Rust） | 48.5 | 75,300 | 89,040 |
+| Litestar | uvicorn | 60.1 | 66,270 | 67,179 |
+| FastAPI | uvicorn | 81.4 | 49,327 | 49,348 |
 
-前四行都受 wrk 所限（wred 为 256 连接时），这张表不能给它们排名次。veil 是一个进程、线程数等于 CPU 数，它的 Python handler 共用一个 GIL：4 个线程时处理的请求比 2 个线程时少，只用掉 4 个 CPU 中的 2.3–2.5 个。
+veil 是一个进程、线程数等于 CPU 数，它的 Python handler 共用一个 GIL：4 个线程时处理的请求比 2 个线程时少，只用掉 4 个 CPU 中的 2.3–2.4 个。
 
 ### 名次
 
-- 不经框架的函数：服务端满载（2 个 CPU）时本项目以小幅差距排第一，8.54 µs，weft-wsgi 为 8.74，少约 2%，每条路由、两种连接数都如此；fastpysgi 为 10.16。4 个 CPU 时各家都受 wrk 所限（RPS 约 31.2–32.3 万），本项目与 weft-wsgi 的每请求 CPU 相当（10.29 与 10.19 µs）。
-- 框架：服务端满载（2 个 CPU）时本项目排第一，10.42 µs；Django-Bolt 同步 handler 为 12.35、`async` handler 为 13.20，wred 12.57，oxapy 16.13。比第二名少 16%，每条路由、两种连接数都最低。4 个 CPU 时最快的几个受 wrk 所限：本项目与同步 handler 的 Django-Bolt 每请求 CPU 相当（12.46 与 12.45 µs），RPS 也相近。Django-Bolt 与 oxapy 的 HTTP 处理和路由在 Rust 里；wred 是约 120 行的 ASGI 微框架（跑在 weft 上），按路径查字典找到 handler，handler 直接返回（正文, 响应头, 状态），没有中间件、信号、异常处理与请求生命周期；weft 自己驱动 ASGI 的协程，不为每个请求建 asyncio Task。本项目保留了这些框架功能和每请求一个 Task（contextvars、取消、超时都靠它），满载时每请求 CPU 是原版 Sanic（29.5 µs）的 0.35 倍。
+- 不经框架的函数：服务端满载（2 个 CPU）时本项目以小幅差距排第一，8.74 µs，weft-wsgi 为 9.03，少约 3%；fastpysgi 为 10.48。4 个 CPU 时为 8.67 对 9.08 µs，少约 5%。每条路由、两种连接数都如此。
+- 框架：服务端满载（2 个 CPU）时本项目排第一，10.26 µs；Django-Bolt 同步 handler 为 12.56、`async` handler 为 13.39，wred 12.87，oxapy 15.50。比第二名少 18%。4 个 CPU 时也是第一，10.41 µs，同步 handler 的 Django-Bolt 为 12.84，本项目每秒处理的请求多 23%。每条路由、两种连接数都如此。Django-Bolt 与 oxapy 的 HTTP 处理和路由在 Rust 里；wred 是约 120 行的 ASGI 微框架（跑在 weft 上），按路径查字典找到 handler，handler 直接返回（正文, 响应头, 状态），没有中间件、信号、异常处理与请求生命周期；weft 自己驱动 ASGI 的协程，不为每个请求建 asyncio Task。本项目保留了这些框架功能和每请求一个 Task（contextvars、取消、超时都靠它），满载时每请求 CPU 是原版 Sanic（29.4 µs）的 0.35 倍。
 - `6fcf554` 时用 perf 看本项目的框架路由（2 个 CPU 满载）：内核的网络收发约占 39%，Python 约 35%（分散在框架的快速路径、每请求 Task 的建立与调度、请求与响应对象上，没有单个热点），原生主机约 14%，libc 约 6%。内核那部分每请求约 6 µs，对各家都差不多。
 
 ## 挂上 oldman 的五个扩展
@@ -276,9 +292,10 @@ tcmalloc 在每一轮都最快，服务端每请求少约 9–11%；前一天另
 | 2026-10-26 | 框架协程自己结束请求，请求的建立与收尾各在原生主机的一次调用里完成 | 2.05 / 2.00 / 1.25 | 2.51 / 2.59 / 1.73 |
 | 2026-10-27 | 裸函数的调用在原生里完成、响应先用一次 send 写出（epoll）、服务时调高垃圾回收的第一代门槛 | 2.07 / 2.01 / 1.39 | 2.50 / 2.59 / 1.76 |
 | 2026-12-21 | 0.1.0 发布：CORS 由服务器附加、自动 HEAD 与 OPTIONS、worker 存活检查、路由器收进本包，以及一批修复 | 2.05 / 1.99 / 1.39 | 2.49 / 2.59 / 1.78 |
-| 2026-12-22 | 0.1.1 发布：同线程模式下同时到达的请求一起处理、请求头各字段放在同一块内存、CPU 按物理核分配、wheel 按训练运行的剖析数据编译（本页） | 2.12 / 2.04 / 1.42 | 3.13 / 3.21 / 1.86 |
+| 2026-12-22 | 0.1.1 发布：同线程模式下同时到达的请求一起处理、请求头各字段放在同一块内存、CPU 按物理核分配、wheel 按训练运行的剖析数据编译 | 2.12 / 2.04 / 1.42 | 3.13 / 3.21 / 1.86 |
+| 2026-12-24 | 0.1.3 发布：所有普通请求的路由都在 C++ 里查找，路由、参数与请求体在一次调用里交给请求，普通响应由原生代码建立，请求体只复制一次（本页） | 2.25 / 2.10 / 1.53 | 3.20 / 3.27 / 2.00 |
 
-起点那一行只量了小 JSON（3.05 万对 6.57 万 RPS）。等计时器从 2026-10-21 起才列入对照。2026-10-24 之前 4 核一栏都是 2 个 worker × (1 + 1)。
+最后一行的客户端可以用服务端以外的所有核，不再是 3 个。起点那一行只量了小 JSON（3.05 万对 6.57 万 RPS）。等计时器从 2026-10-21 起才列入对照。2026-10-24 之前 4 核一栏都是 2 个 worker × (1 + 1)。
 
 ### 换底座时的同时段对照（2026-10-24）
 
@@ -317,7 +334,7 @@ tcmalloc 在每一轮都最快，服务端每请求少约 9–11%；前一天另
 ## 没有覆盖的
 
 - nginx 等反向代理在前时：代理自身的成本对两边相同；多 worker 在 nginx 之后的请求分配见[部署](deployment.md#放在-nginx-之后)。
-- 超过 4 核：这台 8 核的机器上服务端最多分到 4 核（另外 3 核给客户端、1 核给对照驱动），更多核的服务端在这里测不了。客户端的 3 核在约 31.5 万 RPS 时饱和，响应很小时 4 个 worker 已经到了这个数。
+- 超过 4 核：这台 8 核的机器上服务端最多分到 4 核（另外 4 核给客户端），更多核的服务端在这里测不了。
 - TLS、HTTP/2、HTTP/3：本项目只服务明文 HTTP/1.1，TLS 由前端代理终止。
 - 客户端库（Redis、MySQL、HTTP 客户端）的成本：对任何框架都相同，没有计入。
 
@@ -326,17 +343,18 @@ tcmalloc 在每一轮都最快，服务端每请求少约 9–11%；前一天另
 先按[开发](development.md#开发环境)准备开发环境（`bash scripts/bootstrap.sh`，再 `source scripts/env.sh`），把 `upstream/sanic.json` 的归档解压到 `build/sanic-upstream/`。公开的数字用与 wheel 相同方式构建的扩展，`scripts/build_profiled.sh` 的完整命令见[开发](development.md#开发环境)。每组之前最好等机器安静（桌面程序会占核）：
 
 ```sh
-python probes/sanic_comparison/run.py --python-only --out build/gate-single                              # 单进程 3 核
-python probes/sanic_comparison/run.py --python-only --server-cores 4 --workers 4 --out build/gate-workers # 4 个 worker
-OLDMAN_SERVER_NATIVE_REACTOR_BACKEND=io_uring python probes/sanic_comparison/run.py --python-only --out build/gate-single-io_uring
-python probes/wrk_comparison/run.py --out build/wrk-root --services candidate,candidate-shards,bare,bare-shards,stock,candidate-io_uring
-python probes/wrk_comparison/run.py --out build/wrk-work --path /work --connections 256 --services candidate,candidate-shards,stock
-python probes/wrk_comparison/run.py --out build/wrk-close --close --connections 32,256 --services candidate,candidate-shards,bare,stock,candidate-io_uring
-python probes/wrk_comparison/run.py --out build/wrk-small --path /static/small.bin --connections 256 --services candidate,candidate-shards,stock,candidate-io_uring
-python probes/wrk_comparison/run.py --out build/wrk-large --path /static/large.bin --connections 64 --services candidate,candidate-shards,stock,candidate-io_uring
+python probes/sanic_comparison/run.py --python-only --wide-client --out build/gate-single                              # 单进程 3 核
+python probes/sanic_comparison/run.py --python-only --wide-client --server-cores 4 --workers 4 --out build/gate-workers # 4 个 worker
+OLDMAN_SERVER_NATIVE_REACTOR_BACKEND=io_uring python probes/sanic_comparison/run.py --python-only --wide-client --out build/gate-single-io_uring
+python probes/wrk_comparison/run.py --wide-client --out build/wrk-root --services candidate,candidate-shards,bare,bare-shards,stock,candidate-io_uring
+python probes/wrk_comparison/run.py --wide-client --out build/wrk-work --path /work --connections 256 --services candidate,candidate-shards,stock
+python probes/wrk_comparison/run.py --wide-client --out build/wrk-close --close --connections 32,256 --services candidate,candidate-shards,bare,stock,candidate-io_uring
+python probes/wrk_comparison/run.py --wide-client --out build/wrk-small --path /static/small.bin --connections 256 --services candidate,candidate-shards,stock,candidate-io_uring
+python probes/wrk_comparison/run.py --wide-client --out build/wrk-large --path /static/large.bin --connections 64 --services candidate,candidate-shards,stock,candidate-io_uring
 bash probes/framework_comparison/setup.sh                                   # web-frameworks-benchmark 的应用与各自的环境（build/framework-comparison）
-python probes/framework_comparison/drive.py build/frameworks-2cpu --server-cpus 2 --warmup 2 --seconds 6   # 全部服务，服务端 2 个 CPU
-python probes/framework_comparison/drive.py build/frameworks-4cpu --warmup 2 --seconds 6                   # 服务端 4 个 CPU
+python probes/framework_comparison/drive.py build/frameworks-2cpu --wide-client --server-cpus 2 --warmup 2 --seconds 6   # 全部服务，服务端 2 个 CPU
+python probes/framework_comparison/drive.py build/frameworks-4cpu --wide-client --warmup 2 --seconds 6                   # 服务端 4 个 CPU
+python probes/framework_comparison/drive.py build/users-2cpu --wide-client --server-cpus 2 --routes user,users --connections 64 --seconds 5   # 每个请求的网址都不同
 ```
 
 配对对照的每个窗口都写入 `row.json`（吞吐、延迟、每请求 CPU、服务端核上其他进程的占用），wrk 的每个窗口写入 `rows.jsonl`。

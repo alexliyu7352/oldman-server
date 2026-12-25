@@ -29,7 +29,7 @@ declare -A packages=(
   [django-bolt]='django-bolt==0.14.0 django==6.1.4'
   [emmett]='emmett[uvloop]==2.8.3 granian==2.8.10 uvloop==0.24.0'
   [sanic]='sanic==25.12.1 uvloop==0.22.1'
-  [blacksheep]="blacksheep==2.6.4 $uvicorn"
+  [blacksheep]="blacksheep==2.7.0 $uvicorn"
   [starlette]="starlette==1.11.2 $uvicorn"
   [litestar]="litestar==2.25.0 $uvicorn"
   [fastapi]="fastapi==0.168.4 $uvicorn"
