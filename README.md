@@ -8,6 +8,8 @@ On Linux the native host serves by default: network I/O, HTTP parsing and writin
 
 ## Performance
 
+**More than a million requests per second on one server**: with 36 workers on 18 cores of an Intel Xeon Gold 6138, oldman-server answers 1.29 million small JSON requests per second, 3.2 times as many as stock Sanic (0.41 million), and 99% of them within 1.2 ms. Throughput grows with the number of cores ([measurements](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/benchmarks.md#more-cores-a-server-with-two-cpus-wrk)).
+
 Paired against stock Sanic 25.12.1 on the same machine and the same server CPUs, both on uvloop (AMD Ryzen 7 3800X, Linux 5.15, CPython 3.14, 2026-12-24):
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |

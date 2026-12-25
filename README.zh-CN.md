@@ -8,6 +8,8 @@
 
 ## 性能
 
+**单台服务器每秒超过一百万个请求**：在 Intel Xeon Gold 6138 的 18 核上开 36 个 worker，本项目每秒处理 129 万个小 JSON 请求，是原版 Sanic（41 万）的 3.2 倍，99% 的请求在 1.2 ms 内完成。吞吐随核数增长（见[测量结果](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md#更多的核双路服务器wrk)）。
+
 与原版 Sanic 25.12.1 在同一台机器、同样的服务端 CPU 上配对对照，两边都用 uvloop（AMD Ryzen 7 3800X，Linux 5.15，CPython 3.14，2026-12-24）：
 
 | 场景 | 本项目 RPS | 原版 Sanic RPS | 倍数 |
