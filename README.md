@@ -12,12 +12,12 @@ Paired against stock Sanic 25.12.1 on the same machine and the same server CPUs,
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |
 |---|---:|---:|---:|
-| Single process (3 cores), small JSON | 167,556 | 74,685 | 2.25 |
-| Single process (3 cores), echo a 1 KiB body | 134,048 | 63,738 | 2.10 |
-| Single process (3 cores), handler waits a 1 ms timer | 120,801 | 78,925 | 1.53 |
-| 4 workers (4 cores), small JSON | 310,738 | 96,651 | 3.20 |
-| 4 workers (4 cores), echo a 1 KiB body | 271,277 | 83,002 | 3.27 |
-| 4 workers (4 cores), handler waits a 1 ms timer | 197,798 | 98,590 | 2.00 |
+| Single process (3 cores), small JSON | 168,329 | 75,460 | 2.23 |
+| Single process (3 cores), echo a 1 KiB body | 134,938 | 64,631 | 2.09 |
+| Single process (3 cores), handler waits a 1 ms timer | 123,668 | 83,057 | 1.49 |
+| 4 workers (4 cores), small JSON | 316,752 | 98,544 | 3.17 |
+| 4 workers (4 cores), echo a 1 KiB body | 280,552 | 85,154 | 3.29 |
+| 4 workers (4 cores), handler waits a 1 ms timer | 202,962 | 103,056 | 1.97 |
 | 2 workers (2 CPUs), a different URL in every request (`/user/<id>`, wrk) | 186,838 | 56,352 | 3.32 |
 
 Against other Python frameworks (the apps and routes of web-frameworks-benchmark, driven by wrk, ranked by CPU per request with the server's 2 CPUs saturated): oldman-server 0.1.3 takes 10.3 µs, first of the 14 frameworks measured, ahead of Django-Bolt 0.14 (12.6 with synchronous handlers, 13.4 with async ones), wred 0.15 (12.9), oxapy 0.11.7 (15.5), stock Sanic (29.4) and FastAPI (78.3). A bare function served without the framework takes 8.7 µs, narrowly first (weft 0.3.0: 9.0, fastpysgi 0.6: 10.5).

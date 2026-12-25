@@ -6,16 +6,16 @@ A full comparison of oldman-server with stock Sanic 25.12.1 on the same machine 
 
 ## At a glance
 
-All of it was measured on 2026-12-24 with oldman-server 0.1.3, its native extension built like the released wheels: the epoll rows with one process and with 4 workers and the static files at `630c89c`, everything else at `b84cd34`, which differs only in how files are served. The load client has every core that the server leaves free; up to 0.1.1 it had 3, which limited the fastest services, so absolute RPS cannot be compared with earlier versions of this page.
+All of it was measured on 2026-12-24 with oldman-server 0.1.3, its native extension built like the released wheels: the static files at `630c89c`, everything else at `b84cd34`, which differs only in how files are served. The load client has every core that the server leaves free; up to 0.1.1 it had 3, which limited the fastest services, so absolute RPS cannot be compared with earlier versions of this page.
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |
 |---|---:|---:|---:|
-| Single process (3 cores), small JSON | 167,556 | 74,685 | 2.25 |
-| Single process (3 cores), echo a 1 KiB request body | 134,048 | 63,738 | 2.10 |
-| Single process (3 cores), handler waits a 1 ms timer | 120,801 | 78,925 | 1.53 |
-| 4 workers (4 cores), small JSON | 310,738 | 96,651 | 3.20 |
-| 4 workers (4 cores), echo a 1 KiB request body | 271,277 | 83,002 | 3.27 |
-| 4 workers (4 cores), handler waits a 1 ms timer | 197,798 | 98,590 | 2.00 |
+| Single process (3 cores), small JSON | 168,329 | 75,460 | 2.23 |
+| Single process (3 cores), echo a 1 KiB request body | 134,938 | 64,631 | 2.09 |
+| Single process (3 cores), handler waits a 1 ms timer | 123,668 | 83,057 | 1.49 |
+| 4 workers (4 cores), small JSON | 316,752 | 98,544 | 3.17 |
+| 4 workers (4 cores), echo a 1 KiB request body | 280,552 | 85,154 | 3.29 |
+| 4 workers (4 cores), handler waits a 1 ms timer | 202,962 | 103,056 | 1.97 |
 | wrk, empty text route, 256 connections | 391,857 | 130,777 | 3.00 |
 | wrk, a different URL in every request (`/user/<id>`), server on 2 CPUs | 186,838 | 56,352 | 3.32 |
 | wrk, handler spends 25 µs of CPU | 111,509 | 71,182 | 1.57 |
@@ -23,7 +23,7 @@ All of it was measured on 2026-12-24 with oldman-server 0.1.3, its native extens
 | wrk, static file 4 KiB | 32,415 | 11,766 | 2.75 |
 | wrk, static file 256 KiB | 10,787 | 6,819 | 1.58 |
 
-Server CPU per request is lower than stock Sanic's everywhere (0.31–0.64 times stock Sanic's). With a new connection per request neither side fills its cores, so that ratio also depends on the client; by CPU per request oldman-server needs half as much.
+Server CPU per request is lower than stock Sanic's everywhere (0.30–0.64 times stock Sanic's). With a new connection per request neither side fills its cores, so that ratio also depends on the client; by CPU per request oldman-server needs half as much.
 
 `9b600a7`–`6fcf554` on 2026-10-26: fewer memory allocations per request on the shards, a few trims of the fast path, and the request object the native host hands to Python changed from a pybind11 class to a plain C extension type. A plain function attached directly to the native host no longer goes through a Task; in same-thread mode the shard calls it and writes the answer back from within the connection loop (framework handlers still each run in a Task). Compared with 2026-10-25, echo improved the most (1.42 → 1.57).
 
@@ -45,7 +45,7 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 - CPython 3.14.7 (regular GIL build); both sides run on uvloop 0.22.1 (the comparison driver checks every window). oldman-server is as fast with uvloop 0.24.0, the current version: within 2% in same-thread mode and with shard threads, for handlers that answer directly, suspend once or wait a 1 ms timer.
 - oldman-server 0.1.3, the native host on the default epoll, with io_uring measured as well. Stock Sanic 25.12.1 (the archive in `upstream/sanic.json`, checked file by file before comparing).
 - `json()` uses each side's default: orjson 3.13.0 for oldman-server, ujson 6.0.0 for stock Sanic.
-- Server and client are each pinned to different physical cores; the driver, idle while the client runs, shares one of the client's. The machine was idle while measuring: in the paired comparison other processes used none of the server cores with a single process and at most 0.21 cores with 4 workers, and at most 0.16 cores in the wrk runs.
+- Server and client are each pinned to different physical cores; the driver, idle while the client runs, shares one of the client's. The machine was idle while measuring: other processes used 0 of the server cores in every window of the paired comparison, and at most 0.16 cores in the wrk runs.
 
 ## Method
 
@@ -80,27 +80,27 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 
 | Workload | Backend | oldman-server RPS | Stock RPS | Ratio (lowest–highest of 4 pairs) | CPU per request µs (oldman-server / stock) | p50 ms (oldman-server / stock) | p99 ms (oldman-server / stock) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Small JSON | epoll | 167,556 | 74,685 | 2.25 (2.23–2.28) | 15.9 / 40.2 | 0.76 / 1.66 | 0.92 / 3.58 |
-| Echo | epoll | 134,048 | 63,738 | 2.10 (2.09–2.12) | 18.6 / 47.0 | 0.94 / 1.84 | 1.35 / 4.21 |
-| 1 ms timer | epoll | 120,801 | 78,925 | 1.53 (1.51–1.56) | 20.8 / 38.0 | 4.21 / 6.33 | 5.43 / 9.98 |
+| Small JSON | epoll | 168,329 | 75,460 | 2.23 (2.22–2.25) | 15.6 / 39.7 | 0.75 / 1.63 | 0.94 / 3.42 |
+| Echo | epoll | 134,938 | 64,631 | 2.09 (2.07–2.12) | 18.3 / 46.4 | 0.94 / 1.85 | 1.17 / 4.10 |
+| 1 ms timer | epoll | 123,668 | 83,057 | 1.49 (1.47–1.52) | 20.4 / 36.1 | 4.11 / 5.98 | 5.10 / 9.56 |
 | Small JSON | io_uring | 156,547 | 75,806 | 2.06 (2.04–2.08) | 15.7 / 39.5 | 0.78 / 1.61 | 1.12 / 3.45 |
 | Echo | io_uring | 134,018 | 65,008 | 2.06 (2.04–2.09) | 18.5 / 46.1 | 0.94 / 1.81 | 1.33 / 4.16 |
 | 1 ms timer | io_uring | 123,912 | 83,046 | 1.49 (1.48–1.51) | 20.2 / 36.1 | 4.07 / 5.99 | 5.39 / 9.66 |
 
-Throughput leads stock Sanic in every pair. The 1 ms timer p99 is lower than stock Sanic's in every pair (5.1–5.9 ms across oldman-server's runs on both backends, 9.4–10.4 ms for stock Sanic). At `16fd826` this cell swung widely between pairs and on epoll was even higher than stock Sanic's (8.97 vs 8.32 ms, 7.9–11.0 ms across oldman-server's four runs). The cause was Python's garbage collection: the objects of 512 in-flight requests are still alive at every young-generation collection; with the default threshold (2000) a collection ran about every 7 ms and promoted them, so a full collection was triggered about every 0.75 seconds, each taking 7–8 ms and reclaiming nothing, while all in-flight requests waited. Now the native host raises the first-generation threshold to 10000 when it starts serving (`NATIVE_GC_THRESHOLD`, see [Configuration](configuration.md#native-host-settings)); full collections no longer occur, and the main thread's time per request also dropped by about 8%. Single-process throughput is set by the Python main thread (it is always close to one full core), roughly 1e6 ÷ the main thread's µs per request.
+Throughput leads stock Sanic in every pair. The 1 ms timer p99 is lower than stock Sanic's in every pair (5.1–5.5 ms across oldman-server's runs on both backends, 9.4–9.8 ms for stock Sanic). At `16fd826` this cell swung widely between pairs and on epoll was even higher than stock Sanic's (8.97 vs 8.32 ms, 7.9–11.0 ms across oldman-server's four runs). The cause was Python's garbage collection: the objects of 512 in-flight requests are still alive at every young-generation collection; with the default threshold (2000) a collection ran about every 7 ms and promoted them, so a full collection was triggered about every 0.75 seconds, each taking 7–8 ms and reclaiming nothing, while all in-flight requests waited. Now the native host raises the first-generation threshold to 10000 when it starts serving (`NATIVE_GC_THRESHOLD`, see [Configuration](configuration.md#native-host-settings)); full collections no longer occur, and the main thread's time per request also dropped by about 8%. Single-process throughput is set by the Python main thread (it is always close to one full core), roughly 1e6 ÷ the main thread's µs per request.
 
 ### Multiple workers (4 cores)
 
 | Workload | Backend | oldman-server RPS | Stock RPS | Ratio (lowest–highest of 4 pairs) | CPU per request µs (oldman-server / stock) | p50 ms (oldman-server / stock) | p99 ms (oldman-server / stock) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| Small JSON | epoll | 310,738 | 96,651 | 3.20 (3.13–3.32) | 12.9 / 41.4 | 0.81 / 2.55 | 1.12 / 5.22 |
-| Echo | epoll | 271,277 | 83,002 | 3.27 (3.22–3.35) | 14.7 / 48.1 | 0.93 / 2.96 | 1.26 / 6.02 |
-| 1 ms timer | epoll | 197,798 | 98,590 | 2.00 (1.97–2.03) | 20.2 / 40.5 | 5.10 / 10.21 | 6.83 / 15.70 |
+| Small JSON | epoll | 316,752 | 98,544 | 3.17 (3.04–3.25) | 12.6 / 40.6 | 0.80 / 2.53 | 0.97 / 5.13 |
+| Echo | epoll | 280,552 | 85,154 | 3.29 (3.27–3.32) | 14.2 / 46.9 | 0.91 / 2.99 | 1.10 / 6.13 |
+| 1 ms timer | epoll | 202,962 | 103,056 | 1.97 (1.94–2.00) | 19.7 / 38.8 | 5.00 / 9.81 | 5.80 / 15.43 |
 | Small JSON | io_uring | 304,874 | 99,607 | 3.06 (3.04–3.07) | 13.1 / 40.1 | 0.83 / 2.49 | 1.00 / 5.03 |
 | Echo | io_uring | 268,096 | 84,886 | 3.16 (3.13–3.19) | 14.9 / 47.1 | 0.95 / 2.94 | 1.20 / 5.96 |
 | 1 ms timer | io_uring | 199,237 | 104,842 | 1.90 (1.88–1.91) | 20.0 / 38.1 | 5.11 / 9.63 | 5.74 / 14.90 |
 
-Every pair leads stock Sanic. Both sides use all 4 server cores. The client uses 3.5–5.1 of its 8 CPUs for oldman-server. Measured one right after the other (at `b84cd34`, on Linux 5.15), epoll is ahead with 4 workers (about 4% for small JSON, 5% for the echo, 2% for the timer) and for single-process small JSON (8%); the other two are within 1%. epoll remains the default.
+Every pair leads stock Sanic. Both sides use all 4 server cores. The client uses 3.5–5.2 of its 8 CPUs for oldman-server. On Linux 5.15, epoll is ahead with 4 workers (about 4% for small JSON, 5% for the echo, 2% for the timer) and for single-process small JSON (8%); the other two are within 1%. epoll remains the default.
 
 ## wrk reference
 
@@ -293,7 +293,7 @@ Absolute RPS on different dates is affected by desktop load (the same code can d
 | 2026-10-27 | Bare function calls completed natively, the response written with one send first (epoll), a higher garbage-collection first-generation threshold while serving | 2.07 / 2.01 / 1.39 | 2.50 / 2.59 / 1.76 |
 | 2026-12-21 | The 0.1.0 release: CORS in the server, automatic HEAD and OPTIONS, worker health checks, the router included in the package, fixes | 2.05 / 1.99 / 1.39 | 2.49 / 2.59 / 1.78 |
 | 2026-12-22 | The 0.1.1 release: requests that arrive together handled together in same-thread mode, a request's header fields in one block, CPUs by physical core, wheels compiled with a training profile | 2.12 / 2.04 / 1.42 | 3.13 / 3.21 / 1.86 |
-| 2026-12-24 | The 0.1.3 release: the route of every ordinary request found in C++, a request's route, parameters and body handed over in one call, plain responses made natively, a request body copied once (this page) | 2.25 / 2.10 / 1.53 | 3.20 / 3.27 / 2.00 |
+| 2026-12-24 | The 0.1.3 release: the route of every ordinary request found in C++, a request's route, parameters and body handed over in one call, plain responses made natively, a request body copied once (this page) | 2.23 / 2.09 / 1.49 | 3.17 / 3.29 / 1.97 |
 
 In the last row the client has all the cores that the server leaves instead of 3. The starting-point row measured only small JSON (30.5k vs 65.7k RPS). The 1 ms timer has been part of the comparison only since 2026-10-21. Before 2026-10-24 the 4-core column is always 2 workers × (1 + 1).
 
