@@ -608,6 +608,15 @@ def _serve_native(
     )
 
 
+def cut_connections(connections) -> None:
+    """Force the connections closed that are left when the time to stop is up."""
+    for conn in tuple(connections):
+        if hasattr(conn, "websocket") and conn.websocket:
+            conn.websocket.fail_connection(code=1001)
+        else:
+            conn.abort()
+
+
 def _serve_http_1(
     host,
     port,
@@ -746,11 +755,7 @@ def _serve_http_1(
 
         # Force close non-idle connection after waiting for
         # graceful_shutdown_timeout
-        for conn in connections:
-            if hasattr(conn, "websocket") and conn.websocket:
-                conn.websocket.fail_connection(code=1001)
-            else:
-                conn.abort()
+        cut_connections(connections)
         # asyncio's own loop (Windows; USE_UVLOOP=False) waits here, since
         # Python 3.12, for every connection to close too, idle keep-alive ones
         # included (uvloop does not): so only once they are closed.

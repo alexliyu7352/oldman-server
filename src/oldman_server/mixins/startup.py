@@ -64,7 +64,7 @@ from oldman_server.server.events import trigger_events
 from oldman_server.server.goodbye import get_goodbye
 from oldman_server.server.protocols.http_protocol import HttpProtocol
 from oldman_server.server.protocols.websocket_protocol import WebSocketProtocol
-from oldman_server.server.runners import serve
+from oldman_server.server.runners import cut_connections, serve
 from oldman_server.server.socket import (
     configure_socket,
     remove_unix_socket,
@@ -1402,13 +1402,21 @@ class StartupMixin(metaclass=AppMeta):
         async def close():
             nonlocal begin
             begin = loop.time()
-            for connection in tuple(server.connections):
-                connection.close_if_idle()
-            # As the primary's. asyncio's own server waits for the connections
-            # without a limit; uvloop's does not, the native host has its own.
+            closing = server.close()
+            # As the primary's: the requests in progress may finish. (The
+            # native host, which has no connections here, waits for its own.)
+            while server.connections:
+                for connection in tuple(server.connections):
+                    connection.close_if_idle()
+                if loop.time() >= begin + timeout:
+                    cut_connections(server.connections)
+                    break
+                await async_sleep(0.05)
+            # asyncio's own server waits until they are closed; a transport
+            # that does not close holds it without a limit.
             limited = isinstance(server.server, Server)
             with suppress(TimeoutError):
-                await wait_for(server.close(), timeout if limited else None)
+                await wait_for(closing, timeout if limited else None)
 
         async def end_tasks():
             if leave is None:

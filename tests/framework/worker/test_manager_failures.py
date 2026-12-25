@@ -837,7 +837,8 @@ def test_a_client_of_another_address_does_not_hold_the_stop(tmp_path, uvloop, pa
         async def started(app):
             app.ctx.client = asyncio.create_task(client(app))
         """)
-    assert ("200 OK" in text) is (path == "/") and text.count("stopped") == 2 and code == 0, text
+    assert ("200 OK" in text) is (path == "/") and code == 0, text
+    assert text.splitlines().count("stopped") == 2, text  # the listener's
     assert time.monotonic() - began < 8, text
 
 

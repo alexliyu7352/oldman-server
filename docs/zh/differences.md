@@ -83,6 +83,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - 同一进程里再次运行应用（再次 `app.run()`，或测试客户端的每次调用）时，debug 模式与自动重载按这一次的参数设定，不沿用上一次运行的；同一次运行里再加监听地址的 `prepare()` 仍只能把它们打开。原版在第一次以 debug 运行之后，之后的运行一直是 debug。
 - `app.add_task()` 收到的可等待对象只要不是 Task（包括 `asyncio.gather()` 返回的 future），都放进一个 Task，并返回这个 Task。原版把有名称的 future 原样登记，`app.stop()` 随后抛出 `AttributeError`，服务器停不下来。
 - 监听器、`app.add_task()` 的可调用对象与主进程事件按签名决定传几个参数，不再先调用一次、遇到 `TypeError` 再换参数调用：函数体里抛出的 `TypeError` 照常传出，函数不会被执行两次（原版会再以 `(app, loop)` 调用一次，并记一条误导的“loop 参数已弃用”警告）。
+- 应用使用多个地址时（多次调用 `app.prepare()`），服务器停止前会处理完每个地址上正在进行的请求，最多等 `GRACEFUL_SHUTDOWN_TIMEOUT`。原版只处理第一个地址的，其他地址上的请求得不到响应。
 - `app.add_task()` 的行为与应用的启动方式无关：用 `app.create_server()` 启动时，任务同样可以有名称，在请求 handler 里加的任务会运行，`app.loop` 也能取得事件循环。原版在这种情况下给名称会抛 `RuntimeError`；不带名称的任务留给下一次启动，而下一次启动不会来，也没有任何提示。
 - `app.add_task()` 的任务结束之前，应用一直引用它。原版中没有名称的任务可能在等待时被 Python 的垃圾回收收走，就此消失。
 - 应用运行之前把同一个函数交给 `app.add_task()` 两次，会运行两次（原版运行四次）。`app.run_delayed_task()`、`app.dispatch_delayed_tasks()` 与它们使用的 `sanic.delayed_task.*` 信号已移除。

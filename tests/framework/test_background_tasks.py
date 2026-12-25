@@ -16,9 +16,9 @@ async def forever():
     await asyncio.Event().wait()
 
 
-async def get(port):
+async def get(port, host="127.0.0.1"):
     """The answer to GET /, on a connection of its own."""
-    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    reader, writer = await asyncio.open_connection(host, port)
     writer.write(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     answer = await asyncio.wait_for(reader.read(), 5)
     writer.close()
@@ -607,9 +607,10 @@ async def test_tasks_with_the_async_client(app: OldmanServer):
     assert seen == SEEN
 
 
-def test_tasks_of_an_application_with_two_addresses(app, port):
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2"])
+def test_tasks_of_an_application_with_two_addresses(app, port, host):
     # They end once, when the requests of both have, and before the listeners
-    # of either.
+    # of either. Each address answers its requests before it closes.
     app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 5
     seen = []
 
@@ -633,7 +634,7 @@ def test_tasks_of_an_application_with_two_addresses(app, port):
     @app.after_server_start
     async def ask(app):
         async def request():
-            seen.append(await get(port))
+            seen.append(await get(port, host))
 
         app.ctx.request = asyncio.create_task(request())
 
