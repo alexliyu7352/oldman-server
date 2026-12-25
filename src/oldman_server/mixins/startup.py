@@ -8,7 +8,6 @@ from asyncio import (
     CancelledError,
     Protocol,
     Server,
-    Task,
     all_tasks,
     current_task,
     get_event_loop,
@@ -35,7 +34,6 @@ import threading
 
 from socket import SHUT_RDWR, socket
 from time import sleep
-from weakref import WeakSet
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -72,6 +70,7 @@ from oldman_server.server.socket import (
     remove_unix_socket,
     unix_socket_mode,
 )
+from oldman_server.tasks import _cancelled, cancel_once
 from oldman_server.worker import health as worker_health
 from oldman_server.worker.loader import AppLoader
 from oldman_server.worker.manager import WorkerManager
@@ -91,19 +90,6 @@ if TYPE_CHECKING:
 # (ACCESS_LOG: access_log, on in debug mode unless given; AUTO_RELOAD;
 # NOISY_EXCEPTIONS). The test clients restore them after a run they make.
 RUN_CONFIG_KEYS = ("ACCESS_LOG", "AUTO_RELOAD", "NOISY_EXCEPTIONS")
-
-# The tasks that a stop has cancelled (cancel_once).
-_cancelled: WeakSet[Task] = WeakSet()
-
-
-def cancel_once(task: Task) -> None:
-    """Cancel a task because the app stops, unless a stop has already: another
-    cancellation would interrupt its cleanup. (Task.cancelling() does not tell:
-    it counts one that the task took earlier, and went on after, as well.) One
-    that an earlier run left behind, whose loop is closed, stays as it is."""
-    if task not in _cancelled and not task.get_loop().is_closed():
-        _cancelled.add(task)
-        task.cancel()
 
 
 def _main_process_stop(app: OldmanServer) -> list:
@@ -1369,10 +1355,14 @@ class StartupMixin(metaclass=AppMeta):
         after_server_start began, the server, the application's tasks,
         after_server_stop; each runs even if an earlier one failed.
 
-        An application starts with the first of its servers. Its stop listeners
-        run with each of them (as Sanic's do), but only once it has served."""
+        An application starts with the first of its servers, whose stop ends
+        its tasks, once the requests of all of them have ended. Its stop
+        listeners run with each of them (as Sanic's do), after that, but only
+        once it has served."""
         server = server_info.server
         starts = False
+        first = app.state.stage is ServerStage.STOPPED
+        leave = None if first else app.tasks._share()
 
         async def stopping():
             # Whether the stop has cancelled this task. It does so once, and a
@@ -1388,7 +1378,7 @@ class StartupMixin(metaclass=AppMeta):
 
         with suppress(CancelledError):
             try:
-                if app.state.stage is ServerStage.STOPPED:
+                if first:
                     server_info.stage = ServerStage.SERVING
                     app.state.after_start_began = False  # of an earlier run
                     await server.startup()
@@ -1406,7 +1396,12 @@ class StartupMixin(metaclass=AppMeta):
         timeout = app.config.GRACEFUL_SHUTDOWN_TIMEOUT
         served = app.state.after_start_began
 
+        loop = get_running_loop()
+        begin = loop.time()
+
         async def close():
+            nonlocal begin
+            begin = loop.time()
             for connection in tuple(server.connections):
                 connection.close_if_idle()
             # As the primary's. asyncio's own server waits for the connections
@@ -1415,11 +1410,19 @@ class StartupMixin(metaclass=AppMeta):
             with suppress(TimeoutError):
                 await wait_for(server.close(), timeout if limited else None)
 
+        async def end_tasks():
+            if leave is None:
+                await app._end_tasks(timeout, begin + timeout - loop.time())
+            else:
+                await leave()
+
         for step in (
             server.before_stop if served else None,
             close,
-            partial(app._end_tasks, timeout),
-            server.after_stop if served or starts else None,
+            end_tasks,
+            partial(server._server_event, "shutdown", "after")
+            if served or starts
+            else None,
         ):
             try:
                 if step:

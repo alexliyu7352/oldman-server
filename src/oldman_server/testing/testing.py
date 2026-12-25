@@ -399,12 +399,15 @@ class AsyncTestClient:
                     self._server = None
             finally:
                 try:
-                    if "after" in stops:
-                        await app._server_event("shutdown", "after", loop=loop)
+                    await app._end_tasks(app.config.GRACEFUL_SHUTDOWN_TIMEOUT)
                 finally:
-                    for key, value in self._settings.items():
-                        setattr(app.config, key, value)
-                    self._settings = {}
+                    try:
+                        if "after" in stops:
+                            await app._server_event("shutdown", "after", loop=loop)
+                    finally:
+                        for key, value in self._settings.items():
+                            setattr(app.config, key, value)
+                        self._settings = {}
 
     async def _endpoint(
         self,

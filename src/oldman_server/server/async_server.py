@@ -46,9 +46,11 @@ class AsyncioServer:
         """Trigger "before_server_stop" events"""
         return self._server_event("shutdown", "before")
 
-    def after_stop(self):
-        """Trigger "after_server_stop" events"""
-        return self._server_event("shutdown", "after")
+    async def after_stop(self):
+        """End the application's background tasks, then trigger
+        "after_server_stop" events"""
+        await self.app._end_tasks(self.app.config.GRACEFUL_SHUTDOWN_TIMEOUT)
+        await self._server_event("shutdown", "after")
 
     def is_serving(self) -> bool:
         """Returns True if the server is running, False otherwise"""

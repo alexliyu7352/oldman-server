@@ -575,6 +575,7 @@ def _serve_native(
 
     def _cleanup():
         graceful = app.config.GRACEFUL_SHUTDOWN_TIMEOUT
+        begin = loop.time()
         try:
             _run_shutdown_coro(
                 loop, partial(engine.drain_applications, graceful)
@@ -586,7 +587,9 @@ def _serve_native(
                 engine.abandon()
             claim.release()
             close_sockets()
-        _run_shutdown_coro(loop, partial(app._end_run, graceful))
+        # The tasks that may finish have what the requests left of the time.
+        finish = begin + graceful - loop.time()
+        _run_shutdown_coro(loop, partial(app._end_run, graceful, finish))
         try:
             app.set_serving(False)
         except (BrokenPipeError, ConnectionResetError, EOFError):
@@ -736,8 +739,9 @@ def _serve_http_1(
             _run_shutdown_coro(loop, partial(asyncio.sleep, 0.1))
             start_shutdown = start_shutdown + 0.1
 
+        # The tasks that may finish have what the requests left of the time.
         _run_shutdown_coro(
-            loop, partial(app._end_run, graceful - start_shutdown)
+            loop, partial(app._end_run, graceful, graceful - start_shutdown)
         )
 
         # Force close non-idle connection after waiting for

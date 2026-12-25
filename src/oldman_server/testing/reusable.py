@@ -100,6 +100,9 @@ class ReusableClient:
             self._run(self._server.wait_closed())
             self._server = None
 
+        self._run(
+            self.app._end_tasks(self.app.config.GRACEFUL_SHUTDOWN_TIMEOUT)
+        )
         self._run(self.app._server_event("shutdown", "after", loop=self._loop))
         if self._server_info in self.app.state.server_info:
             self.app.state.server_info.remove(self._server_info)

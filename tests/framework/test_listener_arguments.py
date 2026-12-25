@@ -59,13 +59,13 @@ async def test_a_task_raising_type_error_runs_once(app: OldmanServer):
         raise TypeError("the task's own")
 
     with pytest.raises(TypeError, match="the task's own"):
-        await OldmanServer._prep_task(task, app, None)
+        await app._run_task(task)
     assert calls == [app]
 
     def no_argument():
         calls.append("none")
 
-    await OldmanServer._prep_task(no_argument, app, None)
+    await app._run_task(no_argument)
     assert calls[-1] == "none"
 
 

@@ -123,8 +123,7 @@ def test_app_loop_not_running(app: OldmanServer):
         app.loop
 
     assert str(excinfo.value) == (
-        "Loop can only be retrieved after the app has started "
-        "running. Not supported with `create_server` function"
+        "Loop can only be retrieved after the app has started running"
     )
 
 

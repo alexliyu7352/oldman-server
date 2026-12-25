@@ -21,6 +21,7 @@ oldman-server 是一个高性能的 Python 异步 Web 框架。它的 HTTP 服�
 - **C++ 层直接响应**：`add_fixed_response()` 登记的固定响应，以及 `@native_cache()` 缓存命中的响应，都不执行 Python 代码。
 - **完整的异步语义**：每个请求运行在独立的 asyncio Task 中，支持 contextvars、取消、超时和背压。
 - **多进程管理**：内置 worker 管理器，支持零停机重启、运行中扩缩容、卡死检测、CPU 绑定和 worker 间的连接均衡。
+- **后台任务**：`app.tasks` 运行只做一次的协程，也运行随服务器常驻的协程；出错后重新启动，服务器停止时让只做一次的任务先做完。
 - **内置 CORS、HEAD 和 OPTIONS**：CORS 响应头由服务器直接附加，支持全局、蓝图和单个路由的策略。每个路由自动支持 HEAD 和 OPTIONS。
 - **预编译安装包**：提供 Linux x86_64 和 aarch64 的 wheel。macOS 和 Windows 可以安装纯 Python 版本，用于本地开发。
 
@@ -180,6 +181,7 @@ systemd 和 nginx 的配置示例见[部署](https://github.com/alexliyu7352/old
 
 - [安装](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/installation.md)
 - [配置](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/configuration.md)
+- [后台任务](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/background-tasks.md)
 - [部署](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/deployment.md)
 - [C++ 服务器](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/native-host.md)
 - [与 Sanic 的差异](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/differences.md)

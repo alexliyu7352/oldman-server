@@ -18,7 +18,7 @@ from asyncio import (
 from asyncio.futures import Future
 from collections import defaultdict, deque
 from collections.abc import Awaitable, Coroutine, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from enum import Enum
 from functools import partial, wraps
 from inspect import isawaitable
@@ -68,7 +68,7 @@ from oldman_server.log import LOGGING_CONFIG_DEFAULTS, error_logger, logger
 from oldman_server.logging.deprecation import deprecation
 from oldman_server.middleware import Middleware, MiddlewareLocation
 from oldman_server.mixins.listeners import ListenerEvent
-from oldman_server.mixins.startup import StartupMixin, cancel_once
+from oldman_server.mixins.startup import StartupMixin
 from oldman_server.mixins.static import StaticHandleMixin
 from oldman_server.models.futures import (
     FutureException,
@@ -84,6 +84,7 @@ from oldman_server.response import BaseHTTPResponse, HTTPResponse, ResponseStrea
 from oldman_server.router import Router
 from oldman_server.server.websockets.impl import ConnectionClosed, ConnectionClosedOK
 from oldman_server.signals import Event, Signal, SignalRouter
+from oldman_server.tasks import TaskManager, cancel_once
 from oldman_server.touchup import TouchUp, TouchUpMeta
 from oldman_server.types.shared_ctx import SharedContext
 from oldman_server.worker.health import timeout as worker_health_timeout
@@ -176,7 +177,6 @@ class OldmanServer(
         "_future_statics",
         "_manager",
         "_state",
-        "_task_registry",
         "_async_test_client",
         "_test_client",
         "_test_manager",
@@ -200,6 +200,7 @@ class OldmanServer(
         "signal_router",
         "sock",
         "strict_slashes",
+        "tasks",
         "websocket_enabled",
         "websocket_tasks",
     )
@@ -314,10 +315,10 @@ class OldmanServer(
 
         # Then we can do the rest
         self._blueprint_order: list[Blueprint] = []
-        self._delayed_tasks: list[str] = []
+        # What add_task() got before the application ran; None until then.
+        self._delayed_tasks: list[Any] | None = None
         self._manager: WorkerManager | None = None
         self._state: ApplicationState = ApplicationState(app=self)
-        self._task_registry: dict[str, Task | None] = {}
         self._async_test_client: Any = None
         self._test_client: Any = None
         self._test_manager: Any = None
@@ -343,6 +344,7 @@ class OldmanServer(
         self.signal_router: SignalRouter = signal_router or SignalRouter()
         self.sock: socket | None = None
         self.strict_slashes: bool = strict_slashes
+        self.tasks: TaskManager = TaskManager(self._report_exception)
         self.websocket_enabled: bool = False
         self.websocket_tasks: set[Future[Any]] = set()
 
@@ -359,10 +361,7 @@ class OldmanServer(
 
     @property
     def loop(self) -> AbstractEventLoop:
-        """Synonymous with asyncio.get_event_loop().
-
-        .. note::
-            Only supported when using the `app.run` method.
+        """The event loop on which the application runs.
 
         Returns:
             AbstractEventLoop: The event loop for the application.
@@ -373,9 +372,12 @@ class OldmanServer(
         if self.state.native_loop is not None:
             return self.state.native_loop
         if self.state.stage is ServerStage.STOPPED:
+            # app.create_server() runs it without a stage.
+            if self.tasks._opened is not None:
+                with suppress(RuntimeError):
+                    return get_running_loop()
             raise OldmanServerException(
-                "Loop can only be retrieved after the app has started "
-                "running. Not supported with `create_server` function"
+                "Loop can only be retrieved after the app has started running"
             )
         try:
             return get_running_loop()
@@ -1763,103 +1765,38 @@ class OldmanServer(
     # Task management
     # -------------------------------------------------------------------- #
 
-    @classmethod
-    def _prep_task(
-        cls,
-        task,
-        app,
-        loop,
-    ):
-        async def do(task):
-            try:
-                if callable(task):
-                    # The app when it takes an argument, by its signature: a
-                    # TypeError raised inside the task is its own.
-                    if accepts(task, app) or not accepts(task):
-                        task = task(app)
-                    else:
-                        task = task()
-                if isawaitable(task):
-                    return await task
-            except CancelledError:
-                error_logger.warning(
-                    f"Task {task} was cancelled before it completed."
-                )
-                raise
-            except Exception as e:
-                await app.dispatch(
-                    "server.exception.report",
-                    context={"exception": e},
-                )
-                raise
+    async def _run_task(self, task) -> Any:
+        try:
+            if callable(task):
+                # The app when it takes an argument, by its signature: a
+                # TypeError raised inside the task is its own.
+                if accepts(task, self) or not accepts(task):
+                    task = task(self)
+                else:
+                    task = task()
+            if isawaitable(task):
+                return await task
+        except CancelledError:
+            error_logger.warning(
+                f"Task {task} was cancelled before it completed."
+            )
+            raise
+        except Exception as e:
+            await self._report_exception(e)
+            raise
 
-        return do(task)
-
-    @classmethod
-    def _loop_add_task(
-        cls,
-        task,
-        app,
-        loop,
-        *,
-        name: str | None = None,
-        register: bool = True,
-    ) -> Task:
-        tsk: Task = task
-        if not isinstance(task, Task):
-            # A Future too (asyncio.gather(), say): what is registered has a
-            # name and is cancelled by it when the app stops.
-            prepped = cls._prep_task(task, app, loop)
-            tsk = loop.create_task(prepped, name=name)
-
-        if name and register:
-            app._task_registry[name] = tsk
-
-        return tsk
+    async def _report_exception(self, exception: Exception) -> None:
+        await self.dispatch(
+            "server.exception.report", context={"exception": exception}
+        )
 
     @staticmethod
-    async def dispatch_delayed_tasks(app: OldmanServer) -> None:
-        """Signal handler for dispatching delayed tasks.
-
-        This is used to dispatch tasks that were added before the loop was
-        started, and will be called after the loop has started. It is
-        not typically used directly.
-
-        Args:
-            app (OldmanServer): The application instance.
-
-        Returns:
-            None
-        """
-        loop = asyncio.get_running_loop()
-        for name in app._delayed_tasks:
-            await app.dispatch(name, context={"app": app, "loop": loop})
-        app._delayed_tasks.clear()
-
-    @staticmethod
-    async def run_delayed_task(
-        app: OldmanServer,
-        loop: AbstractEventLoop,
-        task: Future[Any] | Task[Any] | Awaitable[Any],
-    ) -> None:
-        """Executes a delayed task within the context of a given app and loop.
-
-        This method prepares a given task by invoking the app's private
-        `_prep_task` method and then awaits the execution of the prepared task.
-
-        Args:
-            app (Any): The application instance on which the task will
-                be executed.
-            loop (AbstractEventLoop): The event loop where the task will
-                be scheduled.
-            task (Task[Any]): The task function that will be prepared
-                and executed.
-
-        Returns:
-            None
-        """
-        prepped = app._prep_task(task, app, loop)
-        await prepped
+    async def _start_delayed_tasks(app: OldmanServer) -> None:
+        """The after_server_start listener for the tasks that add_task() got
+        before the application ran."""
+        delayed, app._delayed_tasks = app._delayed_tasks, []
+        for task in delayed or ():
+            app.add_task(task)
 
     def add_task(
         self,
@@ -1868,44 +1805,44 @@ class OldmanServer(
         name: str | None = None,
         register: bool = True,
     ) -> Task[Any] | None:
-        """Schedule a task to run later, after the loop has started.
+        """Run a coroutine in the background: Sanic's interface. For new code
+        see `app.tasks`.
 
-        While this is somewhat similar to `asyncio.create_task`, it can be
-        used before the loop has started (in which case it will run after the
-        loop has started in the `before_server_start` listener).
-
-        Naming tasks is a good practice as it allows you to cancel them later,
-        and lets the application manage them when the server is stopped, if needed.
+        Before the application runs it is kept, and started by an
+        `after_server_start` listener. When the server stops the task is
+        cancelled: a named one at once, the others after the last request.
 
         Args:
             task (Union[Future[Any], Coroutine[Any, Any, Any], Awaitable[Any]]):
                 The future, coroutine, or awaitable to schedule.
-            name (Optional[str], optional): The name of the task, if needed for
-                later reference. Defaults to `None`.
-            register (bool, optional): Whether to register the task. Defaults
-                to `True`.
+            name (Optional[str], optional): The name of the task, for
+                `get_task()` and `cancel_task()`; only while the application
+                runs. Defaults to `None`.
+            register (bool, optional): Whether the application holds the task,
+                and cancels it when the server stops. Defaults to `True`.
 
         Returns:
             Optional[Task[Any]]: The task that was scheduled, if applicable.
         """  # noqa: E501
         try:
-            loop = self.loop  # Will raise OldmanServerException if loop is not started
-            return self._loop_add_task(
-                task, self, loop, name=name, register=register
-            )
+            loop = self.loop
         except OldmanServerException:
-            task_name = f"sanic.delayed_task.{hash(task)}"
-            if not self._delayed_tasks:
-                self.after_server_start(partial(self.dispatch_delayed_tasks))
-
             if name:
                 raise RuntimeError(
                     "Cannot name task outside of a running application"
-                )
-
-            self.signal(task_name)(partial(self.run_delayed_task, task=task))
-            self._delayed_tasks.append(task_name)
+                ) from None
+            if self._delayed_tasks is None:
+                self.after_server_start(self._start_delayed_tasks)
+                self._delayed_tasks = []
+            self._delayed_tasks.append(task)
             return None
+        if not isinstance(task, Task):
+            # A Future too (asyncio.gather(), say): what is registered has a
+            # name and is cancelled by it when the app stops.
+            task = loop.create_task(self._run_task(task), name=name)
+        if register:
+            self.tasks._hold(task, name)
+        return task
 
     @overload
     def get_task(
@@ -1999,58 +1936,30 @@ class OldmanServer(
         that are either done or cancelled, and then removes those tasks,
         leaving only the pending tasks in the registry.
         """
-        for key, task in self._task_registry.items():
-            if task is None:
-                continue
-            if task.done() or task.cancelled():
-                self._task_registry[key] = None
-
-        self._task_registry = {
-            k: v for k, v in self._task_registry.items() if v is not None
-        }
+        self.tasks._purge()
 
     def shutdown_tasks(
         self, timeout: float | None = None, increment: float = 0.1
     ) -> None:
-        """Cancel the registered tasks, except those of the servers.
+        """Cancel the tasks that add_task() registered by name, except those of
+        the servers.
 
         It does not wait for them to end: the server does, when it stops. The
         arguments are Sanic's, for that wait, and have no effect.
         """
-        for task in self.tasks:
+        for task in self._task_registry.values():
             if task.get_name() != "RunServer":
                 cancel_once(task)
 
-    async def _end_tasks(self, timeout: float, keep: Task | None = None) -> None:
-        """Cancel the registered tasks, except those of the servers and `keep`,
-        and wait for them to end, with those they start meanwhile: the app
-        stops, or its start has failed. Those still running after `timeout`
-        seconds are left behind, with a warning."""
-        loop = get_running_loop()
-        deadline = loop.time() + timeout
-
-        def running():
-            return [
-                task
-                for task in self.tasks
-                if not task.done()
-                and task is not keep
-                and task.get_name() != "RunServer"
-                and task.get_loop() is loop  # else an earlier run's
-            ]
-
-        while tasks := running():
-            for task in tasks:
-                cancel_once(task)
-            await wait(tasks, timeout=max(deadline - loop.time(), 0))
-            if loop.time() >= deadline:
-                break
-        if left := running():
-            error_logger.warning(
-                "Tasks still running after they were cancelled: %s",
-                ", ".join(task.get_name() for task in left),
-            )
-        self.purge_tasks()
+    async def _end_tasks(
+        self,
+        timeout: float,
+        finish: float | None = None,
+        keep: Task | None = None,
+    ) -> None:
+        """End the background tasks: the app stops, or its start has failed
+        (TaskManager._end)."""
+        await self.tasks._end(timeout, finish, keep)
 
     def _stop_servers(self, loop: AbstractEventLoop) -> list[Task]:
         """Cancel the servers of further addresses and applications, as
@@ -2065,30 +1974,23 @@ class OldmanServer(
             cancel_once(task)
         return servers
 
-    async def _end_run(self, timeout: float) -> None:
+    async def _end_run(
+        self, timeout: float, finish: float | None = None
+    ) -> None:
         """End what runs beside the server that stops: the tasks, and the
         servers of further addresses and applications (_run_server). These wait
         for their own tasks as long as this one does, and for their listeners,
         as this one, without a limit."""
         servers = self._stop_servers(get_running_loop())
-        await self._end_tasks(timeout)
+        await self._end_tasks(timeout, finish)
         if servers:
             await wait(servers)
         self.purge_tasks()
 
     @property
-    def tasks(self) -> Iterable[Task[Any]]:
-        """The tasks that are currently registered with the application.
-
-        Returns:
-            Iterable[Task[Any]]: The tasks that are currently registered with
-                the application.
-        """
-        return (
-            task
-            for task in iter(self._task_registry.values())
-            if task is not None
-        )
+    def _task_registry(self) -> dict[str, Task]:
+        """add_task()'s tasks by name."""
+        return self.tasks._named
 
     # -------------------------------------------------------------------- #
     # Configuration
@@ -2435,6 +2337,7 @@ class OldmanServer(
             if self.config.TOUCHUP:
                 TouchUp.run(self)
 
+        self.tasks._open()
         self.state.is_started = True
 
     def ack(self) -> None:
@@ -2479,6 +2382,8 @@ class OldmanServer(
         reverse = concern == "shutdown"
         if concern == "init":
             self.state.after_start_began = action == "after"
+            if action == "after":
+                self.tasks._serve()
         if loop is None:
             loop = self.loop
         await self.dispatch(

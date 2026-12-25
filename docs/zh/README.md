@@ -7,6 +7,7 @@
 | [安装](installation.md) | 原生 wheel 与兼容版、选择服务器、从源码构建 |
 | [配置](configuration.md) | 框架的设置在原生主机上的行为、原生主机的设置、内存分配器 |
 | [原生主机](native-host.md) | 文件响应、监听 socket、多 worker、快速路径、固定响应与原生微缓存 |
+| [后台任务](background-tasks.md) | 只运行一次与随服务器运行的任务、重新启动、停止时的处理 |
 | [部署](deployment.md) | 放在 nginx 之后 |
 | [与 Sanic 的差异](differences.md) | 接口的差异、已移除的功能、行为修正、经原生主机时的差异 |
 | [性能对照](benchmarks.md) | 与原版 Sanic 及其他 Python 框架的完整对照与复现命令 |
