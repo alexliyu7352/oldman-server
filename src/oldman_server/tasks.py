@@ -112,6 +112,7 @@ class TaskManager:
         self._added: set[Task] = set()
         self._named: dict[str, Task] = {}
         self._max_named = _MAX_NAMED
+        self._doubled: set[str] = set()  # names warned about in _hold()
         self._spawned = 0  # makes the names
         # The loop of the application's run, from its start until its stop has
         # ended the tasks; and that of a run whose tasks have ended: nothing
@@ -397,7 +398,13 @@ class TaskManager:
         if not name:
             return
         other = self._named.get(name)
-        if other is not None and other is not task and not other.done():
+        if (
+            other is not None
+            and other is not task
+            and not other.done()
+            and name not in self._doubled
+        ):
+            self._doubled.add(name)
             error_logger.warning(
                 "app.add_task(): a task named %s runs already; get_task() and "
                 "cancel_task() now find the new one",
@@ -411,6 +418,7 @@ class TaskManager:
     def _purge(self) -> None:
         for name in [n for n, task in self._named.items() if task.done()]:
             del self._named[name]
+        self._doubled.intersection_update(self._named)
 
     # -------------------------------------------------------------------- #
     # The server's run

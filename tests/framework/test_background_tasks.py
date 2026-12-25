@@ -514,12 +514,18 @@ async def test_a_name_used_again_leaves_no_task_behind(app, caplog):
     app.tasks._open()
     first = app.add_task(forever(), name="x")
     second = app.add_task(forever(), name="x")
+    third = app.add_task(forever(), name="x")
+    app.add_task(forever(), name="y")
+    app.add_task(forever(), name="y")
 
-    assert app.get_task("x") is second
-    assert "a task named x runs already" in caplog.text
+    assert app.get_task("x") is third
+    # Once for a name: a request handler may add its task each time.
+    assert caplog.text.count("a task named x runs already") == 1
+    assert caplog.text.count("a task named y runs already") == 1
     await asyncio.sleep(0)
     await app._end_tasks(1)
-    assert first.cancelled() and second.cancelled()
+    assert first.cancelled() and second.cancelled() and third.cancelled()
+    assert not app.tasks._doubled  # of names that are gone
 
 
 @pytest.mark.asyncio
