@@ -1,3 +1,4 @@
+import asyncio
 import os
 import tempfile
 
@@ -7,6 +8,8 @@ import pytest
 
 from oldman_server import OldmanServer
 from oldman_server.handlers.directory import DirectoryHandler
+from oldman_server.mixins import static
+from oldman_server.mixins.static import StaticHandleMixin
 
 
 pytestmark = pytest.mark.xdist_group(name="static_files")
@@ -217,3 +220,53 @@ def test_static_index_with_cjk_directory_name(app: OldmanServer, dir_name: str):
         _, response = app.test_client.get(f"/static/{dir_name}/")
         assert response.status == 200
         assert response.body == index_content
+
+
+def test_a_path_leads_where_resolving_all_of_it_leads(tmp_path, monkeypatch):
+    """A file below the root by its names alone is found without resolving the
+    whole path: with the same answer, for every kind of path."""
+    outside, root = tmp_path / "outside", tmp_path / "root"
+    (root / "dir" / "deep").mkdir(parents=True)
+    outside.mkdir()
+    for file in (outside / "secret", root / "file", root / "dir" / "file", root / "dir" / "deep" / "a b"):
+        file.write_text(str(file))
+    (root / "to_file").symlink_to(root / "dir" / "file")
+    (root / "to_dir").symlink_to("dir")
+    (root / "to_secret").symlink_to(outside / "secret")
+    (root / "to_outside").symlink_to(outside)
+    (root / "nowhere").symlink_to("missing")
+    (root / "loop").symlink_to("loop")
+    (tmp_path / "to_root").symlink_to("root")
+    monkeypatch.chdir(tmp_path)
+    uris = [
+        None, "", "/", ".", "file", "/file", "file/", "//file", "./file", "dir//file", "dir/./file", "dir",
+        "dir/", "dir/file", "dir/deep/a b", "dir/deep/a%20b", "dir/deep", "file/below", "missing", "missing/x",
+        "to_file", "to_dir", "to_dir/file", "to_dir/deep/a b", "to_secret", "to_outside", "to_outside/secret",
+        "to_outside/missing", "nowhere", "nowhere/x", "loop", "loop/x", "..", "../outside/secret", "dir/../file",
+        "%2e%2e/outside/secret", "dir/%2e%2e/file", "file%00", "\0", "x" * 300, str(outside / "secret"),
+    ]
+    roots = [root, "root", "./root", "to_root", tmp_path / "to_root", "to_root/dir", root / "file",
+             root / "to_file", root / "loop", "to_root/../root", ".", "missing"]
+    without_links = static._stat_unless_linked
+    found = 0
+
+    def look(directory, uri, follow_files, follow_dirs):
+        not_found = LookupError()
+        try:
+            return asyncio.run(StaticHandleMixin()._get_file_path(
+                str(directory), uri, not_found, follow_files, follow_dirs))
+        except Exception as error:
+            return (LookupError if error is not_found else repr(error)), None
+
+    for directory in roots:
+        for uri in uris:
+            for follow in ((False, False), (True, False), (False, True), (True, True)):
+                monkeypatch.setattr(static, "_stat_unless_linked", lambda root, names: None)
+                expected, _ = look(directory, uri, *follow)
+                monkeypatch.setattr(static, "_stat_unless_linked", without_links)
+                got, stats = look(directory, uri, *follow)
+                assert got == expected, (directory, uri, follow)
+                if stats is not None:
+                    found += 1
+                    assert os.path.samestat(stats, os.stat(got)), (directory, uri)
+    assert found or os.name != "posix"

@@ -3,9 +3,10 @@ from __future__ import annotations
 from collections.abc import Sequence
 from email.utils import formatdate
 from functools import partial, wraps
+import os
 from os import PathLike, path
 from pathlib import Path, PurePath
-from stat import S_ISDIR
+from stat import S_ISDIR, S_ISLNK
 from typing import Any
 from urllib.parse import unquote
 
@@ -279,7 +280,7 @@ class StaticHandleMixin(metaclass=AppMeta):
         )
 
         # Merge served directory and requested file if provided
-        file_path = await self._get_file_path(
+        file_path, stats = await self._get_file_path(
             file_or_directory,
             __file_uri__,
             not_found,
@@ -291,7 +292,8 @@ class StaticHandleMixin(metaclass=AppMeta):
         # there is a 404, a directory goes to the directory handler (its index
         # file, or a 404), and a file is served.
         try:
-            stats = await stat_async(file_path)
+            if stats is None:
+                stats = await stat_async(file_path)
         except (FileNotFoundError, NotADirectoryError):
             raise not_found
         except PermissionError:
@@ -393,6 +395,9 @@ class StaticHandleMixin(metaclass=AppMeta):
         - Prevent path traversal via `..`
         - Prevent escaping the root via symlinks unless explicitly allowed
         - Treat file URIs as relative paths even if they look absolute
+
+        Returns the path and, when finding it needed no more than that, its
+        stat (else None).
         """
 
         def reject():
@@ -414,6 +419,13 @@ class StaticHandleMixin(metaclass=AppMeta):
             if ".." in file_path_raw.parts:
                 reject()
 
+        # Most files are below the root by their names alone. Anything else (a
+        # symbolic link, no such file) is resolved as a whole and checked.
+        names = file_path_raw.parts[len(root_raw.parts):]
+        stats = _stat_unless_linked(root_path, names)
+        if stats is not None:
+            return Path(root_path, *names), stats
+
         file_path = file_path_raw.resolve()
 
         try:
@@ -430,7 +442,26 @@ class StaticHandleMixin(metaclass=AppMeta):
             if not allowed:
                 reject()
 
-        return file_path
+        return file_path, None
+
+
+def _stat_unless_linked(root: Path, names: Sequence[str]) -> os.stat_result | None:
+    """The stat of `names` below `root`, a resolved path, if that is where they
+    lead: None if one of them is a symbolic link or cannot be examined."""
+    if os.name != "posix":  # links of other kinds, names that stand for others
+        return None
+    location = str(root)
+    try:
+        stats = None if names else os.lstat(location)
+        for name in names:
+            location = f"{location}/{name}"
+            stats = os.lstat(location)
+            if S_ISLNK(stats.st_mode):
+                return None
+    except (OSError, ValueError):
+        return None
+    # A root that is a link still: one that leads to itself.
+    return None if S_ISLNK(stats.st_mode) else stats
 
 
 # Clear __annotate__ on methods that may be pickled via functools.partial
