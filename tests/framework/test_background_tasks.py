@@ -11,14 +11,16 @@ from oldman_server.response import text
 from oldman_server.tasks import TaskManager
 from oldman_server.testing.reusable import ReusableClient
 
+from .conftest import get_port
+
 
 async def forever():
     await asyncio.Event().wait()
 
 
-async def get(port, host="127.0.0.1"):
+async def get(port):
     """The answer to GET /, on a connection of its own."""
-    reader, writer = await asyncio.open_connection(host, port)
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
     writer.write(b"GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     answer = await asyncio.wait_for(reader.read(), 5)
     writer.close()
@@ -613,12 +615,14 @@ async def test_tasks_with_the_async_client(app: OldmanServer):
     assert seen == SEEN
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2"])
-def test_tasks_of_an_application_with_two_addresses(app, port, host):
+@pytest.mark.parametrize("asked", [0, 1])
+def test_tasks_of_an_application_with_two_addresses(app, asked):
     # They end once, when the requests of both have, and before the listeners
     # of either. Each address answers its requests before it closes.
     app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 5
     seen = []
+    # Two ports: macOS has no 127.0.0.2.
+    ports = [get_port(), get_port()]
 
     async def ends():
         await asyncio.sleep(0.05)
@@ -640,12 +644,12 @@ def test_tasks_of_an_application_with_two_addresses(app, port, host):
     @app.after_server_start
     async def ask(app):
         async def request():
-            seen.append(await get(port, host))
+            seen.append(await get(ports[asked]))
 
         app.ctx.request = asyncio.create_task(request())
 
-    app.prepare(host="127.0.0.1", port=port, single_process=True)
-    app.prepare(host="127.0.0.2", port=port, single_process=True)
+    for port in ports:
+        app.prepare(host="127.0.0.1", port=port, single_process=True)
     OldmanServer.serve_single(primary=app)
     assert sorted(seen[:2]) == ["running", "spawned"]
     assert seen[2:] == ["stopped", "stopped"]
