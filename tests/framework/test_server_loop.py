@@ -1,4 +1,6 @@
 import logging
+import subprocess
+import sys
 
 from unittest.mock import Mock, patch
 
@@ -113,3 +115,27 @@ def test_sets_loop_policy_only_when_not_already_set(monkeypatch):
     with patch("asyncio.set_event_loop_policy") as set_event_loop_policy:
         loop.try_use_uvloop()
         set_event_loop_policy.assert_not_called()
+
+
+@pytest.mark.skipif(
+    OS_IS_WINDOWS or not UVLOOP_INSTALLED,
+    reason="Not testable with current client",
+)
+def test_setting_the_policy_does_not_warn():
+    """Python 3.14 deprecates event loop policies: the package's own use of
+    them prints nothing when an application starts."""
+    code = (
+        "import asyncio, uvloop\n"
+        "from oldman_server.server.loop import try_use_uvloop\n"
+        "try_use_uvloop(); try_use_uvloop()\n"
+        "loop = asyncio.new_event_loop(); loop.close()\n"
+        "print(isinstance(loop, uvloop.Loop))\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-W", "always::DeprecationWarning", "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert result.stdout.split() == ["True"]
+    assert "DeprecationWarning" not in result.stderr

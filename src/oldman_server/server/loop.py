@@ -1,10 +1,23 @@
 import asyncio
+import warnings
 
 from os import getenv
 
 from oldman_server.compat import OS_IS_WINDOWS
 from oldman_server.log import error_logger
 from oldman_server.utils import str_to_bool
+
+
+def _use_policy(get_policy_class) -> None:
+    """Make get_policy_class()'s the event loop policy, unless it is already."""
+    # Python 3.14 deprecates policies and 3.16 removes them: every loop the
+    # package creates has to come from a loop factory before 3.16 is supported.
+    # Until then the warning is for this package, not for the application.
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        policy_class = get_policy_class()  # naming the class warns as well
+        if not isinstance(asyncio.get_event_loop_policy(), policy_class):
+            asyncio.set_event_loop_policy(policy_class())
 
 
 def try_use_uvloop() -> None:
@@ -41,8 +54,7 @@ def try_use_uvloop() -> None:
             "value to false."
         )
 
-    if not isinstance(asyncio.get_event_loop_policy(), uvloop.EventLoopPolicy):
-        asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+    _use_policy(lambda: uvloop.EventLoopPolicy)
 
 
 def try_windows_loop():
@@ -56,7 +68,4 @@ def try_windows_loop():
         )
         return
 
-    if not isinstance(
-        asyncio.get_event_loop_policy(), asyncio.WindowsSelectorEventLoopPolicy
-    ):
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    _use_policy(lambda: asyncio.WindowsSelectorEventLoopPolicy)
