@@ -70,7 +70,7 @@ async def order(request):
 
 进程被强制结束时也不能丢的工作，应当放进进程之外的队列，例如数据库表或消息队列。
 
-用 `app.create_server()` 时，启动与停止由调用方负责：`await server.after_start()` 启动 `add()` 的任务，`await server.after_stop()` 结束所有任务。调用后者之前，先关闭服务器，等它的请求结束。
+用 `app.create_server()` 时，启动与停止由调用方负责：`await server.after_start()` 启动 `add()` 的任务，`await server.after_stop()` 结束所有任务。调用后者之前，先关闭服务器，等它的请求结束。同一个应用有几个这样的服务器时，全部关闭之后再调用 `after_stop()`：在那之后的请求不能再启动任务。
 
 ## `app.add_task()`
 

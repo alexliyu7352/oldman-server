@@ -48,7 +48,12 @@ class AsyncioServer:
 
     async def after_stop(self):
         """End the application's background tasks, then trigger
-        "after_server_stop" events"""
+        "after_server_stop" events
+
+        For when every server of the application has closed: only the caller
+        knows which of several is the last, and the tasks end with the first
+        call. If it is cancelled while it waits for the tasks, the events are
+        not triggered."""
         await self.app._end_tasks(self.app.config.GRACEFUL_SHUTDOWN_TIMEOUT)
         await self._server_event("shutdown", "after")
 

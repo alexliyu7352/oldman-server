@@ -750,6 +750,28 @@ async def test_start_and_remove_while_the_server_stops():
     assert len(errors) == 1 and "has stopped" in errors[0]
 
 
+@pytest.mark.asyncio
+async def test_a_start_that_outlasts_the_stop_starts_nothing():
+    # It waits for a cleanup that takes longer than the server's stop does.
+    tasks = TaskManager()
+
+    async def slow_to_end():
+        try:
+            await forever()
+        finally:
+            await asyncio.sleep(0.1)
+
+    tasks._open()
+    tasks.add("slow", slow_to_end)
+    tasks._serve()
+    await asyncio.sleep(0)
+    starting = asyncio.create_task(tasks.start("slow"))
+    await asyncio.sleep(0)
+    await tasks._end(0.02, keep=starting)
+    await starting
+    assert tasks.status()["slow"]["status"] == "stopped" and not list(tasks)
+
+
 def test_a_run_without_a_stop_leaves_nothing_behind():
     # Its loop was closed with the task running, or waiting for its restart.
     tasks = TaskManager()

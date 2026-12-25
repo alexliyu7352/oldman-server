@@ -70,7 +70,7 @@ An exception that a task raises is logged with its traceback, and dispatched as 
 
 A task that must not be lost when the process is killed belongs in a queue outside it, such as a database table or a message broker.
 
-With `app.create_server()` the caller starts and stops the server: `await server.after_start()` starts the tasks of `add()`, and `await server.after_stop()` ends all tasks. Close the server first, and let its requests end.
+With `app.create_server()` the caller starts and stops the server: `await server.after_start()` starts the tasks of `add()`, and `await server.after_stop()` ends all tasks. Close the server first, and let its requests end. An application with several such servers calls `after_stop()` when all of them have closed: requests that come later can no longer start tasks.
 
 ## `app.add_task()`
 

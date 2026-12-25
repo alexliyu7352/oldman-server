@@ -250,13 +250,17 @@ class TaskManager:
                 "A task cannot start itself afresh: it is started again when "
                 "it returns"
             )
-        if await self._halt(record) and not self._stopping:
+        latest = await self._halt(record)
+        if latest and not self._stopping and loop is not self._ended:
             record.restarts = 0
             self._launch(record, loop)
 
     async def stop(self, name: str) -> None:
         """Cancel a task of `add()` and wait until it has ended. It stays
-        known, for `start()`; the next run of the server starts it again."""
+        known, for `start()`; the next run of the server starts it again.
+
+        It is cancelled once, so that nothing interrupts its cleanup: a
+        function that goes on after `CancelledError` holds this up."""
         await self._halt(self._find(name))
 
     async def remove(self, name: str) -> None:
