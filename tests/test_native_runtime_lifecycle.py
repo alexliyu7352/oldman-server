@@ -379,7 +379,7 @@ def test_a_start_cancelled_twice_as_the_loop_ends_leaves_no_server(delay, same_t
             starting.cancel()
 
         async def again():
-            server = await app.create_server("127.0.0.1", 0, return_asyncio_server=True)
+            server = await app.create_server("127.0.0.1", {free_port()}, return_asyncio_server=True)
             server.close()
             await server.wait_closed()
 
