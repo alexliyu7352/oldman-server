@@ -6,10 +6,12 @@ from email.utils import formatdate
 import itertools
 import json as json_module
 import os
+import time
 
 from oldman_server import OldmanServer
 from oldman_server.compat import read_file_async, stat_async
 from oldman_server.response import ResponseStream, file, file_stream, json
+import pytest
 import uvloop
 
 from test_http import config
@@ -330,10 +332,12 @@ def test_paths_with_a_nul_byte_are_refused(tmp_path):
     assert errors == ["embedded null byte"] * 3
 
 
-def test_a_server_never_gets_what_the_one_before_it_was_reading(tmp_path):
+@pytest.mark.parametrize("together", [False, True])
+def test_a_server_never_gets_what_the_one_before_it_was_reading(tmp_path, together):
     # Both servers use the process's one runtime, which goes on with what the
     # first left behind. Each numbered its operations from 1, so the result was
-    # taken for the second's own: another file in the answer.
+    # taken for the second's own: another file in the answer. Nor may it stop the
+    # results behind it, when both are collected together.
     first, second = tmp_path / "first", tmp_path / "second"
     for path in (first, second):
         os.mkfifo(path)  # to open it lasts until someone opens it for writing
@@ -351,9 +355,14 @@ def test_a_server_never_gets_what_the_one_before_it_was_reading(tmp_path):
                 own = engine.file_open_stat(second)
                 await asyncio.sleep(0.1)  # both threads are at their open()
                 release(first)
-                await asyncio.sleep(0.1)
-                assert not own.done()
+                if together:
+                    time.sleep(0.1)  # the loop does not collect the first alone
+                else:
+                    await asyncio.sleep(0.1)
+                    assert not own.done()
                 release(second)
+                if together:
+                    time.sleep(0.1)
                 stats = await asyncio.wait_for(own, 5)
                 return stats.st_ino, len(engine._files), repr(left.exception())
         finally:
