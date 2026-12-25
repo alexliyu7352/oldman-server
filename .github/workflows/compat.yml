@@ -40,11 +40,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # One macOS job on each architecture: the wheel is pure Python, and
-        # arm64 runners are at times so short that a job is cancelled unstarted.
+        # One macOS job: the wheel is pure Python, the same on both architectures.
+        # On Intel, because arm64 runners are at times so short that a job is
+        # cancelled unstarted, and a release waits for it.
         include:
           - {os: macos-26-intel, python: "3.12"}
-          - {os: macos-26, python: "3.14"}
           - {os: windows-2022, python: "3.12"}
           - {os: windows-2022, python: "3.14"}
     runs-on: ${{ matrix.os }}
