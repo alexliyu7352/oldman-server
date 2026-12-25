@@ -9,7 +9,6 @@ from collections import deque
 import contextvars
 from dataclasses import dataclass
 import functools
-import logging
 import os
 import resource
 import threading
@@ -19,6 +18,7 @@ import itertools
 from types import CoroutineType
 
 from oldman_server.helpers import STATUS_CODES
+from oldman_server.log import error_logger
 
 from . import _native
 
@@ -186,7 +186,7 @@ def _new_runtime(*args):
     _started = True
     runtime = _native.Runtime(*args)
     if runtime.fallback():
-        logging.getLogger("oldman_server.error").warning(
+        error_logger.warning(
             "io_uring is unavailable (%s): the native host uses epoll", runtime.fallback())
     return runtime
 
@@ -275,7 +275,7 @@ def _connection_lost(state):
     try:
         state.connection_lost()
     except Exception:
-        logging.getLogger("oldman_server.error").exception(
+        error_logger.exception(
             "connection_lost of a native connection failed")
 
 
@@ -1119,7 +1119,7 @@ class Engine:
             message = ("Refusing requests with 503: as many are in flight as NATIVE_MAX_REQUESTS "
                        "allows (%d). Refused since the last such warning: %d")
             args = (server.max_requests, count)
-        logging.getLogger("oldman_server.error").warning(message, *args)
+        error_logger.warning(message, *args)
 
     def _start_application(self, request_id, shard, request, handler, eager=True):
         """A Task running _serve_application for the request (or the handler
@@ -1301,7 +1301,7 @@ class Engine:
                 self._application_terminal.add(request_id)
                 stuck += 1
         if stuck:
-            logging.getLogger("oldman_server.error").warning(
+            error_logger.warning(
                 "%d request handler(s) kept running after being cancelled; "
                 "the server stops without them", stuck)
 
