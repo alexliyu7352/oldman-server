@@ -1,8 +1,10 @@
 name: Wheels
 
 # Builds the manylinux_2_28 wheels (CPython 3.12-3.14, x86_64 and aarch64) and
-# tests each installed in a fresh environment. Called by ci.yml and release.yml;
-# the wheels are uploaded as the artifacts wheels-<arch>.
+# tests each installed in a fresh environment, in a job of its own: the suites
+# take over ten minutes per wheel. Called by ci.yml and release.yml; the wheels
+# are uploaded as the artifacts wheels-<arch> before they are tested, and
+# release.yml publishes them only when every job here has passed.
 
 on:
   workflow_call:
@@ -11,13 +13,13 @@ permissions:
   contents: read
 
 jobs:
-  wheels:
-    name: wheels (${{ matrix.arch }})
+  build:
+    name: build (${{ matrix.arch }})
     strategy:
       fail-fast: false
       matrix:
         # The image, and with it the compiler, is pinned (tag and digest).
-        include:
+        include: &platforms
           - arch: x86_64
             runner: ubuntu-24.04
             image: quay.io/pypa/manylinux_2_28_x86_64:2026.10.22-0@sha256:076b19ef6e698f28649fa817c49d14443201e01da85240e8e52f93e8daa49bff
@@ -28,17 +30,14 @@ jobs:
     container:
       image: ${{ matrix.image }}
       # Docker's default profile denies io_uring, which the training run
-      # (scripts/profile_training.py) and the io_uring tests need.
+      # (scripts/profile_training.py) needs.
       options: --security-opt seccomp=unconfined
-    timeout-minutes: 120
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
 
       - name: Build the wheels
         run: scripts/build_wheels.sh dist
-
-      - name: Test the wheels
-        run: scripts/test_wheels.sh dist/*.whl
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
         with:
@@ -46,12 +45,35 @@ jobs:
           path: dist/*.whl
           if-no-files-found: error
 
+  test:
+    name: test (${{ matrix.arch }}, ${{ matrix.python }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86_64, aarch64]
+        python: [cp312, cp313, cp314]
+        include: *platforms  # the runner and the image of each arch
+    runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+      options: --security-opt seccomp=unconfined  # for the io_uring tests
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: wheels-${{ matrix.arch }}
+          path: dist
+      - name: Test the wheel
+        run: scripts/test_wheels.sh dist/*-${{ matrix.python }}-*.whl
+
   # The wheels on the distributions users run them on: manylinux allows the
   # wheels to need a few system libraries (libstdc++, libgcc_s, libz,
   # libatomic) without carrying them, which a slim image may not have.
   slim:
     name: slim images (${{ matrix.arch }})
-    needs: wheels
+    needs: build
     strategy:
       fail-fast: false
       matrix:

@@ -7,12 +7,13 @@
 # (workers, unix sockets, reactor backends). Runs from the source tree, whose
 # src/ is not on the path, so the installed package is what is tested.
 #
-#   scripts/test_wheels.sh WHEEL...      (in the manylinux container, as built)
+#   scripts/test_wheels.sh WHEEL...      (in the manylinux container)
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
-export PATH="/opt/python/cp312-cp312/bin:$PATH"  # uv, as scripts/build_wheels.sh installed it
+export PATH="/opt/python/cp312-cp312/bin:$PATH"
+python -m pip install --quiet "uv==0.9.18"
 failed=()
 # Every library a wheel carries comes with its license.
 python scripts/check_wheel_licenses.py "$@" || failed+=("licenses")
