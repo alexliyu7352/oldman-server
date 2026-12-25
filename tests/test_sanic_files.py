@@ -133,7 +133,7 @@ def run(tmp_path, *scenarios):
                     writer.close()
             await asyncio.sleep(0.1)
             # Native file operations made; no stream or file operation left behind.
-            results.append((engine._file_id, len(engine._application_streams), len(engine._files)))
+            results.append((engine._file_operations, len(engine._application_streams), len(engine._files)))
         return results
     return contents, uvloop.run(main())
 
@@ -328,3 +328,35 @@ def test_paths_with_a_nul_byte_are_refused(tmp_path):
     assert [status for status, _, _ in responses] == [500, 500]
     assert all(b"SECRET" not in body for _, _, body in responses)
     assert errors == ["embedded null byte"] * 3
+
+
+def test_a_server_never_gets_what_the_one_before_it_was_reading(tmp_path):
+    # Both servers use the process's one runtime, which goes on with what the
+    # first left behind. Each numbered its operations from 1, so the result was
+    # taken for the second's own: another file in the answer.
+    first, second = tmp_path / "first", tmp_path / "second"
+    for path in (first, second):
+        os.mkfifo(path)  # to open it lasts until someone opens it for writing
+
+    def release(path):
+        os.close(os.open(path, os.O_RDWR | os.O_NONBLOCK))
+
+    async def main():
+        from oldman_server.native.host import serve
+        apps = [make_app(f"files_{os.getpid()}_{next(_apps)}", tmp_path) for _ in range(2)]
+        try:
+            async with serve(apps[0], config(application_dispatch_all=True)) as engine:
+                left = engine.file_open_stat(first)
+            async with serve(apps[1], config(application_dispatch_all=True)) as engine:
+                own = engine.file_open_stat(second)
+                await asyncio.sleep(0.1)  # both threads are at their open()
+                release(first)
+                await asyncio.sleep(0.1)
+                assert not own.done()
+                release(second)
+                stats = await asyncio.wait_for(own, 5)
+                return stats.st_ino, len(engine._files), repr(left.exception())
+        finally:
+            for path in (first, second):
+                release(path)
+    assert uvloop.run(main()) == (second.stat().st_ino, 0, "RuntimeError('the native host stopped')")

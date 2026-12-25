@@ -15,6 +15,7 @@ import resource
 import threading
 import time
 import inspect
+import itertools
 from types import CoroutineType
 
 from oldman_server.helpers import STATUS_CODES
@@ -152,6 +153,9 @@ _persistent = None
 # runtime only: such a child cannot serve natively.
 _started = False
 _forked_after_start = False
+# The ids of file operations, for all Engines of the process: the persistent
+# runtime still reports the operations that an earlier Engine left running.
+_file_ids = itertools.count(1)
 
 # How long aclose waits for cancelled handlers. One that ignores its
 # cancellation is left running, as the asyncio server leaves it when it closes the loop.
@@ -425,7 +429,7 @@ class Engine:
         self._stopped = self._loop.create_future()
         self._native = None
         self._files = {}  # native file operations: id -> (future, operation, path)
-        self._file_id = 0
+        self._file_operations = 0  # started by this Engine
         self._server_generation = 0  # the persistent runtime's server this Engine started
         self._abandoned = False  # its server stopped by abandon(); the runtime may serve another
         self._draining = False
@@ -746,15 +750,19 @@ class Engine:
             raise RuntimeError("Engine is closing or closed")
         path = os.fspath(path)
         encoded = _file_path(path)
-        self._file_id += 1
+        self._file_operations += 1
+        file_id = next(_file_ids)
         future = self._loop.create_future()
-        self._native.submit_file(self._file_id, operation, encoded, offset, length)
-        self._files[self._file_id] = future, operation, path
+        self._native.submit_file(file_id, operation, encoded, offset, length)
+        self._files[file_id] = future, operation, path
         return future
 
     def _drain_files(self):
         for file_id, value, error in self._native.drain_files(self.config.completion_batch):
-            future, operation, path = self._files.pop(file_id)
+            mine = self._files.pop(file_id, None)
+            if mine is None:  # an earlier Engine's
+                continue
+            future, operation, path = mine
             if future.done():
                 continue
             if error:
