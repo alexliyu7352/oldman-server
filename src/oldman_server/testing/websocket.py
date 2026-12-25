@@ -1,7 +1,13 @@
 import typing
 
+from inspect import signature
+
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosedOK
+
+# websockets 15 and later go through the environment's proxy unless told not to;
+# earlier ones know neither the proxy nor the argument.
+_NO_PROXY = {"proxy": None} if "proxy" in signature(connect).parameters else {}
 
 
 class WebsocketProxy:
@@ -27,7 +33,7 @@ async def websocket_proxy(url, *args, **kwargs) -> WebsocketProxy:
     message is sent, then the connection closes."""
     mimic = kwargs.pop("mimic", None)
     # The local test server, never through a proxy from the environment.
-    kwargs.setdefault("proxy", None)
+    kwargs = {**_NO_PROXY, **kwargs}
     async with connect(url, *args, **kwargs) as websocket:
         ws_proxy = WebsocketProxy(websocket)
 

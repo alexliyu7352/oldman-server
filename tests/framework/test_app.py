@@ -197,7 +197,9 @@ def test_app_websocket_parameters(app: OldmanServer):
 
     @app.websocket("/ws")
     async def handler(request, ws):
-        seen.update(max_size=ws.ws_proto.max_message_size,
+        proto = ws.ws_proto  # max_size in earlier websockets versions
+        max_size = proto.max_message_size if hasattr(proto, "max_message_size") else proto.max_size
+        seen.update(max_size=max_size,
                     ping_timeout=ws.ping_timeout, ping_interval=ws.ping_interval)
         await ws.send("test")
 
