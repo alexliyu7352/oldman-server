@@ -2,37 +2,40 @@
 
 [English](https://github.com/alexliyu7352/oldman-server/blob/main/README.md) | 简体中文
 
-`oldman-server`（import 名 `oldman_server`）是带 C++ 原生 HTTP/1.1 主机（基于 Asio）的 Python Web 框架，主要配合 [oldman](https://github.com/alexliyu7352/oldman) 使用，也可单独使用。框架层从 Sanic 25.12.1 分叉而来（MIT）。
+**实测最快的 Python Web 框架，单台服务器每秒超过一百万个请求。C++ 内核，支持 epoll 和 io_uring，Sanic 项目可以平滑迁移。**
 
-在 Linux 上默认由原生主机服务：网络 IO、HTTP 解析与写出、查找请求的路由由 C++ 完成，中间件、异常处理、生命周期和业务代码仍在 Python 中执行，每个请求照旧在自己的 Task 里运行。单进程时 shard 是另外的线程，Python 端只有一个进程、一个普通 GIL 解释器和一个 uvloop 事件循环；多 worker 时按物理核分配：核够用时 shard 有自己的核，不够时在 worker 的 Python 线程上运行（同线程模式），见 [CPU 分配](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/native-host.md#cpu-分配)。
+oldman-server 是一个高性能的 Python 异步 Web 框架。它的 HTTP 服务器和路由查找用 C++ 编写，网络部分基于 Asio。中间件和 handler 使用标准的 Python `async`/`await`。同样使用 2 个 CPU 时，吞吐量是 FastAPI 的 7.5 倍、原版 Sanic 的 2.9 倍。
 
-## 性能
+本项目是 [oldman](https://github.com/alexliyu7352/oldman) 框架的服务器和核心，可以单独使用。
 
-**单台服务器每秒超过一百万个请求**：在 Intel Xeon Gold 6138 的 18 核上开 36 个 worker，本项目每秒处理 129 万个小 JSON 请求，是原版 Sanic（41 万）的 3.2 倍，99% 的请求在 1.2 ms 内完成。吞吐随核数增长（见[测量结果](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md#更多的核双路服务器wrk)）。
+## 特性
 
-与原版 Sanic 25.12.1 在同一台机器、同样的服务端 CPU 上配对对照，两边都用 uvloop（AMD Ryzen 7 3800X，Linux 5.15，CPython 3.14，2026-12-24）：
-
-| 场景 | 本项目 RPS | 原版 Sanic RPS | 倍数 |
-|---|---:|---:|---:|
-| 单进程（3 核），小 JSON | 168,329 | 75,460 | 2.23 |
-| 单进程（3 核），回显 1 KiB 请求体 | 134,938 | 64,631 | 2.09 |
-| 单进程（3 核），handler 等 1 ms 计时器 | 123,668 | 83,057 | 1.49 |
-| 4 个 worker（4 核），小 JSON | 316,752 | 98,544 | 3.17 |
-| 4 个 worker（4 核），回显 1 KiB 请求体 | 280,552 | 85,154 | 3.29 |
-| 4 个 worker（4 核），handler 等 1 ms 计时器 | 202,962 | 103,056 | 1.97 |
-| 2 个 worker（2 个 CPU），每个请求的网址都不同（`/user/<编号>`，wrk） | 186,838 | 56,352 | 3.32 |
-
-与其他 Python 框架（web-frameworks-benchmark 的应用与路由，wrk，按服务端 2 个 CPU 满载时的每请求 CPU）：本项目 0.1.3 为 10.3 µs，在测过的 14 个框架里排第一，Django-Bolt 0.14 为 12.6（同步 handler）与 13.4（async handler）、wred 0.15 为 12.9、oxapy 0.11.7 为 15.5、原版 Sanic 29.4、FastAPI 78.3；不经框架的裸函数 8.7 µs，以小幅差距排第一（weft 0.3.0 为 9.0、fastpysgi 0.6 为 10.5）。
-
-每请求 CPU、延迟、io_uring、静态文件、各阶段的变化与复现方法见[性能对照](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md)。
+- **单机每秒百万请求**：在 Intel Xeon Gold 6138 的 18 个核上运行 36 个 worker，每秒处理 129 万个小 JSON 请求，原版 Sanic 为 41 万。吞吐量随核数增长。
+- **高性能**：2 个 CPU 每秒 19.5 万个请求，4 个 CPU 每秒 38.7 万个，在测试的 14 个框架中都是最高，超过使用 Rust 服务器的 Django-Bolt、wred、oxapy、Emmett（Granian）和 Robyn。
+- **动态网址同样快**：每个请求的网址都不同时（`/user/<编号>`），每请求 CPU 时间与固定网址相同，吞吐量是原版 Sanic 的 3.3 倍。
+- **低延迟**：4 个 worker 返回小 JSON 时，p99 延迟为 1.0 ms，原版 Sanic 为 5.1 ms。
+- **C++ 内核**：网络收发、HTTP 解析、路由查找、multipart 表单解析和文件读取由 C++ 完成。
+- **支持 io_uring**：用 `NATIVE_REACTOR_BACKEND` 选择 epoll（默认）或 io_uring。系统不支持 io_uring 时自动改用 epoll。
+- **从 Sanic 平滑迁移**：路由、蓝图、中间件、信号、监听器、WebSocket 和流式响应的用法与 Sanic 相同。
+- **使用标准 CPython**：支持官方的 Python 3.12、3.13、3.14，不依赖自由线程版本或 PyPy。
+- **C++ 层直接响应**：`add_fixed_response()` 登记的固定响应，以及 `@native_cache()` 缓存命中的响应，都不执行 Python 代码。
+- **完整的异步语义**：每个请求运行在独立的 asyncio Task 中，支持 contextvars、取消、超时和背压。
+- **多进程管理**：内置 worker 管理器，支持零停机重启、运行中扩缩容、卡死检测、CPU 绑定和 worker 间的连接均衡。
+- **内置 CORS、HEAD 和 OPTIONS**：CORS 响应头由服务器直接附加，支持全局、蓝图和单个路由的策略。每个路由自动支持 HEAD 和 OPTIONS。
+- **预编译安装包**：提供 Linux x86_64 和 aarch64 的 wheel。macOS 和 Windows 可以安装纯 Python 版本，用于本地开发。
 
 ## 安装
 
 ```sh
-pip install oldman-server               # 或 uv add oldman-server
+pip install oldman-server
 ```
 
-Linux x86_64 与 aarch64（glibc 2.28 及以上）、CPython 3.12–3.14 有原生 wheel。macOS、Windows 等其他平台装的是兼容版：没有原生主机，由 asyncio 服务器服务，供本机开发和不追求性能的小服务使用。详见[安装](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/installation.md)。
+支持 Python 3.12 到 3.14。
+
+| 平台 | 服务器 | 用途 |
+|---|---|---|
+| Linux x86_64、aarch64（glibc 2.28 及以上） | C++ | 生产环境 |
+| macOS、Windows、其他 Linux（如 Alpine） | asyncio | 本地开发、小型服务 |
 
 ## 快速开始
 
@@ -49,25 +52,144 @@ async def index(request):
 
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=8000)   # 加 fast=True 则每个 CPU 一个 worker
+    app.run(host="0.0.0.0", port=8000)
 ```
 
-使用指南（路由、中间件、蓝图、信号、WebSocket、测试）是 [oldman 文档](https://alexliyu7352.github.io/oldman/)中的 oldman-server 一节，随 oldman 的下一个版本发布。应用类是 `OldmanServer`，配置环境变量前缀是 `OLDMAN_SERVER_`，日志名是 `oldman_server.*`。从 Sanic 迁移见[与 Sanic 的差异](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/differences.md)。
+```sh
+python app.py
+curl http://localhost:8000
+```
 
-本包只是服务器与请求路径上的核心框架。CORS 内置，在启动时配置、由服务器自己附加（见[配置](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/configuration.md#cors)）；HEAD 与 OPTIONS 由路由层为每个路由回答（见[配置](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/configuration.md#自动-head-与-options)）；worker manager 重启事件循环不再应答的 worker（见[配置](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/configuration.md#worker-存活监视)）；模板、OpenAPI、依赖注入这类配套不在包里，由上层框架（如 oldman）或应用自己提供。
+使用多个 CPU：
+
+```python
+app.run(host="0.0.0.0", port=8000, workers=4)    # 启动 4 个 worker
+app.run(host="0.0.0.0", port=8000, fast=True)    # 每个 CPU 一个 worker
+```
+
+生产环境的 worker 数量见[部署](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/deployment.md#worker-数)。
+
+使用 io_uring：
+
+```python
+app.config.NATIVE_REACTOR_BACKEND = "io_uring"
+```
+
+## 性能
+
+使用 [web-frameworks-benchmark](https://web-frameworks-benchmark.netlify.app/) 的三个路由，每个框架分配 2 个 CPU，wrk 256 个连接。测试环境为 AMD Ryzen 7 3800X、Linux 5.15、Python 3.14，测试日期 2026-12-24。
+
+| 框架 | 服务器 | 每秒请求数 | 每请求 CPU 时间 |
+|---|---|---:|---:|
+| **oldman-server 0.1.3** | **内置（C++）** | **194,942** | **10.3 µs** |
+| Django-Bolt 0.14（同步 handler） | Actix（Rust） | 157,986 | 12.6 µs |
+| wred 0.15 | weft 0.3.0（Rust） | 157,248 | 12.9 µs |
+| Django-Bolt 0.14（async handler） | Actix（Rust） | 147,964 | 13.4 µs |
+| oxapy 0.11.7 | oxapy（Rust） | 127,547 | 15.5 µs |
+| veil | veil（Rust） | 80,321 | 24.8 µs |
+| asgineer | uvicorn | 69,914 | 29.3 µs |
+| Sanic 25.12.1 | Sanic | 67,761 | 29.4 µs |
+| lihil | uvicorn | 66,226 | 31.1 µs |
+| BlackSheep | uvicorn | 59,521 | 34.1 µs |
+| Starlette | uvicorn | 53,768 | 37.6 µs |
+| Emmett | Granian（Rust） | 44,024 | 46.3 µs |
+| Robyn | Robyn（Rust） | 35,723 | 55.6 µs |
+| Litestar | uvicorn | 35,011 | 57.5 µs |
+| FastAPI | uvicorn | 25,885 | 78.3 µs |
+
+与原版 Sanic 25.12.1 使用相同 CPU 时的吞吐量倍数：
+
+| 场景 | 单进程 | 4 个 worker |
+|---|---:|---:|
+| 返回小 JSON | 2.23 | 3.17 |
+| 回显 1 KiB 请求体 | 2.09 | 3.29 |
+| handler 等待 1 ms | 1.49 | 1.97 |
+
+在双路 Xeon Gold 6138 服务器上，每个 worker 使用一个核（36 个 worker 时每个硬件线程一个），返回小 JSON 的每秒请求数：
+
+| worker 数 | oldman-server | Sanic | 倍数 |
+|---:|---:|---:|---:|
+| 1 | 54,023 | 13,607 | 3.97 |
+| 2 | 107,512 | 27,531 | 3.91 |
+| 18 | 834,561 | 245,323 | 3.40 |
+| 36 | 1,287,701 | 406,630 | 3.17 |
+
+测试方法、延迟、io_uring、静态文件的数据和复现命令见[性能对照](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md)。
+
+## 实现原理
+
+### 请求处理流程
+
+```text
+客户端 → [C++] 接收数据、解析 HTTP、查找路由 → [Python] 中间件、handler → [C++] 生成报文、发送 → 客户端
+```
+
+Python Web 服务器的吞吐量由每个请求消耗的 CPU 时间决定。uvicorn 这类服务器用 Python 实现协议层，处理一个请求需要在 C 和 Python 之间往返多次：收到数据、解析出 URL、解析出每个请求头、写出响应头和响应体，都会调用 Python 代码。
+
+oldman-server 从以下几个方面减少这部分开销：
+
+- **减少跨语言调用**：C++ 解析完请求后，一次性交给 Python。普通响应也只需要一次调用交回 C++。
+- **按需创建对象**：请求头、查询参数等 Python 对象在第一次访问时创建。
+- **批量处理**：事件循环每次被唤醒时，最多取出 64 个已经解析好的请求。
+- **缩短框架路径**：没有注册的中间件和信号不产生调用。路由、参数和已经收到的请求体在一次 C++ 调用中交给请求对象，常见响应头的编码结果会被缓存。
+- **调整垃圾回收**：提高年轻代的回收阈值，避免高并发时频繁触发全量回收。
+
+### 多核与 GIL
+
+oldman-server 有两种运行方式：
+
+| | 单进程 | 多进程（每个 CPU 一个 worker） |
+|---|---|---|
+| 网络收发和 HTTP 解析 | 独立的 C++ 线程，不持有 GIL | 与 Python 在同一个线程 |
+| Python 代码 | 主线程 | 每个进程各自的主线程 |
+| 多核利用 | C++ 线程与 Python 线程并行 | 每个进程占用一个 CPU |
+
+C++ 网络线程只处理原生数据，不访问 Python 对象。每个 worker 能分到两个以上物理核时，使用独立的网络线程。分不到时，网络收发与 Python 在同一个线程。
+
+### 为什么不使用自由线程
+
+自由线程（free-threading）的作用是让一个进程内的多个线程同时执行 Python 代码。HTTP 请求相互独立，每个 CPU 运行一个 worker 进程可以得到同样的并行效果。每个进程有自己的 GIL，请求从接收到响应都在同一个线程内完成，没有跨线程交接的开销。
+
+自由线程版本为了保证线程安全，执行单线程 Python 代码的速度更低，内存占用更高。[CPython 官方文档](https://docs.python.org/3/howto/free-threading-python.html)给出的平均性能损失在 x86-64 Linux 上约为 8%。部分第三方 C 扩展尚未适配自由线程。
+
+## 从 Sanic 迁移
+
+框架层来自 Sanic 25.12.1，测试由 Sanic 的测试集改写而来，共 1900 多个。迁移时替换以下名称：
+
+| Sanic | oldman-server |
+|---|---|
+| `from sanic import Sanic` | `from oldman_server import OldmanServer` |
+| `from sanic.response import json` | `from oldman_server.response import json` |
+| `SanicException` | `OldmanServerException` |
+| 环境变量 `SANIC_*` | `OLDMAN_SERVER_*` |
+
+sanic-ext、TLS、ASGI 和 `sanic` 命令已移除，JSON 默认使用 orjson。完整列表见[与 Sanic 的差异](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/differences.md)。
+
+## 不包含的功能
+
+| 功能 | 替代方案 |
+|---|---|
+| HTTPS、HTTP/2、HTTP/3 | nginx 等反向代理 |
+| 守护进程 | systemd |
+| 模板引擎、OpenAPI、依赖注入 | 在应用中集成第三方库 |
+| ASGI | 无 |
+
+systemd 和 nginx 的配置示例见[部署](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/deployment.md)。
 
 ## 文档
 
-| 页面 | 内容 |
-|---|---|
-| [安装](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/installation.md) | 原生 wheel 与兼容版、选择服务器、从源码构建 |
-| [配置](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/configuration.md) | 各项设置在原生主机上的行为、原生主机的设置、内存分配器 |
-| [原生主机](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/native-host.md) | 文件响应、监听 socket、多 worker、快速路径、固定响应与原生微缓存 |
-| [部署](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/deployment.md) | 放在 nginx 之后 |
-| [与 Sanic 的差异](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/differences.md) | 接口的差异、已移除的功能、行为修正、经原生主机时的差异 |
-| [性能对照](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md) | 与原版 Sanic 及其他 Python 框架的完整对照与复现命令 |
-| [开发](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/development.md) | 开发环境、测试与测量、发布、目录 |
+- [安装](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/installation.md)
+- [配置](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/configuration.md)
+- [部署](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/deployment.md)
+- [C++ 服务器](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/native-host.md)
+- [与 Sanic 的差异](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/differences.md)
+- [性能对照](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md)
+- [开发](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/development.md)
+
+路由、中间件、WebSocket 和测试的使用指南将随 oldman 的下一个版本发布在 [oldman 文档站](https://alexliyu7352.github.io/oldman/)。
 
 ## 许可证
 
-MIT（`LICENSE`）。框架层源自 Sanic 25.12.1，`oldman_server.routing` 源自 sanic-routing 23.12.0，`oldman_server.testing` 源自 sanic-testing 24.6.0，均为 MIT（各自的许可证在包内）；发布的 wheel 所含第三方代码（Asio、pybind11、liburing）的许可证见 `LICENSES/`，包的许可证表达式因此是 `MIT AND BSD-3-Clause AND BSL-1.0`。
+MIT。框架层、路由和测试客户端分别来自 Sanic 25.12.1、sanic-routing 23.12.0 和 sanic-testing 24.6.0，均为 MIT 许可。
+
+wheel 中包含 Asio、pybind11 和 liburing，许可证文件见 `LICENSES/`。包的许可证表达式为 `MIT AND BSD-3-Clause AND BSL-1.0`。
