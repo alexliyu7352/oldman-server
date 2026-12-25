@@ -23,6 +23,8 @@ All of it was measured on 2026-12-24 with oldman-server 0.1.3, its native extens
 | wrk, static file 4 KiB | 32,415 | 11,766 | 2.75 |
 | wrk, static file 256 KiB | 10,787 | 6,819 | 1.58 |
 
+On a server with more cores, 36 workers on 18 cores answer 1,287,701 small JSON requests per second (stock Sanic 406,630): see [More cores](#more-cores-a-server-with-two-cpus-wrk).
+
 Server CPU per request is lower than stock Sanic's everywhere (0.30–0.64 times stock Sanic's). With a new connection per request neither side fills its cores, so that ratio also depends on the client; by CPU per request oldman-server needs half as much.
 
 `9b600a7`–`6fcf554` on 2026-10-26: fewer memory allocations per request on the shards, a few trims of the fast path, and the request object the native host hands to Python changed from a pybind11 class to a plain C extension type. A plain function attached directly to the native host no longer goes through a Task; in same-thread mode the shard calls it and writes the answer back from within the connection loop (framework handlers still each run in a Task). Compared with 2026-10-25, echo improved the most (1.42 → 1.57).
@@ -151,6 +153,50 @@ Setting up and closing a connection (mostly the kernel's TCP cost) is far more e
 | Stock Sanic, 4 workers | 11,766 | 334.2 | 6,819 | 572.5 |
 
 Before `378f09e`, `file()` (which `app.static` also uses) read the whole file into Python bytes and the native host copied it again to write it out: the file contents were copied in memory several times, and large blocks of memory were allocated anew for every response (page faults and allocation took about 30% of the CPU in the profile). The 256 KiB file was therefore 14% slower than stock Sanic with 4 workers (6,092 vs 7,057, CPU per request 655.5 vs 555.9 µs). Now files of 128 KiB and more bypass Python: the native host's file thread reads them and the shard writes them directly to the connection (the same as `file_stream()`), which made it 1.42 times stock Sanic right after that change. Reading smaller files into the response is actually cheaper (compared size by size, the two approaches break even at about 100 KiB), so that stays.
+
+## More cores: a server with two CPUs (wrk)
+
+The machine above has 8 cores. This section was measured on 2026-12-24 on a server with two Intel Xeon Gold 6138 (20 cores and 40 threads each), Ubuntu 22.04, Linux 5.15, with the same CPython and uvloop. It compares the 0.1.3 wheel with 0.1.1 and with stock Sanic 25.12.1 (ujson 6.1.0).
+
+- 1, 2 and 18 workers have one physical core each; 36 workers share 18 cores, one on each hardware thread. In all four cases oldman-server chooses same-thread mode by itself (see [CPU allocation](native-host.md#cpu-allocation)).
+- wrk keeps 64 connections per worker for 1 and 2 workers and 32 for 18 and 36. Each window is 1 second of warm-up and 5 seconds of measurement. The numbers are averages of two rounds, which differ by at most 2%; 0.1.1 and stock Sanic with 36 workers were measured once.
+- Other programs used at most 0.08 CPUs of the server's cores.
+
+| Scenario | 0.1.3 RPS | 0.1.1 RPS | Stock Sanic RPS | 0.1.3 / stock | CPU per request µs, 0.1.3 / stock |
+|---|---:|---:|---:|---:|---:|
+| 1 worker, small JSON | 54,023 | 44,663 | 13,607 | 3.97 | 18.8 / 74.6 |
+| 1 worker, echo 1 KiB | 55,771 | 49,072 | 12,418 | 4.49 | 18.2 / 82.0 |
+| 1 worker, a different URL in every request | 55,941 | 31,389 | 13,325 | 4.20 | 18.1 / 76.4 |
+| 2 workers, small JSON | 107,512 | 89,227 | 27,531 | 3.91 | 18.8 / 73.9 |
+| 2 workers, echo 1 KiB | 112,095 | 98,655 | 25,611 | 4.38 | 18.2 / 80.5 |
+| 2 workers, a different URL in every request | 112,966 | 63,672 | 27,112 | 4.17 | 18.2 / 75.1 |
+| 18 workers, small JSON | 834,561 | 706,324 | 245,323 | 3.40 | 22.1 / 75.8 |
+| 18 workers, echo 1 KiB | 855,444 | 765,390 | 226,202 | 3.78 | 21.7 / 82.4 |
+| 18 workers, a different URL in every request | 869,089 | 522,164 | 240,643 | 3.61 | 21.3 / 77.1 |
+| 36 workers, small JSON | 1,287,701 | 1,056,572 | 406,630 | 3.17 | 27.5 / 90.0 |
+| 36 workers, echo 1 KiB | 1,247,443 | 1,108,356 | 367,880 | 3.39 | 28.4 / 99.8 |
+| 36 workers, a different URL in every request | 1,270,356 | 852,928 | 392,569 | 3.24 | 27.9 / 93.8 |
+
+- **Throughput grows with the cores**: small JSON reaches 183,385, 371,085, 558,174 and 834,561 RPS with 4, 8, 12 and 18 workers (4, 8 and 12 measured once).
+- **Latency at full load**: the p99 is 1.0–1.8 ms for oldman-server 0.1.3 and 4.7–10.3 ms for stock Sanic.
+- **The ratios with 1 and 2 workers cannot be compared with those with 18 and 36.** With 1 and 2 workers wrk runs on the same CPU as the server; with 18 and 36 it needs the other CPU, and the data of every request crosses between the two. That costs both servers 3–4 µs per request, which weighs more on the faster one: with 2 workers and small JSON, moving wrk to the other CPU changes the ratio from 3.98 to 3.42.
+- With 36 workers wrk uses 31–34 of its 36 hardware threads for oldman-server, so 1.29 million RPS is not necessarily the server's limit.
+
+### Same-thread mode and shard threads on the same 18 cores
+
+oldman-server 0.1.3 with 576 connections, 3-second windows, two rounds in opposite order. The last column is a handler that waits 1 ms twice and computes for about 0.3 ms in Python, closer to a page that queries a database.
+
+| Layout | Small JSON | A different URL in every request | Waits and computes |
+|---|---:|---:|---:|
+| 18 workers, same-thread mode (default) | 848,475 | 869,969 | 56,320 |
+| 9 workers × (1 Python thread + 1 shard) | 547,081 | 553,329 | 29,781 |
+| 6 workers × (1 + 2) | 429,974 | 459,396 | 20,104 |
+| 4 workers × (1 + 3), 16 cores | 288,155 | 313,521 | 13,297 |
+| 9 workers, same-thread mode, 9 cores in use | 427,303 | 438,292 | 28,579 |
+
+- **To use a whole machine, run as many workers as it has cores.** Same-thread mode then answers 55–89% more requests than the best layout with shard threads.
+- The work divides differently for every handler. With one shard per worker, small JSON costs the Python thread and the shard about the same CPU, while the handler that computes costs the Python thread about 300 µs and the shard about 25 µs. A core reserved for the network is then mostly idle, and one such core could serve about twelve that run Python. In same-thread mode every core does whichever work is waiting, so no ratio has to be chosen.
+- Shard threads help when the number of workers is fixed and cores are left over: 9 workers with a shard each answer 28% more small JSON requests than 9 workers without, on twice the cores, but only 4% more when the handler computes.
 
 ## Other Python frameworks (wrk)
 
@@ -334,7 +380,7 @@ Throughput went up in every cell. The marked rises in main thread µs are not sl
 ## Not covered
 
 - A reverse proxy such as nginx in front: the proxy's own cost is the same for both sides; for how requests are spread over multiple workers behind nginx see [Deployment](deployment.md#behind-nginx).
-- More than 4 cores: on this 8-core machine the server gets at most 4 cores (the client has the other 4), so a server with more cores cannot be measured here.
+- The other Python frameworks on more than 4 cores: on the 8-core machine the server gets at most 4 cores (the client has the other 4), and on the [server with two CPUs](#more-cores-a-server-with-two-cpus-wrk) only oldman-server and stock Sanic were measured.
 - TLS, HTTP/2, HTTP/3: oldman-server serves only plain HTTP/1.1; TLS is terminated by a front proxy.
 - The cost of client libraries (Redis, MySQL, HTTP clients): the same for any framework, not counted.
 
