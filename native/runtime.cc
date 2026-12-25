@@ -171,12 +171,16 @@ public:
     }
     ~FileThreads() { close(); }
     void post(std::function<void()> job) {
-        {
-            std::lock_guard lock(mutex_);
-            jobs_.push_back(std::move(job));
-        }
-        ready_.notify_one();
+        add(std::move(job));
+        wake_one();
     }
+    // post() in two steps, for a caller that holds a lock the jobs take: it
+    // wakes a thread for each job added, once it has released the lock.
+    void add(std::function<void()> job) {
+        std::lock_guard lock(mutex_);
+        jobs_.push_back(std::move(job));
+    }
+    void wake_one() { ready_.notify_one(); }
     // Runs what is queued, then ends the threads.
     void close() {
         {
@@ -530,16 +534,21 @@ int AsioRuntime::fd() const { return p->notify_fd; }
 void AsioRuntime::submit_file(uint64_t id, int operation, std::string path, uint64_t offset, int64_t length) {
     if (operation < FileOperation::file_stat || operation > FileOperation::file_open)
         throw std::invalid_argument("unknown file operation");
-    std::lock_guard lock(p->mutex);
-    if (p->status.state != 1) throw std::runtime_error("runtime not accepting work");
-    p->files->post([impl = p.get(), id, operation, path = std::move(path), offset, length] {
-        auto result = execute_file(id, operation, path, offset, length);
-        {
-            std::lock_guard lock(impl->mutex);
-            impl->file_results.push_back(std::move(result));
-        }
-        impl->notify();
-    });
+    {
+        std::lock_guard lock(p->mutex);
+        if (p->status.state != 1) throw std::runtime_error("runtime not accepting work");
+        p->files->add([impl = p.get(), id, operation, path = std::move(path), offset, length] {
+            auto result = execute_file(id, operation, path, offset, length);
+            {
+                std::lock_guard lock(impl->mutex);
+                impl->file_results.push_back(std::move(result));
+            }
+            impl->notify();
+        });
+    }
+    // Without the lock: on a busy CPU the woken thread runs at once, and it
+    // would only wait for the lock that its result needs.
+    p->files->wake_one();
 }
 std::vector<FileResult> AsioRuntime::drain_files(size_t count) {
     std::vector<FileResult> out;
