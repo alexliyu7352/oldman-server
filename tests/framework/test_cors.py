@@ -678,6 +678,36 @@ def test_the_default_changes_before_the_answer_is_written(app: OldmanServer, way
             assert allow_origin(response) == (A if who == A else None)
 
 
+def test_a_fixed_response_with_the_settings_of_the_application(app: OldmanServer):
+    """What its cors= leaves out is that of the settings of now."""
+    app.config.CORS_ORIGINS = "*"
+
+    @app.get("/change")
+    async def change(request):
+        try:
+            with app.amend():
+                app.config.CORS_ORIGINS = request.args.get("to")
+        except ValueError:
+            return text("invalid")
+        return text("changed")
+
+    @app.get("/route", cors=CORS(expose="x-one"))
+    async def route(request):
+        return text("ok")
+
+    app.add_fixed_response("/fixed", "ok", cors=CORS(expose="x-one"))
+    app.add_fixed_response("/none", "ok", cors=False)
+    with ReusableClient(app) as client:
+        for to, allowed in ((A, A), ("nonsense", A), (B, B), ("*", "*"), (A, A)):
+            _, response = client.get(f"/change?to={to}")
+            assert response.text == ("invalid" if to == "nonsense" else "changed")
+            for path in ("/fixed", "/route", "/none"):
+                for who in (A, B):
+                    _, response = client.get(path, headers=origin(who))
+                    assert allow_origin(response) == (
+                        allowed if path != "/none" and allowed in (who, "*") else None), (path, to)
+
+
 @pytest.mark.parametrize("before", [A, None])
 def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, before):
     """Those of fixed responses and of responses that the host keeps too."""

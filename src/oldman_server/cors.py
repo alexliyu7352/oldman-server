@@ -343,7 +343,12 @@ def compile(app: OldmanServer) -> None:
         failure, settings = error, None
         default = before.policy(0) if before is not None else None
     policies: list[Policy | None] = [None] if before is None else [*before.policies]
-    index = {policy: number for number, policy in enumerate(policies)}
+    # The native host has the numbers of the fixed responses from its start, so
+    # each has a place of its own (1: none), where its policy changes. (They
+    # are never under way.)
+    fixed = {path: before.fixed.get(path, 1) if before is not None else 1 for path in app._fixed_cors}
+    places = {number for number in fixed.values() if number != 1}
+    index = {policy: number for number, policy in enumerate(policies) if number + 1 not in places}
 
     def position(policy: Policy | None) -> int:
         if policy not in index:
@@ -351,32 +356,34 @@ def compile(app: OldmanServer) -> None:
             policies.append(policy)
         return index[policy]
 
-    default_index = position(default)
-
-    def code(option: Any, where: str, former: int) -> int:
+    def resolve(option: Any, where: str, former: int) -> Policy | None:
         nonlocal failure
-        if option is None or option is True:
-            return 0
         if settings is not None:
             try:
-                # Not 0 where it is the same as the default: that can change
-                # before the native host writes the answer.
-                return position(_resolve(option, settings, default, where)) + 1
+                return _resolve(option, settings, default, where)
             except Exception as error:
                 failure = failure or error
-        # 0 was the default of the table before
-        return former or (before.default + 1 if before is not None else 1)
+        return before.policy(former) if before is not None else None
 
+    default_index = position(default)
     route_policies = False
     for route in app.router.routes:
         extra = route.extra
-        extra.cors_code = code(getattr(extra, "cors", None), f"the route {route.name}",
-                               getattr(extra, "cors_code", 1))
+        option = getattr(extra, "cors", None)
+        # Not 0 for a policy that is the same as the default: that can change
+        # before the native host writes the answer.
+        extra.cors_code = 0 if option is None or option is True else position(
+            resolve(option, f"the route {route.name}", getattr(extra, "cors_code", 1))) + 1
         route_policies = route_policies or extra.cors_code != 0
-    fixed = {}
     for path, option in app._fixed_cors.items():
-        fixed[path] = code(option, f"the fixed response {path}",
-                           before.fixed.get(path, 1) if before is not None else 1)
+        policy = resolve(option, f"the fixed response {path}", fixed[path])
+        if option is False:
+            fixed[path] = 1
+        elif fixed[path] == 1:
+            policies.append(policy)
+            fixed[path] = len(policies)
+        else:
+            policies[fixed[path] - 1] = policy
     app._cors_table = (None if all(policy is None for policy in policies)
                        else CorsTable(policies, default_index, route_policies, fixed))
     if failure is not None:
