@@ -156,6 +156,44 @@ def test_a_worker_whose_loop_blocks_is_killed_and_replaced(tmp_path):
 
 
 @reads_proc
+@pytest.mark.parametrize("own", [
+    "asyncio.get_running_loop().add_signal_handler(signal.SIGUSR2, called)",
+    "signal.signal(signal.SIGUSR2, called)",
+    "pass",
+])
+def test_the_application_s_own_handler_of_the_signal(tmp_path, own):
+    """It is called, more than once; without one the worker goes on as well."""
+    process, port = start(
+        tmp_path,
+        f"""
+        import signal
+
+        def called(*_):
+            print("own handler", flush=True)
+
+        @app.before_server_start
+        async def handle(app):
+            {own}
+        """,
+        timeout=30,
+    )
+    try:
+        output = read_until(process, b"worker ready", count=2)
+        pid = int(get(port))
+        for _ in range(2):
+            os.kill(pid, health.DUMP_SIGNAL)
+            if own != "pass":
+                output += read_until(process, b"own handler", count=1)
+        time.sleep(0.2)
+        os.kill(pid, 0)  # it is there
+        text = stop(process, output)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert text.count("worker ready") == 2 and process.returncode == 0, text
+
+
+@reads_proc
 def test_a_restarted_worker_is_watched_again(tmp_path):
     marker = tmp_path / "blocked"
     process, port = start(

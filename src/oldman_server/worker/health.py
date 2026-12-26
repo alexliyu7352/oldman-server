@@ -86,8 +86,11 @@ class Heartbeat:
             return None
         if DUMP_SIGNAL is not None:
             # Written by the C handler even while the event loop is blocked:
-            # what it was blocked in reaches the logs before the kill.
-            faulthandler.register(DUMP_SIGNAL, all_threads=True, chain=False)
+            # what it was blocked in reaches the logs before the kill. A handler
+            # of the application for the signal (set in before_server_start,
+            # say) is called as well; the default action would end the worker.
+            own = signal.getsignal(DUMP_SIGNAL) not in (signal.SIG_DFL, signal.SIG_IGN)
+            faulthandler.register(DUMP_SIGNAL, all_threads=True, chain=own)
         return cls(loop, slots, number, seconds)
 
     def beat(self) -> None:
