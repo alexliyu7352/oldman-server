@@ -2198,7 +2198,8 @@ class OldmanServer(
         Typically, once an application has started and is running, you cannot
         make certain changes, like adding routes, middleware, or signals. This
         context manager allows you to make those changes, and then finalizes
-        the app again when the context manager exits.
+        the app again when the context manager exits. If the body raises, what
+        it has changed until then stays, and the app goes on serving.
 
         Yields:
             None
@@ -2218,11 +2219,16 @@ class OldmanServer(
                 self.router.reset()
             if do_signal_router:
                 self.signal_router.reset()
-            yield
-            if do_signal_router:
-                self.signalize(cast(bool, self.config.TOUCHUP))
-            if do_router:
-                self.finalize()
+            try:
+                yield
+            finally:
+                # Neither router finds anything until it is final again.
+                try:
+                    if do_signal_router:
+                        self.signalize(cast(bool, self.config.TOUCHUP))
+                finally:
+                    if do_router:
+                        self.finalize()
 
     def finalize(self) -> None:
         """Finalize the routing configuration for the application.

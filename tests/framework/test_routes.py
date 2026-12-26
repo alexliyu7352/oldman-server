@@ -13,7 +13,7 @@ from oldman_server.testing.testing import TestClient
 
 from oldman_server import Blueprint, OldmanServer
 from oldman_server.constants import HTTP_METHODS
-from oldman_server.exceptions import NotFound, OldmanServerException, ServerError, URLBuildError
+from oldman_server.exceptions import InvalidSignal, NotFound, OldmanServerException, ServerError, URLBuildError
 from oldman_server.request import Request
 from oldman_server.response import empty, json, text
 
@@ -1348,6 +1348,40 @@ def test_a_route_added_while_serving_takes_a_url_already_seen(app: OldmanServer)
         assert client.post("/change")[1].text == "/items/7"
         for path, after in (("/items/7", "the seven"), ("/items/8", "number 8"), ("/items/x", "item x")):
             assert client.get(path)[1].text == after
+
+
+@pytest.mark.parametrize("failure", ["exception", "route that exists", "signal"])
+def test_app_amend_that_fails_leaves_the_application_serving(app: OldmanServer, failure):
+    signalled = []
+
+    @app.signal("orders.order.paid")
+    async def paid():
+        signalled.append(True)
+
+    @app.get("/plain")
+    async def plain(request):
+        await request.app.dispatch("orders.order.paid")
+        return text("plain")
+
+    @app.post("/change")
+    async def change(request):
+        with pytest.raises((LookupError, RouteExists, InvalidSignal)):
+            with request.app.amend():
+                request.app.add_route(lambda request: text("late"), "/late", name="late")
+                if failure == "exception":
+                    raise LookupError
+                if failure == "route that exists":
+                    request.app.add_route(plain, "/plain", name="again")
+                request.app.add_signal(paid, "no.signal")
+        return text("changed")
+
+    with ReusableClient(app) as client:
+        for _ in range(2):  # the second one adds a route that exists
+            assert client.get("/plain")[1].text == "plain"
+            assert client.post("/change")[1].text == "changed"
+            assert client.get("/late")[1].text == "late"
+        assert client.get("/plain")[1].text == "plain"
+    assert len(signalled) == 3
 
 
 @pytest.mark.parametrize("options, asked", [({}, 1), ({"cache_match": False}, 2)])
