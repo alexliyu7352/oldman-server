@@ -186,6 +186,29 @@ def test_a_protocol_error_knows_no_origin():
     assert header(bad, "vary") == ["Origin"]
 
 
+STREAMED_ERROR = PROTOCOL_ERROR + '''
+    from oldman_server import CORS
+    from oldman_server.exceptions import BadRequest
+
+    @app.get("/own", cors=CORS(origins="https://b.example"))
+    async def own(request):
+        return text("own")
+
+    @app.exception(BadRequest)
+    async def bad_request(request, exception):
+        response = await request.respond(status=400, content_type="text/plain", headers={"content-length": "3"})
+        await response.send("bad")
+        await response.eof()
+'''
+
+
+def test_a_streamed_protocol_error_has_the_default_policy():
+    results, _ = run(STREAMED_ERROR)
+    (bad,) = results
+    assert bad[0] == "HTTP/1.1 400 Bad Request"
+    assert header(bad, "vary") == ["Origin"]
+
+
 def test_cors_checks_are_compiled_in_only_where_they_apply():
     """OptionalCors leaves the native fast path's CORS checks out unless a
     route has a policy of its own. Those of the methods that all applications

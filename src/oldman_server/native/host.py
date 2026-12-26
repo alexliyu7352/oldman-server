@@ -452,6 +452,28 @@ class _BufferedExchange:
         raise self.failure
 
     @property
+    def request(self):
+        """Http.request: the one this answers, whichever task asks (another
+        one may send a streamed response); None if it cannot be told."""
+        request = Request._current.get(None)
+        if request is None or request.stream is not self:
+            # The task of a handler that has suspended.
+            entry = _engine._application_tasks.get(self.native.request_id)
+            request = entry and entry[0].get_context().get(Request._current)
+            if not request or request.stream is not self:
+                return None
+        return request
+
+    def _cors_code(self):
+        """The CORS policy of the request's route (see _with_cors)."""
+        if not _cors_codes:
+            return 0
+        request = self.request
+        if request is None:
+            return 1  # none: the default one may allow what the route's does not
+        return getattr(request.route.extra, "cors_code", 0) if request.route is not None else 0
+
+    @property
     def send(self):
         """Http.send: None once the response is complete, so that
         BaseHTTPResponse.send ignores a final empty send and rejects data."""
@@ -499,15 +521,8 @@ class _BufferedExchange:
         # The framework's stage while a response is being sent: errors can no longer
         # produce an error response, only end the connection.
         self.streaming, self.stage = "open", Stage.RESPONSE
-        kind = STREAM_START
-        if _cors_codes:
-            # The CORS policy of the request's route (see _with_cors).
-            request = Request._current.get(None)
-            route = request.route if request is not None else None
-            if route is not None:
-                kind |= getattr(route.extra, "cors_code", 0) << 8
         await _engine.stream_send(
-            self.native.request_id, self.native.shard, kind, first, status,
+            self.native.request_id, self.native.shard, STREAM_START | self._cors_code() << 8, first, status,
             tuple(headers), int(lengths[0]) if lengths else -1)
 
     async def _stream_more(self, data, end_stream):
@@ -919,6 +934,7 @@ class NativeApplication:
             request = self._request_class(b"*", Header({}), "1.1", "NONE", transport, app)
         exchange = _BufferedExchange(b"", self.max_response_bytes, native)
         request.stream = exchange
+        token = Request._current.set(request)
         try:
             request_middleware = not isinstance(exception, (ServiceUnavailable, RequestCancelled))
             try:
@@ -930,6 +946,7 @@ class NativeApplication:
                 _log_access(request, exchange, started)
             return result
         finally:
+            Request._current.reset(token)
             if exchange.response is not None:
                 exchange.response.stream = None
 

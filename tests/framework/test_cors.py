@@ -390,6 +390,75 @@ def test_a_streamed_response_of_a_route_policy(app: OldmanServer):
     assert response.headers["access-control-allow-credentials"] == "true"
 
 
+@pytest.mark.parametrize("factory", [None, "wraps"])
+@pytest.mark.parametrize("responds", [True, False], ids=["responds", ""])
+@pytest.mark.parametrize("by", ["task", "request"])
+def test_a_stream_that_others_send_has_the_policy_of_its_route(app: OldmanServer, by, responds, factory):
+    """A task without a request, or the handler of another one, such as those
+    that hand on messages, sends the first piece."""
+    app.config.CORS_ORIGINS = "*"
+    waiting = []
+
+    async def give():
+        while waiting:
+            request, response, done = waiting.pop()
+            if response is None:
+                response = await request.respond(content_type="text/plain")
+            await response.send("given")
+            await response.eof()
+            done.set()
+
+    async def wait(request):
+        response = None if responds else await request.respond(content_type="text/plain")
+        done = asyncio.Event()
+        waiting.append((request, response, done))
+        await done.wait()
+
+    @app.before_server_start
+    async def others(app):
+        async def send():
+            while True:
+                await asyncio.sleep(0.01)
+                if waiting and by == "task":
+                    await give()
+                elif waiting:
+                    reader, writer = await asyncio.open_connection("127.0.0.1", app.ctx.port)
+                    writer.write(b"GET /give HTTP/1.1\r\nhost: a\r\norigin: null\r\nconnection: close\r\n\r\n")
+                    assert b"access-control-allow-origin: *" in (await reader.read()).lower()
+                    writer.close()
+
+        app.ctx.others = asyncio.create_task(send())
+        if factory:  # the request is only known in the inner task
+            loop = asyncio.get_running_loop()
+
+            async def inside(coro):
+                return await asyncio.Task(coro, loop=loop)
+
+            loop.set_task_factory(lambda loop, coro, **kwargs: asyncio.Task(inside(coro), loop=loop, **kwargs))
+
+    @app.get("/give")
+    async def give_now(request):
+        await give()
+        return text("")
+
+    app.add_route(wait, "/its-own", name="own", cors=CORS(origins=A))
+    app.add_route(wait, "/closed", name="closed", cors=False)
+    app.add_route(wait, "/default", name="default")
+    with ReusableClient(app) as client:
+        app.ctx.port = client.port
+        for path, expected in {"/its-own": (A, None), "/closed": (None, None), "/default": ("*", "*")}.items():
+            found = []
+            for who in (A, B):
+                _, response = client.get(path, headers=origin(who))
+                assert response.text == "given"
+                found.append(allow_origin(response))
+            if factory and native_server(app.config):
+                # No policy rather than one that allows more.
+                assert found in ([*expected], [None, None])
+            else:
+                assert found == [*expected]
+
+
 def test_cached_responses_get_each_origin_its_own(app: OldmanServer):
     app.config.CORS_ORIGINS = f"{A}, {B}"
     calls = []
