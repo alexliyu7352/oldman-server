@@ -111,10 +111,8 @@ class ServerConfig:
     # CORS (oldman_server.cors.CorsTable.native): the policies (index 0 none),
     # the default's index, and whether a route has its own (then only Python
     # answers preflights). A decision names its policy in its kind's high bits
-    # (kind | cors << 8; 0 the default, n policy n - 1). Empty: off.
-    cors_policies: tuple = ()
-    cors_default: int = 0
-    cors_route_policies: bool = False
+    # (kind | cors << 8; 0 the default, n policy n - 1). No policies: off.
+    cors: tuple = ((), 0, False)
     # The reason phrase of each status: oldman_server.helpers.STATUS_CODES,
     # the table the asyncio server writes status lines from too.
     reason_phrases: tuple = tuple((status, phrase.decode()) for status, phrase in STATUS_CODES.items())
@@ -496,7 +494,7 @@ class Engine:
 
     async def _start(self):
         c = self.config
-        server = _native.ServerConfig()
+        self._server_config = server = _native.ServerConfig()
         for key, value in vars(c.server).items():
             setattr(server, key, value)
         if self._same_thread and self._application_handler_sync and self._application_inline:
@@ -1337,13 +1335,10 @@ class Engine:
             self._native.close_fd()
         _native.clear_application_state(self)
 
-    def set_cors(self, fields):
-        """The CORS table of its server from now on: ServerConfig's cors_*
-        fields (oldman_server.cors.CorsTable.native)."""
-        server = _native.ServerConfig()
-        for key, value in fields.items():
-            setattr(server, key, value)
-        self._native.set_cors(server, self._server_generation)
+    def set_cors(self, table):
+        """The CORS table (ServerConfig.cors) from the next response on, also
+        while the server starts: it shares that of its configuration."""
+        self._server_config.cors = table
 
     def abandon(self):
         """Stop a persistent Engine's network server without its event loop, when

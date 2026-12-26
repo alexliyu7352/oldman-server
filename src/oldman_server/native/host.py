@@ -1490,10 +1490,13 @@ async def open_engine(app, config, *, python_cpus=()):
     if not app.state.is_started:
         app._cors_table = cors_compile(app)
     table = app._cors_table
-    if table is not None:
-        fixed = tuple((path, *response, table.fixed.get(path, 0))
+    sent = table.native() if table is not None else config.server.cors
+    if sent[0] or app._fixed_cors:
+        # Without a table their options are all cors=False: no policy (1).
+        codes = table.fixed if table is not None else dict.fromkeys(app._fixed_cors, 1)
+        fixed = tuple((path, *response, codes.get(path, 0))
                       for path, response in app.fixed_responses.items())
-        config = replace(config, server=replace(config.server, fixed_responses=fixed, **table.native()))
+        config = replace(config, server=replace(config.server, fixed_responses=fixed, cors=sent))
     max_response = config.server.max_response_bytes
     if app.state.is_started:
         adapter = NativeApplication(app, max_response)
@@ -1519,16 +1522,18 @@ async def open_engine(app, config, *, python_cpus=()):
             return adapter_now().error(native)
         settles = True
     def update_cors(finalized):
-        """app.finalize() while this Engine serves, as after app.amend(): the
-        routes may have other CORS policies now."""
+        """app.finalize() while this Engine starts or serves, as after
+        app.amend(): the routes may have other CORS policies now."""
+        nonlocal sent
         engine, table = _engine, app._cors_table
-        if finalized is not app or table is None or engine.closed:
+        if finalized is not app or table is None or engine.closed or (now := table.native()) == sent:
             return
+        sent = now
+        engine.set_cors(now)
         if adapter is not None and adapter._cors_codes != table.route_policies:
             adapter.compile_cors()
             if adapter._flat:
                 engine._application_handler = adapter.entry
-        engine.set_cors(table.native())
     def opened(engine):
         # Requests can arrive while the server starts (a worker sharing a unix
         # socket, say): the handlers reach the Engine through _engine.
@@ -1536,6 +1541,7 @@ async def open_engine(app, config, *, python_cpus=()):
         _engine = engine
         _compat.native_files = _NativeFiles(engine)
         _compat.native_cors = update_cors
+        update_cors(app)  # changed since `config` was made
         if python_cpus:
             confine(python_cpus)
 

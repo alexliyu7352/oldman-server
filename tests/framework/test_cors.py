@@ -619,3 +619,33 @@ def test_a_route_added_after_create_server(app: OldmanServer):
 
     app.add_route(handler, "/m", name="a", cors=CORS(origins=A))
     assert asyncio.run(main()) == ([True, False], [False, True])
+
+
+@pytest.mark.parametrize("before", [A, None])
+def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, before):
+    """Those of fixed responses and of responses that the host keeps too."""
+    if before:
+        app.config.CORS_ORIGINS = before
+
+    @app.get("/change")
+    async def change(request):
+        with app.amend():
+            app.config.CORS_ORIGINS = "*"
+        return text("changed")
+
+    @app.get("/kept", cors=CORS(origins=A) if before else False)
+    @native_cache(30)
+    async def kept(request):
+        return text("kept")
+
+    app.add_fixed_response("/fixed", "fixed", cors=CORS(origins=A) if before else False)
+    app.add_fixed_response("/fixed-default", "fixed")
+    with ReusableClient(app) as client:
+        for default in (before, "*"):
+            for path in ("/kept", "/kept", "/fixed"):
+                for who in (A, B):
+                    _, response = client.get(path, headers=origin(who))
+                    assert allow_origin(response) == (A if before and who == A else None), path
+            _, response = client.get("/fixed-default", headers=origin(A))
+            assert allow_origin(response) == default
+            client.get("/change")

@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -125,6 +126,7 @@ struct CorsPolicy {
     bool vary = false;         // an echoed origin: Vary: Origin on every response
     std::string preflight;     // a preflight's Allow-Methods, Allow-Headers and Max-Age lines
     bool reflect_headers = false;  // Allow-Headers echoes Access-Control-Request-Headers
+    bool operator==(const CorsPolicy&) const = default;
 };
 // CORS (oldman_server.cors), off without policies: the policies (index 0
 // none), the index of the one a response gets when its decision names none
@@ -132,9 +134,34 @@ struct CorsPolicy {
 // has a policy of its own, so that only Python, which routes, can answer a
 // preflight; otherwise the host answers it.
 struct CorsTable {
-    std::vector<CorsPolicy> policies;
+    std::vector<std::shared_ptr<const CorsPolicy>> policies;
     unsigned default_index = 0;
     bool route_policies = false;
+};
+// The table in use, and those it replaced: a shard may still read one of
+// them, so they stay. A ServerConfig shares it with its copies and with the
+// server that is made of it: a change applies from the next response on, also
+// while that server starts.
+class CorsTables {
+public:
+    const CorsTable& get() const { return *current.load(std::memory_order_acquire); }
+    // Routes were added, or the settings are others. The policies of the
+    // table before keep their indexes: responses under way have these.
+    void set(CorsTable table) {
+        std::lock_guard lock(mutex);
+        // An equal policy is shared: only what is new takes memory.
+        const auto& before = get().policies;
+        for (size_t i = 0; i < std::min(before.size(), table.policies.size()); ++i)
+            if (*before[i] == *table.policies[i]) table.policies[i] = before[i];
+        tables.push_back(std::make_unique<const CorsTable>(std::move(table)));
+        current.store(tables.back().get(), std::memory_order_release);
+    }
+
+private:
+    const CorsTable none;
+    std::mutex mutex;
+    std::vector<std::unique_ptr<const CorsTable>> tables;
+    std::atomic<const CorsTable*> current{&none};
 };
 struct ServerConfig {
     unsigned http_port = 0;
@@ -196,7 +223,7 @@ struct ServerConfig {
     // decision) and answer requests for the same target with it until it
     // expires (see Service::stored_response).
     bool response_cache = false;
-    CorsTable cors;  // as it starts: see NetworkServer::set_cors
+    std::shared_ptr<CorsTables> cors = std::make_shared<CorsTables>();
     // Same-thread mode only: the direct call to Python (see InlineCall) and
     // what it needs, set by the Python bridge, whose objects these are (the
     // Python side keeps them alive while the server runs): the Engine, its
@@ -322,9 +349,6 @@ public:
     void stop();
     // A graceful stop's first step: see Service::drain.
     void drain();
-    // The CORS table from now on: routes were added while it serves. The
-    // policies of the one before keep their indexes.
-    void set_cors(CorsTable table);
     std::vector<RequestEvent> drain(size_t count);
     void resolve_batch(std::vector<RequestDecision> decisions);
     // Resumes the connections of the batch Python has run (BatchSlot).

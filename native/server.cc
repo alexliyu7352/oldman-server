@@ -312,10 +312,6 @@ struct QueueFull : std::runtime_error {
 };
 struct Shared {
     ServerConfig config;
-    // The CORS table in use: the configuration's, or the last one of
-    // set_cors(). A shard may still read one that was replaced, so they stay.
-    std::atomic<const CorsTable*> cors{&config.cors};
-    std::vector<std::unique_ptr<const CorsTable>> cors_tables;
     unsigned shard_count;
     std::function<void()> notify;
     // The shard runs on its poller's thread (Runtime's same-thread mode), which
@@ -832,13 +828,13 @@ class Service {
     std::string probe_lines;  // configured diagnostic header lines, fixed per shard
     std::string cors_lines;   // probe_lines plus one response's CORS lines
 
-    const CorsTable& cors_table() const { return *shared.cors.load(std::memory_order_acquire); }
+    const CorsTable& cors_table() const { return shared.config.cors->get(); }
     // CORS: the policy of a response whose decision names `code` (0 the
     // default; none when CORS is off).
     const CorsPolicy* cors_policy(unsigned code) const {
         const auto& table = cors_table();
         const size_t index = code ? code - 1 : table.default_index;
-        return index < table.policies.size() ? &table.policies[index] : nullptr;
+        return index < table.policies.size() ? table.policies[index].get() : nullptr;
     }
     static bool cors_allows(const CorsPolicy& policy, std::string_view origin) {
         if (origin.empty()) return false;
@@ -889,6 +885,8 @@ class Service {
     // The response cache (ServerConfig::response_cache): by cache_key().
     struct CachedResponse {
         uint64_t expires_ms;
+        // Code 0 of its policy is the default of this table only.
+        const CorsTable* cors;
         StoredResponse response;
     };
     std::unordered_map<std::string, CachedResponse> cached_responses;
@@ -932,7 +930,7 @@ class Service {
         if (method != "GET" || cached_responses.empty()) return nullptr;
         auto found = cached_responses.find(cache_key(input));
         if (found == cached_responses.end()) return nullptr;
-        if (found->second.expires_ms <= monotonic_ms()) {
+        if (found->second.expires_ms <= monotonic_ms() || found->second.cors != &cors_table()) {
             cached_responses.erase(found);
             return nullptr;
         }
@@ -962,7 +960,7 @@ class Service {
         }
         cached_responses.insert_or_assign(
             std::move(key),
-            CachedResponse{now + answer.cache_ms, {answer.code, answer.body, answer.headers, answer.cors}});
+            CachedResponse{now + answer.cache_ms, &cors_table(), {answer.code, answer.body, answer.headers, answer.cors}});
     }
     // What the peer sent next, appended to `buffer`: false at its end (EOF,
     // or this side shut the input). A failure (a reset) throws.
@@ -2681,12 +2679,6 @@ void NetworkServer::drain() {
     std::lock_guard lock(p->lifecycle);
     if (!p->started || p->stopped) return;
     p->on_all([impl = p.get()](unsigned shard) { impl->services[shard]->drain(); });
-}
-void NetworkServer::set_cors(CorsTable table) {
-    std::lock_guard lock(p->lifecycle);
-    auto& tables = p->shared.cors_tables;
-    tables.push_back(std::make_unique<const CorsTable>(std::move(table)));
-    p->shared.cors.store(tables.back().get(), std::memory_order_release);
 }
 std::vector<RequestEvent> NetworkServer::drain(size_t count) {
     std::vector<RequestEvent> result;

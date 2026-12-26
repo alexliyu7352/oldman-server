@@ -196,7 +196,7 @@ class Policy(NamedTuple):
         return lines
 
     def native(self) -> tuple:
-        """The native host's form (ServerConfig.cors_policies)."""
+        """The native host's form (a policy of ServerConfig.cors)."""
         def lines(pairs):
             return "".join(f"{name}: {value}\r\n" for name, value in pairs)
         return (self.any_origin, tuple(sorted(self.origins)), self.wildcards, lines(self.tail),
@@ -279,11 +279,11 @@ class CorsTable:
         policy = self.policy(code)
         return policy.response_headers(origin) if policy is not None else []
 
-    def native(self) -> dict[str, Any]:
-        """The native host's ServerConfig fields."""
+    def native(self) -> tuple:
+        """The native host's form (ServerConfig.cors)."""
         empty = (False, (), (), "", False, "", False)
-        return {"cors_policies": tuple(empty if p is None else p.native() for p in self.policies),
-                "cors_default": self.default, "cors_route_policies": self.route_policies}
+        return (tuple(empty if p is None else p.native() for p in self.policies),
+                self.default, self.route_policies)
 
     async def preflight(self, app: OldmanServer, request: Request) -> bool:
         """Answer `request` if it is a preflight from an allowed origin. With
@@ -328,7 +328,7 @@ def compile(app: OldmanServer) -> CorsTable | None:
 
     Compiled again (a route was added while the application serves), the table
     keeps the policies of the one before at their numbers: responses under way
-    and those the native host keeps carry the codes of then."""
+    carry the codes of then."""
     settings = _settings(app.config)
     default = _policy(settings, "the application (CORS_* settings)")
     policies: list[Policy | None] = [None] if app._cors_table is None else [*app._cors_table.policies]
@@ -352,7 +352,9 @@ def compile(app: OldmanServer) -> CorsTable | None:
     for route in app.router.routes:
         route.extra.cors_code = code(getattr(route.extra, "cors", None), f"the route {route.name}")
         route_policies = route_policies or route.extra.cors_code != 0
-    fixed = {path: code(option, f"the fixed response {path}")
+    # The native host has these numbers from its start, and the default can
+    # change after that: never 0.
+    fixed = {path: code(option, f"the fixed response {path}") or default_index + 1
              for path, option in app._fixed_cors.items()}
     if all(policy is None for policy in policies):
         return None

@@ -12,6 +12,8 @@ import subprocess
 import sys
 import textwrap
 
+import pytest
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -207,6 +209,112 @@ def test_a_streamed_protocol_error_has_the_default_policy():
     (bad,) = results
     assert bad[0] == "HTTP/1.1 400 Bad Request"
     assert header(bad, "vary") == ["Origin"]
+
+
+# A route with its own policy, and another default, while the server starts:
+# before the host's configuration is used, and while the host starts to listen.
+DURING_THE_START = '''
+    import sys
+    from oldman_server import CORS
+    from oldman_server.native import engine
+
+    app.config.CORS_ORIGINS = "*"
+    when, default, backend, app.config.NATIVE_SAME_THREAD = sys.argv[1].split()
+    app.config.NATIVE_SAME_THREAD = app.config.NATIVE_SAME_THREAD == "same-thread"
+    app.config.NATIVE_REACTOR_BACKEND = backend
+
+    async def handler(request):
+        return text("ok")
+
+    app.add_route(handler, "/plain", name="plain", methods=["GET", "PUT"])
+    amended = []
+
+    def amend():
+        if not amended:
+            amended.append(True)
+            if default == "changes":
+                app.config.CORS_ORIGINS = "https://b.example"
+            with app.amend():
+                app.add_route(handler, "/late", name="late", methods=["GET", "PUT"],
+                              cors=CORS(origins="https://a.example"))
+
+    if when == "before":
+        runtime = engine._persistent_runtime
+        def wrapped(*args):
+            amend()
+            return runtime(*args)
+        engine._persistent_runtime = wrapped
+    else:
+        off_loop = engine._off_loop
+        def wrapped(function, *args):
+            starting = off_loop(function, *args)
+            if function.__name__ == "start_server":
+                if when == "listening":
+                    # The loop has not heard yet that the start is over.
+                    while not listens():
+                        time.sleep(0.001)
+                amend()
+            return starting
+        engine._off_loop = wrapped
+
+    def listens():
+        try:
+            connect().close()
+            return True
+        except OSError:
+            return False
+
+    @app.after_server_start
+    def drive(app):
+        def client():
+            results = []
+            for path in ("/late", "/plain"):
+                for origin in ("https://a.example", "https://b.example"):
+                    for method in ("GET", "OPTIONS"):
+                        with connect() as sock:
+                            results.append([path, origin, method, exchange(
+                                sock, f"{method} {path} HTTP/1.1\\r\\nHost: x\\r\\nOrigin: {origin}\\r\\n"
+                                      "Access-Control-Request-Method: PUT\\r\\n\\r\\n".encode())])
+            finish(results)
+        threading.Thread(target=client).start()
+'''
+
+
+@pytest.mark.parametrize("layout", ["epoll shards", "io_uring shards", "epoll same-thread"])
+@pytest.mark.parametrize("default", ["stays", "changes"])
+@pytest.mark.parametrize("when", ["before", "starting", "listening"])
+def test_a_policy_added_while_the_server_starts(when, default, layout):
+    if when == "listening" and "same-thread" in layout:
+        pytest.skip("the shard starts only while this thread polls it")
+    results, _ = run(DURING_THE_START, f"{when} {default} {layout}")
+    for path, origin, method, result in results:
+        if path == "/late":
+            expected = [origin] if origin == "https://a.example" else []
+        elif default == "changes":
+            expected = [origin] if origin == "https://b.example" else []
+        else:
+            expected = ["*"]
+        if method == "OPTIONS" and not expected:
+            # Not answered as a preflight, but as an OPTIONS request of no route.
+            assert header(result, "access-control-allow-methods") == [], (path, origin, method)
+        else:
+            assert header(result, "access-control-allow-origin") == expected, (path, origin, method)
+
+
+def test_the_policies_that_stay_are_kept_once():
+    """Whatever number of tables there have been."""
+    from oldman_server.native import _native
+
+    def resident():
+        return int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+
+    server = _native.ServerConfig()
+    policies = [(False, (), (), "", False, "", False)]
+    before = resident()
+    for number in range(150):
+        policies.append((False, tuple(f"https://{number}-{each}.example" for each in range(200)), (), "", True, "", True))
+        server.cors = (policies, 0, True)
+    assert resident() - before < 40 << 20
 
 
 def test_cors_checks_are_compiled_in_only_where_they_apply():

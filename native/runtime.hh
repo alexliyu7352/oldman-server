@@ -50,7 +50,6 @@ public:
     virtual uint64_t start_server(ServerConfig server) = 0;
     virtual void drain_server(uint64_t generation) = 0;
     virtual void stop_server(uint64_t generation) = 0;
-    virtual void set_cors(CorsTable table, uint64_t generation) = 0;
     virtual void stop() = 0;
     virtual void join() = 0;
     virtual void close_fd() = 0;
@@ -107,9 +106,6 @@ public:
     // stop_server ends it. The same generation rule as stop_server.
     void drain_server(uint64_t generation = 0) { p->drain_server(generation); }
     void stop_server(uint64_t generation = 0) { p->stop_server(generation); }
-    // Its CORS table from now on (NetworkServer::set_cors); the same
-    // generation rule.
-    void set_cors(CorsTable table, uint64_t generation = 0) { p->set_cors(std::move(table), generation); }
     void stop() { p->stop(); }
     void join() { p->join(); }
     void close_fd() { p->close_fd(); }

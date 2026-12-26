@@ -1565,41 +1565,33 @@ PYBIND11_MODULE(_native, m) {
         .def_readwrite("request_timeout_ms", &probe::ServerConfig::request_timeout_ms)
         .def_readwrite("framework_errors", &probe::ServerConfig::framework_errors)
         .def_readwrite("response_cache", &probe::ServerConfig::response_cache)
-        .def_property("cors_default", [](const probe::ServerConfig& c) { return c.cors.default_index; },
-                      [](probe::ServerConfig& c, unsigned index) { c.cors.default_index = index; })
-        .def_property("cors_route_policies", [](const probe::ServerConfig& c) { return c.cors.route_policies; },
-                      [](probe::ServerConfig& c, bool any) { c.cors.route_policies = any; })
-        // oldman_server.cors's table: (any_origin, (origin, ...), ((scheme, suffix), ...),
-        // tail lines, vary, preflight lines, reflect_headers) for each policy.
-        .def_property("cors_policies",
-            [](const probe::ServerConfig& c) {
-                py::list out;
-                for (const auto& p : c.cors.policies)
-                    out.append(py::make_tuple(p.any_origin, py::tuple(py::cast(std::vector<std::string>(
-                                                  p.origins.begin(), p.origins.end()))),
-                                              py::tuple(py::cast(p.wildcards)), p.tail, p.vary, p.preflight,
-                                              p.reflect_headers));
-                return py::tuple(out);
-            },
-            [](probe::ServerConfig& c, py::iterable items) {
-                std::vector<probe::CorsPolicy> policies;
-                for (auto item : items) {
-                    auto [any_origin, origins, wildcards, tail, vary, preflight, reflect] =
-                        item.cast<std::tuple<bool, std::vector<std::string>,
-                                             std::vector<std::pair<std::string, std::string>>,
-                                             std::string, bool, std::string, bool>>();
-                    probe::CorsPolicy policy;
-                    policy.any_origin = any_origin;
-                    policy.origins.insert(origins.begin(), origins.end());
-                    policy.wildcards = std::move(wildcards);
-                    policy.tail = std::move(tail);
-                    policy.vary = vary;
-                    policy.preflight = std::move(preflight);
-                    policy.reflect_headers = reflect;
-                    policies.push_back(std::move(policy));
-                }
-                c.cors.policies = std::move(policies);
-            })
+        // oldman_server.cors's table from now on, for the server that is made of
+        // this configuration too, whether it runs yet or not: the policies, each
+        // (any_origin, (origin, ...), ((scheme, suffix), ...), tail lines, vary,
+        // preflight lines, reflect_headers), the index of the default one, and
+        // whether a route has its own.
+        .def_property("cors", nullptr, [](probe::ServerConfig& c,
+                                          const std::tuple<py::iterable, unsigned, bool>& fields) {
+            probe::CorsTable table;
+            for (auto item : std::get<0>(fields)) {
+                auto [any_origin, origins, wildcards, tail, vary, preflight, reflect] =
+                    item.cast<std::tuple<bool, std::vector<std::string>,
+                                         std::vector<std::pair<std::string, std::string>>,
+                                         std::string, bool, std::string, bool>>();
+                auto policy = std::make_shared<probe::CorsPolicy>();
+                policy->any_origin = any_origin;
+                policy->origins.insert(origins.begin(), origins.end());
+                policy->wildcards = std::move(wildcards);
+                policy->tail = std::move(tail);
+                policy->vary = vary;
+                policy->preflight = std::move(preflight);
+                policy->reflect_headers = reflect;
+                table.policies.push_back(std::move(policy));
+            }
+            table.default_index = std::get<1>(fields);
+            table.route_policies = std::get<2>(fields);
+            c.cors->set(std::move(table));
+        })
         // The same-thread mode's direct call (inline_call): the Engine, its plain
         // function handler and stats dict, and the connections dict
         // drain_requests_owned registers connections in. Python keeps them
@@ -1913,12 +1905,6 @@ PYBIND11_MODULE(_native, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("stop_server", &probe::Runtime::stop_server, py::arg("generation") = 0,
              py::call_guard<py::gil_scoped_release>())
-        // The table of `server` from now on, for the server that runs.
-        .def("set_cors", [](probe::Runtime& r, const probe::ServerConfig& server, uint64_t generation) {
-            auto table = server.cors;
-            py::gil_scoped_release release;
-            r.set_cors(std::move(table), generation);
-        }, py::arg("server"), py::arg("generation") = 0)
         .def("stop", &probe::Runtime::stop, py::call_guard<py::gil_scoped_release>())
         .def("join", &probe::Runtime::join, py::call_guard<py::gil_scoped_release>())
         .def("close_fd", [](probe::Runtime& r) {
