@@ -646,8 +646,9 @@ class WebsocketImplProtocol:
             self.handler_reader = None
 
     def _end_comes_through_recv(self) -> bool:
-        """Somebody is in recv(), or has messages left to read."""
-        return self.assembler.reaches_reader()
+        """Somebody is in recv(), where a message that is not UTF-8 also makes
+        it wait for the end of the connection, or has messages left to read."""
+        return self.recv_lock.locked() or self.assembler.reaches_reader()
 
     def _end_reached(self) -> None:
         """The task that runs now has read to the end of the messages. The

@@ -15,7 +15,7 @@ import time
 import pytest
 
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+from websockets.exceptions import ConnectionClosed, ConnectionClosedError, ConnectionClosedOK
 from websockets.frames import Frame, Opcode
 from websockets.protocol import State
 from websockets.server import ServerProtocol
@@ -617,6 +617,35 @@ async def test_a_handler_that_starts_after_the_client_has_left():
     app = await play(lambda app, ws: asyncio.sleep(30), before=until_lost)
     assert app.ctx.ended == "CancelledError"
     assert app.ctx.took > GRACE * 0.9
+
+
+@pytest.mark.parametrize("beside", [False, True], ids=["handler", "another_task"])
+async def test_a_message_that_is_not_utf8_ends_recv_with_connection_closed_error(beside):
+    # The server closes the connection for it (1007), and the reader, which
+    # waits for that, gets the reason: it is not cancelled when it happens.
+    async def handler(app, ws):
+        async def read_wrong():
+            try:
+                await read_raising(app, ws)
+            except ConnectionClosedError as error:
+                app.ctx.events.append(error.sent.code)
+
+        if beside:
+            await asyncio.create_task(read_wrong())
+        else:
+            await read_wrong()
+        await asyncio.sleep(0.05)
+        app.ctx.events.append("cleaned up")
+
+    async def sends_wrong(ws):
+        ws.protocol.send_text(b"\xff")
+        ws.transport.write(b"".join(ws.protocol.data_to_send()))
+        await ws.wait_closed()
+
+    app = await play(handler, sends_wrong, messages=MESSAGES)
+    assert app.ctx.received == MESSAGES
+    assert app.ctx.events == [1007, "cleaned up", "after signal"]
+    assert app.ctx.ended == "returned"
 
 
 async def test_a_recv_given_up_while_the_connection_closes_has_told_nobody():
