@@ -4,6 +4,7 @@ signals, and workers do not outlive the main process.
 Each scenario runs a real app with two worker processes in its own session.
 """
 import os
+import re
 import select
 import signal
 import socket
@@ -1063,6 +1064,53 @@ def test_workers_end_when_the_main_process_is_killed(tmp_path, method):
         except ProcessLookupError:
             pass
         process.stdout.close()
+
+
+@pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
+def test_a_worker_knows_which_one_it_is(tmp_path, method):
+    # A process of the start method "forkserver" does not get what the main
+    # process has put into its environment since: the name of the worker.
+    process = start(
+        tmp_path,
+        f"""
+        from oldman_server.log import logger
+        from oldman_server.native.cpus import worker_number
+
+        OldmanServer.start_method = {method!r}
+        second = OldmanServer("Second")
+        second.add_route(index, "/")
+
+        @second.after_server_start
+        async def beside(app):
+            print("second in", app.m.name, flush=True)
+
+        @app.after_server_start
+        async def report(app):
+            logger.info("logged")
+            print("first in", app.m.name, worker_number(), app.shared_ctx.is_locked, flush=True)
+
+        @app.main_process_ready
+        async def ready(app):
+            print("start method", app._get_context().get_start_method(), flush=True)
+
+        if __name__ == "__main__":
+            second.prepare(host="127.0.0.1", port={free_ports(1)[0]}, workers=2, access_log=False)
+        """,
+    )
+    try:
+        text = read_until(process, b" in Oldman-Server-", count=4).decode()
+        os.kill(process.pid, signal.SIGTERM)
+        text += finish(process)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert f"start method {method}" in text, text
+    for number in range(2):
+        assert f"second in Oldman-Server-{number}-0" in text, text
+        assert f"first in Oldman-Server-{number}-0 {number} True" in text, text
+        if method != "fork":  # it has the formatter of the main process
+            assert re.search(rf"^Srv {number} .* logged$", text, re.M), text
+    assert process.returncode == 0, text
 
 
 def get(port: int) -> str:

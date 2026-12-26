@@ -114,11 +114,14 @@ def stop(process: subprocess.Popen, output: bytes, timeout=15) -> str:
 
 
 @reads_proc
-def test_a_worker_whose_loop_blocks_is_killed_and_replaced(tmp_path):
+@pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
+def test_a_worker_whose_loop_blocks_is_killed_and_replaced(tmp_path, method):
     marker = tmp_path / "blocked"
     process, port = start(
         tmp_path,
         f"""
+        OldmanServer.start_method = {method!r}
+
         @app.after_server_start
         async def block(app):
             block_once(0, {str(marker)!r})

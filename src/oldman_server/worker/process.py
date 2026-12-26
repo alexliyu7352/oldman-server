@@ -15,6 +15,7 @@ from typing import Any
 
 from oldman_server.compat import OS_IS_WINDOWS
 from oldman_server.log import Colors, logger
+from oldman_server.logging.formatter import AutoFormatter
 from oldman_server.worker.constants import ProcessState, RestartOrder
 
 
@@ -28,6 +29,15 @@ else:
 def get_now():
     now = datetime.now(tz=timezone.utc)
     return now
+
+
+def _run(environment, target, /, **kwargs):
+    """A process of the start method "forkserver" has the environment that
+    multiprocessing's server started with, so its name comes with it."""
+    os.environ.update(environment)
+    # Read when the module was imported, which it has been by now
+    AutoFormatter.IDENT = environment["OLDMAN_SERVER_WORKER_IDENTIFIER"]
+    target(**kwargs)
 
 
 class WorkerProcess:
@@ -80,10 +90,8 @@ class WorkerProcess:
         }
 
     def start(self):
-        os.environ["OLDMAN_SERVER_WORKER_NAME"] = self.name
-        os.environ["OLDMAN_SERVER_WORKER_IDENTIFIER"] = self.ident
-        if self.slot is not None:
-            os.environ["OLDMAN_SERVER_WORKER_SLOT"] = str(self.slot)
+        environment = self._environment()
+        os.environ.update(environment)
         logger.debug(
             f"{Colors.BLUE}Starting a process: {Colors.BOLD}"
             f"{Colors.PINK}%s{Colors.END}",
@@ -99,9 +107,18 @@ class WorkerProcess:
                 "start_at": get_now(),
                 "starts": 1,
             }
-        del os.environ["OLDMAN_SERVER_WORKER_NAME"]
-        del os.environ["OLDMAN_SERVER_WORKER_IDENTIFIER"]
-        os.environ.pop("OLDMAN_SERVER_WORKER_SLOT", None)
+        for name in environment:
+            del os.environ[name]
+
+    def _environment(self) -> dict[str, str]:
+        """How the process knows which one it is."""
+        environment = {
+            "OLDMAN_SERVER_WORKER_NAME": self.name,
+            "OLDMAN_SERVER_WORKER_IDENTIFIER": self.ident,
+        }
+        if self.slot is not None:
+            environment["OLDMAN_SERVER_WORKER_SLOT"] = str(self.slot)
+        return environment
 
     def join(self):
         self.set_state(ProcessState.JOINED)
@@ -239,9 +256,12 @@ class WorkerProcess:
     def spawn(self):
         if self.state not in (ProcessState.IDLE, ProcessState.RESTARTING):
             raise Exception("Cannot spawn a worker process until it is idle.")
+        target = {"target": self.target}
+        if getattr(self.factory, "_start_method", None) == "forkserver":
+            target = {"target": _run, "args": (self._environment(), self.target)}
         self._current_process = self.factory(
             name=self.name,
-            target=self.target,
+            **target,
             kwargs=self.kwargs,
             daemon=True,
         )
