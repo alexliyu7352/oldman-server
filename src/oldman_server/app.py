@@ -2199,7 +2199,9 @@ class OldmanServer(
         make certain changes, like adding routes, middleware, or signals. This
         context manager allows you to make those changes, and then finalizes
         the app again when the context manager exits. If the body raises, what
-        it has changed until then stays, and the app goes on serving.
+        it has changed until then stays, and the app goes on serving. A path
+        that is only refused at that end, such as ``/<x>/<x>``, is different:
+        no request is answered from then on, as the app would not start.
 
         Yields:
             None
