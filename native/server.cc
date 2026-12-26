@@ -436,6 +436,7 @@ struct Asked {
     uint64_t id = 0;
     uint64_t since_ms = 0;  // its response deadline counts from here
     std::string cache_key;  // see respond_application
+    const CorsTable* cors = nullptr;  // as it was asked, with cache_key
     std::shared_ptr<Lease> lease;
 };
 // The memory of a connection's one pending read, kept with the connection:
@@ -885,7 +886,8 @@ class Service {
     // The response cache (ServerConfig::response_cache): by cache_key().
     struct CachedResponse {
         uint64_t expires_ms;
-        // Code 0 of its policy is the default of this table only.
+        // The table as Python was asked: its answer may name a policy that
+        // the route, or the application (code 0), has in this one only.
         const CorsTable* cors;
         StoredResponse response;
     };
@@ -952,7 +954,7 @@ class Service {
         }
         return true;
     }
-    void keep_response(std::string key, const Decision& answer) {
+    void keep_response(std::string key, const CorsTable* cors, const Decision& answer) {
         const auto now = monotonic_ms();
         if (cached_responses.size() >= cached_entries) {
             std::erase_if(cached_responses, [now](const auto& entry) { return entry.second.expires_ms <= now; });
@@ -960,7 +962,7 @@ class Service {
         }
         cached_responses.insert_or_assign(
             std::move(key),
-            CachedResponse{now + answer.cache_ms, &cors_table(), {answer.code, answer.body, answer.headers, answer.cors}});
+            CachedResponse{now + answer.cache_ms, cors, {answer.code, answer.body, answer.headers, answer.cors}});
     }
     // What the peer sent next, appended to `buffer`: false at its end (EOF,
     // or this side shut the input). A failure (a reset) throws.
@@ -1526,8 +1528,10 @@ public:
                     const auto content = unmoved ? std::string_view(buffer).substr(start, unmoved)
                                                  : std::string_view(body);
                     const auto size = content.size();
-                    if (shared.config.response_cache && method == "GET" && !size && !credentialed(input))
+                    if (shared.config.response_cache && method == "GET" && !size && !credentialed(input)) {
                         asked.cache_key = cache_key(input);
+                        asked.cors = &cors_table();
+                    }
                     auto& slot = connection.slot;
                     slot.state = BatchSlot::taken;
                     slot.config = &shared.config;
@@ -1581,6 +1585,7 @@ public:
                     // Same-thread mode: Python is called here; an answer is
                     // written at once, without respond_application's coroutine.
                     std::string key;
+                    const auto* const asked_cors = &cors_table();
                     if (shared.config.response_cache && method == "GET" && body.empty() &&
                         !credentialed(input))
                         key = cache_key(input);
@@ -1591,7 +1596,7 @@ public:
                         if (draining && buffer.size() == consumed) close = true;
                         ++counts.responses;
                         if (answer->cache_ms && !key.empty() && cacheable(*answer))
-                            keep_response(std::move(key), *answer);
+                            keep_response(std::move(key), asked_cors, *answer);
                         if (!append_complete(*answer, head_request, close, output,
                                              extra_lines(answer->cors, connection.origin)))
                             co_await write_large_body(connection, *answer, output);
@@ -1836,6 +1841,7 @@ public:
         std::optional<Decision> answer;
         // What a cached decision is kept under (response_cache).
         std::string key = std::move(asked.cache_key);
+        const auto* const asked_cors = asked.cors ? asked.cors : &cors_table();
         if (shared.config.response_cache && method == "GET" && !streamed_id && size == 0 &&
             !asked.id && !credentialed(input))
             key = cache_key(input);
@@ -1908,7 +1914,7 @@ public:
             co_return;
         }
         if (answer->cache_ms && !key.empty() && cacheable(*answer))
-            keep_response(std::move(key), *answer);
+            keep_response(std::move(key), asked_cors, *answer);
         if (!append_complete(*answer, head_request, close, output,
                              extra_lines(answer->cors, connection.origin)))
             co_await write_large_body(connection, *answer, output);

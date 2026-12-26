@@ -678,6 +678,28 @@ def test_the_default_changes_before_the_answer_is_written(app: OldmanServer, way
             assert allow_origin(response) == (A if who == A else None)
 
 
+def test_a_kept_answer_has_the_policy_of_its_route(app: OldmanServer):
+    """That changes before the answer is written, which the host keeps."""
+    app.config.CORS_ORIGINS = "*"
+
+    def change():
+        with app.amend():
+            app.config.CORS_ORIGINS = A
+
+    @app.get("/", cors=CORS(expose="x-one"))
+    @native_cache(30)
+    async def handler(request):
+        asyncio.get_running_loop().call_soon(change)
+        return text("ok")
+
+    with ReusableClient(app) as client:
+        client.get("/", headers=origin(B))
+        for who in (B, A):
+            _, response = client.get("/", headers=origin(who))
+            assert response.text == "ok"
+            assert allow_origin(response) == (A if who == A else None)
+
+
 def test_a_fixed_response_with_the_settings_of_the_application(app: OldmanServer):
     """What its cors= leaves out is that of the settings of now."""
     app.config.CORS_ORIGINS = "*"
