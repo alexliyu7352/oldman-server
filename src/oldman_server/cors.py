@@ -322,16 +322,27 @@ class CorsTable:
         return True
 
 
-def compile(app: OldmanServer) -> CorsTable | None:
-    """The application's table, or None when no policy allows anything (CORS
+def compile(app: OldmanServer) -> None:
+    """Sets the application's table: None while no policy allows anything (CORS
     off). Each route's code is kept in ``route.extra.cors_code``.
 
     Compiled again (a route was added while the application serves), the table
     keeps the policies of the one before at their numbers: responses under way
-    carry the codes of then."""
-    settings = _settings(app.config)
-    default = _policy(settings, "the application (CORS_* settings)")
-    policies: list[Policy | None] = [None] if app._cors_table is None else [*app._cors_table.policies]
+    carry the codes of then.
+
+    An invalid policy raises only once the table is set: after ``app.amend()``
+    the routes serve all the same. Such a route has the policy it had before,
+    a new one none, and the application its former default."""
+    before = app._cors_table
+    failure: Exception | None = None
+    settings: dict[str, Any] | None = None
+    try:
+        settings = _settings(app.config)
+        default = _policy(settings, "the application (CORS_* settings)")
+    except Exception as error:
+        failure, settings = error, None
+        default = before.policy(0) if before is not None else None
+    policies: list[Policy | None] = [None] if before is None else [*before.policies]
     index = {policy: number for number, policy in enumerate(policies)}
 
     def position(policy: Policy | None) -> int:
@@ -342,20 +353,32 @@ def compile(app: OldmanServer) -> CorsTable | None:
 
     default_index = position(default)
 
-    def code(option: Any, where: str) -> int:
-        if option is None:
+    def code(option: Any, where: str, former: int) -> int:
+        nonlocal failure
+        if option is None or option is True:
             return 0
-        found = position(_resolve(option, settings, default, where))
-        return 0 if found == default_index else found + 1
+        if settings is not None:
+            try:
+                found = position(_resolve(option, settings, default, where))
+                return 0 if found == default_index else found + 1
+            except Exception as error:
+                failure = failure or error
+        # 0 was the default of the table before
+        return former or (before.default + 1 if before is not None else 1)
 
     route_policies = False
     for route in app.router.routes:
-        route.extra.cors_code = code(getattr(route.extra, "cors", None), f"the route {route.name}")
-        route_policies = route_policies or route.extra.cors_code != 0
-    # The native host has these numbers from its start, and the default can
-    # change after that: never 0.
-    fixed = {path: code(option, f"the fixed response {path}") or default_index + 1
-             for path, option in app._fixed_cors.items()}
-    if all(policy is None for policy in policies):
-        return None
-    return CorsTable(policies, default_index, route_policies, fixed)
+        extra = route.extra
+        extra.cors_code = code(getattr(extra, "cors", None), f"the route {route.name}",
+                               getattr(extra, "cors_code", 1))
+        route_policies = route_policies or extra.cors_code != 0
+    fixed = {}
+    for path, option in app._fixed_cors.items():
+        # The native host has these numbers from its start, and the default can
+        # change after that: never 0.
+        fixed[path] = code(option, f"the fixed response {path}",
+                           before.fixed.get(path, 1) if before is not None else 1) or default_index + 1
+    app._cors_table = (None if all(policy is None for policy in policies)
+                       else CorsTable(policies, default_index, route_policies, fixed))
+    if failure is not None:
+        raise failure

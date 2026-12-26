@@ -621,6 +621,38 @@ def test_a_route_added_after_create_server(app: OldmanServer):
     assert asyncio.run(main()) == ([True, False], [False, True])
 
 
+@pytest.mark.parametrize("invalid", ["route", "settings"])
+def test_an_invalid_policy_added_after_the_start_allows_nothing(app: OldmanServer, invalid):
+    """app.amend() raises, but the routes serve already."""
+    app.config.CORS_ORIGINS = B
+
+    async def handler(request):
+        return text("ok")
+
+    @app.get("/add")
+    async def add(request):
+        if invalid == "settings":
+            app.config.CORS_ORIGINS = "*"
+            app.config.CORS_ALLOW_CREDENTIALS = True
+        with pytest.raises(ValueError):
+            with app.amend():
+                app.add_route(handler, "/late", name="late",
+                              cors=CORS(origins=A) if invalid == "settings" else CORS(credentials=True, expose="*"))
+                app.add_route(handler, "/late-default", name="late_default")
+        return text("added")
+
+    app.add_route(handler, "/plain", name="plain")
+    app.add_route(handler, "/same", name="same", cors=CORS(origins=B))
+    app.add_route(handler, "/own", name="own", cors=CORS(origins=A))
+    with ReusableClient(app) as client:
+        client.get("/add")
+        for path, allowed in {"/late": None, "/late-default": B, "/plain": B, "/same": B, "/own": A}.items():
+            for who in (A, B, "https://evil.example"):
+                _, response = client.get(path, headers=origin(who))
+                assert response.status == 200
+                assert allow_origin(response) == (who if who == allowed else None), path
+
+
 @pytest.mark.parametrize("before", [A, None])
 def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, before):
     """Those of fixed responses and of responses that the host keeps too."""

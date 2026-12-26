@@ -1488,7 +1488,7 @@ async def open_engine(app, config, *, python_cpus=()):
     # for a server created before the app starts), and the fixed responses'
     # policies; nothing when it is off.
     if not app.state.is_started:
-        app._cors_table = cors_compile(app)
+        cors_compile(app)
     table = app._cors_table
     sent = table.native() if table is not None else config.server.cors
     if sent[0] or app._fixed_cors:

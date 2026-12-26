@@ -2258,9 +2258,11 @@ class OldmanServer(
                 raise e
         self.finalize_middleware()
         # Every route's CORS policy, collected now the routes are final.
-        self._cors_table = cors_compile(self)
-        if compat.native_cors is not None:
-            compat.native_cors(self)
+        try:
+            cors_compile(self)
+        finally:
+            if compat.native_cors is not None:
+                compat.native_cors(self)
 
     def signalize(self, allow_fail_builtin: bool = True) -> None:
         """Finalize the signal handling configuration for the application.
