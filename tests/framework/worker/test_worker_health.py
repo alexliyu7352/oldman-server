@@ -181,7 +181,9 @@ def test_the_application_s_own_handler_of_the_signal(tmp_path, own):
         timeout=30,
     )
     try:
-        output = read_until(process, b"worker ready", count=2)
+        # Once the server has said so: a request that is answered then has the
+        # loop running for good. uvloop drops a signal between two runs of it.
+        output = read_until(process, b"Worker ready [", count=2)
         pid = int(get(port))
         for _ in range(2):
             os.kill(pid, health.DUMP_SIGNAL)
