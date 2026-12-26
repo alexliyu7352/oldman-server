@@ -1839,12 +1839,14 @@ public:
             co_return;
         }
         std::optional<Decision> answer;
-        // What a cached decision is kept under (response_cache).
-        std::string key = std::move(asked.cache_key);
-        const auto* const asked_cors = asked.cors ? asked.cors : &cors_table();
+        // What a cached decision is kept under (response_cache): in `asked`,
+        // not in locals of its own. With shard threads each request allocates
+        // this coroutine's frame. Above 1000 bytes glibc treats it as a large
+        // chunk, which costs the shard some 700 instructions more.
+        if (!asked.cors) asked.cors = &cors_table();
         if (shared.config.response_cache && method == "GET" && !streamed_id && size == 0 &&
             !asked.id && !credentialed(input))
-            key = cache_key(input);
+            asked.cache_key = cache_key(input);
         try {
             // (A request Python already has waits for the stop to settle it.)
             if (closing && !asked.id) { reject(error_status ? error_status : 503); co_return; }
@@ -1913,8 +1915,8 @@ public:
                                         close, output, retired);
             co_return;
         }
-        if (answer->cache_ms && !key.empty() && cacheable(*answer))
-            keep_response(std::move(key), asked_cors, *answer);
+        if (answer->cache_ms && !asked.cache_key.empty() && cacheable(*answer))
+            keep_response(std::move(asked.cache_key), asked.cors, *answer);
         if (!append_complete(*answer, head_request, close, output,
                              extra_lines(answer->cors, connection.origin)))
             co_await write_large_body(connection, *answer, output);
