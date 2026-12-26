@@ -702,6 +702,30 @@ def test_a_kept_answer_has_the_policy_of_its_route(app: OldmanServer):
             assert allow_origin(response) == (A if who == A else None)
 
 
+def test_a_kept_answer_when_a_route_has_its_former_policy_again(app: OldmanServer):
+    """The table has that policy still, and is the same as before."""
+    app.config.CORS_ALLOW_CREDENTIALS = True
+
+    @app.get("/change")
+    async def change(request):
+        with app.amend():
+            app.config.CORS_ALLOW_CREDENTIALS = request.args.get("to") == "1"
+        return text("changed")
+
+    @app.get("/", cors=CORS(origins=A))
+    @native_cache(30)
+    async def handler(request):
+        return text("ok")
+
+    with ReusableClient(app) as client:
+        for to in "10101":
+            client.get(f"/change?to={to}")
+            for _ in range(2):
+                _, response = client.get("/", headers=origin(A))
+                assert allow_origin(response) == A
+                assert ("access-control-allow-credentials" in response.headers) == (to == "1")
+
+
 def test_a_fixed_response_with_the_settings_of_the_application(app: OldmanServer):
     """What its cors= leaves out is that of the settings of now."""
     app.config.CORS_ORIGINS = "*"

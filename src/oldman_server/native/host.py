@@ -1491,6 +1491,7 @@ async def open_engine(app, config, *, python_cpus=()):
         cors_compile(app)
     table = app._cors_table
     sent = table.native() if table is not None else config.server.cors
+    codes_sent = None
     if sent[0] or app._fixed_cors:
         # Without a table their options are all cors=False: no policy (1).
         codes = table.fixed if table is not None else dict.fromkeys(app._fixed_cors, 1)
@@ -1524,11 +1525,16 @@ async def open_engine(app, config, *, python_cpus=()):
     def update_cors(finalized):
         """app.finalize() while this Engine starts or serves, as after
         app.amend(): the routes may have other CORS policies now."""
-        nonlocal sent
+        nonlocal sent, codes_sent
         engine, table = _engine, app._cors_table
-        if finalized is not app or table is None or engine.closed or (now := table.native()) == sent:
+        if finalized is not app or table is None or engine.closed:
             return
-        sent = now
+        # The responses that the host keeps carry the codes of the table before:
+        # they are dropped too if a route has another policy of the same table.
+        now, codes_now = table.native(), [route.extra.cors_code for route in app.router.routes]
+        if now == sent and codes_now == codes_sent:
+            return
+        sent, codes_sent = now, codes_now
         engine.set_cors(now)
         if adapter is not None and adapter._cors_codes != table.route_policies:
             adapter.compile_cors()
