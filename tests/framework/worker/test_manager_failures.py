@@ -1003,13 +1003,48 @@ def test_a_worker_that_fails_to_start_with_a_task_running_ends_the_service(tmp_p
     assert session_gone(process.pid), text
 
 
-def test_workers_end_when_the_main_process_is_killed(tmp_path):
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("method", ["spawn", "forkserver"])
+def test_every_process_ends_with_the_signals_for_a_service(tmp_path, method):
+    # systemd (KillMode=control-group) sends SIGTERM to every process,
+    # multiprocessing's fork server included.
     process = start(
         tmp_path,
-        """
+        f"""
+        OldmanServer.start_method = {method!r}
+
+        @app.after_server_start
+        async def started(app):
+            print("worker started", flush=True)
+
+        @app.after_server_stop
+        async def stopped(app):
+            print("worker stopped", flush=True)
+        """,
+    )
+    try:
+        text = read_until(process, b"worker started", count=2).decode()
+        os.killpg(process.pid, signal.SIGTERM)
+        text += finish(process)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert text.count("worker stopped") == 2, text
+    assert "Traceback" not in text, text
+    assert process.returncode == 0, text
+    assert session_gone(process.pid), [describe(pid) for pid in session_processes(process.pid)]
+
+
+@pytest.mark.parametrize("method", ["spawn", "forkserver"])
+def test_workers_end_when_the_main_process_is_killed(tmp_path, method):
+    process = start(
+        tmp_path,
+        f"""
+        OldmanServer.start_method = {method!r}
+
         @app.after_server_start
         async def report(app):
-            print(f"worker pid {os.getpid()}", flush=True)
+            print(f"worker pid {{os.getpid()}}", flush=True)
         """,
     )
     try:
@@ -1020,6 +1055,8 @@ def test_workers_end_when_the_main_process_is_killed(tmp_path):
         process.wait()
         survivors = [pid for pid in pids if not gone(pid)]
         assert not survivors, [describe(pid) for pid in survivors]
+        if sys.platform.startswith("linux"):  # it reads /proc
+            assert session_gone(process.pid), [describe(pid) for pid in session_processes(process.pid)]
     finally:
         try:
             os.killpg(process.pid, signal.SIGKILL)

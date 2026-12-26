@@ -26,6 +26,7 @@ from oldman_server.models.server_types import Signal
 from oldman_server.native import native_server
 from oldman_server.native.accept import turn as accept_turn
 from oldman_server.worker.health import Heartbeat
+from oldman_server.worker.state import signal_with_parent
 from oldman_server.native.cpus import worker_group
 from oldman_server.native.listen import worker_address
 from oldman_server.server.async_server import AsyncioServer
@@ -223,30 +224,10 @@ def _setup_system_signals(
     for _signal in [SIGINT, SIGTERM]:
         signal_func(_signal, stop if register_sys_signals else SIG_IGN)
     if register_sys_signals and run_multiple:
-        _stop_with_parent(stop)
+        # As app.stop(): it would keep serving, and holding its socket, with
+        # nothing managing it.
+        signal_with_parent(SIGTERM)
     return stop
-
-
-# prctl(2) option: the signal this process gets when its parent dies.
-PR_SET_PDEATHSIG = 1
-
-
-def _stop_with_parent(stop: _Stop) -> None:
-    """A worker process stops (SIGTERM, handled as app.stop()) when the main
-    process that started it dies, even by SIGKILL; otherwise it would keep
-    serving, and holding its socket, with nothing managing it. Linux only."""
-    import ctypes
-    import multiprocessing
-
-    parent = multiprocessing.parent_process()
-    if parent is None or not sys.platform.startswith("linux"):
-        return
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.prctl(PR_SET_PDEATHSIG, SIGTERM) != 0:
-        return
-    if os.getppid() != parent.pid:
-        # The parent died before the request took effect.
-        stop(SIGTERM)
 
 
 # By loop: the SystemExit of a task that called sys.exit() as the server

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import multiprocessing
 import os
 import sys
 
@@ -7,6 +8,7 @@ from collections.abc import ItemsView, Iterator, KeysView, Mapping, ValuesView
 from collections.abc import Mapping as MappingType
 from multiprocessing.managers import SyncManager
 from signal import SIG_IGN, SIGINT, SIGTERM, signal
+from threading import Thread
 from typing import Any
 
 
@@ -33,20 +35,37 @@ def _shared_state_process() -> None:
     killed."""
     signal(SIGINT, SIG_IGN)
     signal(SIGTERM, SIG_IGN)
-    if not sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux"):
+        from signal import SIGKILL
+
+        signal_with_parent(SIGKILL)
+
+
+def signal_with_parent(signum: int) -> None:
+    """This process gets the signal when the main process that started it
+    dies, even by SIGKILL. Linux only."""
+    parent = multiprocessing.parent_process()
+    if parent is None or not sys.platform.startswith("linux"):
+        return
+    if os.getppid() != parent.pid:
+        # With the start method "forkserver" the parent is multiprocessing's
+        # server, which a stop signal for the service ends as well: the main
+        # process is waited for. (Or that is dead already.)
+        Thread(target=_wait_for, args=(parent, signum), daemon=True).start()
         return
     import ctypes
-    import multiprocessing
 
-    from signal import SIGKILL
-
-    parent = multiprocessing.parent_process()
     libc = ctypes.CDLL(None, use_errno=True)
-    if parent is None or libc.prctl(PR_SET_PDEATHSIG, SIGKILL) != 0:
+    if libc.prctl(PR_SET_PDEATHSIG, signum) != 0:
         return
     if os.getppid() != parent.pid:
         # The parent died before the request took effect.
-        os._exit(1)
+        os.kill(os.getpid(), signum)
+
+
+def _wait_for(parent, signum: int) -> None:
+    parent.join()
+    os.kill(os.getpid(), signum)
 
 
 class WorkerState(Mapping):
