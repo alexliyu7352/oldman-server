@@ -32,7 +32,9 @@ if TYPE_CHECKING:
 
 __all__ = ("CORS",)
 
-_UNSET: Any = type("_Unset", (), {"__repr__": lambda self: "<unset>", "__slots__": ()})()
+# There is one: Blueprint.copy() copies its policies.
+_UNSET: Any = type("_Unset", (), {"__repr__": lambda self: "<unset>", "__slots__": (),
+                                  "__reduce__": lambda self: "_UNSET"})()
 
 DEFAULT_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
 DEFAULT_MAX_AGE = 600

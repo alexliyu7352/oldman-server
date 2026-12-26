@@ -4,7 +4,9 @@ and applied by the server to every response, without middleware. The same
 tests run on the asyncio server and the native host (three modes)."""
 
 import asyncio
+import pickle
 
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -758,3 +760,39 @@ def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, befo
             _, response = client.get("/fixed-default", headers=origin(A))
             assert allow_origin(response) == default
             client.get("/change")
+
+
+@pytest.mark.parametrize("copied", [deepcopy, lambda policy: pickle.loads(pickle.dumps(policy)),
+                                    lambda policy: Blueprint("first", cors=policy).copy("second").cors])
+def test_a_copied_policy_leaves_out_the_same(copied):
+    policy = CORS(A)
+    assert copied(policy) == policy
+    assert repr(copied(policy)) == "CORS(origins=('https://a.example',))"
+
+
+def test_a_copied_blueprint(app: OldmanServer):
+    app.config.CORS_ALLOW_METHODS = ["GET", "PUT"]
+    first = Blueprint("first", version=1)
+
+    @first.get("/", cors=CORS(A))
+    async def left_out(request):
+        return text("ok")
+
+    @first.get("/all", cors=CORS(A, methods=["GET"], headers=None, expose=(), max_age=0))
+    async def all_but_credentials(request):
+        return text("ok")
+
+    @first.get("/none", cors=False)
+    async def none(request):
+        return text("ok")
+
+    app.blueprint(first)
+    app.blueprint(first.copy("second", version=2))
+    with ReusableClient(app) as client:
+        for version in ("v1", "v2"):
+            for path in ("", "/all", "/none"):
+                for who in (A, B):
+                    _, response = client.get(f"/{version}{path}", headers=origin(who))
+                    assert response.status == 200
+                    assert allow_origin(response) == (A if who == A and path != "/none" else None)
+                    assert "access-control-allow-credentials" not in response.headers
