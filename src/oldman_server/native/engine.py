@@ -1337,6 +1337,14 @@ class Engine:
             self._native.close_fd()
         _native.clear_application_state(self)
 
+    def set_cors(self, fields):
+        """The CORS table of its server from now on: ServerConfig's cors_*
+        fields (oldman_server.cors.CorsTable.native)."""
+        server = _native.ServerConfig()
+        for key, value in fields.items():
+            setattr(server, key, value)
+        self._native.set_cors(server, self._server_generation)
+
     def abandon(self):
         """Stop a persistent Engine's network server without its event loop, when
         aclose can no longer run (e.g. the loop was interrupted). Python tasks of

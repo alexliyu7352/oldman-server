@@ -187,9 +187,9 @@ def test_a_protocol_error_knows_no_origin():
 
 
 def test_cors_checks_are_compiled_in_only_where_they_apply():
-    """OptionalCors leaves the request path's CORS checks out of the methods
-    TouchUp compiles unless they apply: none at all with CORS off, and the
-    native fast path's own only with route policies."""
+    """OptionalCors leaves the native fast path's CORS checks out unless a
+    route has a policy of its own. Those of the methods that all applications
+    of the process use stay."""
     from ast import parse, unparse
     from inspect import getsource
     from textwrap import dedent
@@ -206,7 +206,6 @@ def test_cors_checks_are_compiled_in_only_where_they_apply():
             node = visitor.visit(node)
         return unparse(node)
 
-    methods = (NativeApplication._call_flat, OldmanServer.handle_request, Http.http1_response_header)
     off = OldmanServer("cors_compiled_off", configure_logging=False)
     default_only = OldmanServer("cors_compiled_default", configure_logging=False)
     default_only.config.CORS_ORIGINS = "https://a.example"
@@ -223,20 +222,13 @@ def test_cors_checks_are_compiled_in_only_where_they_apply():
 
     try:
         off.finalize()
-        # Only the off application in the process: no CORS code anywhere.
-        registry = OldmanServer._app_registry
-        OldmanServer._app_registry = {off.name: off}
-        try:
-            assert not any("_cors" in compiled(method, off) or "_Answered" in compiled(method, off)
-                           for method in methods)
-        finally:
-            OldmanServer._app_registry = registry
         default_only.finalize()
         routes.finalize()
-        flat = compiled(NativeApplication._call_flat, default_only)
-        assert "_cors" not in flat and "_Answered" not in flat
-        assert "_cors_table" in compiled(OldmanServer.handle_request, default_only)
-        assert "_cors_table" in compiled(Http.http1_response_header, default_only)
+        for app in (off, default_only):
+            flat = compiled(NativeApplication._call_flat, app)
+            assert "_cors" not in flat and "_Answered" not in flat
+            assert "_cors_table" in compiled(OldmanServer.handle_request, app)
+            assert "_cors_table" in compiled(Http.http1_response_header, app)
         flat = compiled(NativeApplication._call_flat, routes)
         assert flat.count("self._cors_codes") == 2 and "except _Answered" in flat
     finally:

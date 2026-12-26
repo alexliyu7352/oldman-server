@@ -1565,14 +1565,16 @@ PYBIND11_MODULE(_native, m) {
         .def_readwrite("request_timeout_ms", &probe::ServerConfig::request_timeout_ms)
         .def_readwrite("framework_errors", &probe::ServerConfig::framework_errors)
         .def_readwrite("response_cache", &probe::ServerConfig::response_cache)
-        .def_readwrite("cors_default", &probe::ServerConfig::cors_default)
-        .def_readwrite("cors_route_policies", &probe::ServerConfig::cors_route_policies)
+        .def_property("cors_default", [](const probe::ServerConfig& c) { return c.cors.default_index; },
+                      [](probe::ServerConfig& c, unsigned index) { c.cors.default_index = index; })
+        .def_property("cors_route_policies", [](const probe::ServerConfig& c) { return c.cors.route_policies; },
+                      [](probe::ServerConfig& c, bool any) { c.cors.route_policies = any; })
         // oldman_server.cors's table: (any_origin, (origin, ...), ((scheme, suffix), ...),
         // tail lines, vary, preflight lines, reflect_headers) for each policy.
         .def_property("cors_policies",
             [](const probe::ServerConfig& c) {
                 py::list out;
-                for (const auto& p : c.cors_policies)
+                for (const auto& p : c.cors.policies)
                     out.append(py::make_tuple(p.any_origin, py::tuple(py::cast(std::vector<std::string>(
                                                   p.origins.begin(), p.origins.end()))),
                                               py::tuple(py::cast(p.wildcards)), p.tail, p.vary, p.preflight,
@@ -1596,7 +1598,7 @@ PYBIND11_MODULE(_native, m) {
                     policy.reflect_headers = reflect;
                     policies.push_back(std::move(policy));
                 }
-                c.cors_policies = std::move(policies);
+                c.cors.policies = std::move(policies);
             })
         // The same-thread mode's direct call (inline_call): the Engine, its plain
         // function handler and stats dict, and the connections dict
@@ -1911,6 +1913,12 @@ PYBIND11_MODULE(_native, m) {
              py::call_guard<py::gil_scoped_release>())
         .def("stop_server", &probe::Runtime::stop_server, py::arg("generation") = 0,
              py::call_guard<py::gil_scoped_release>())
+        // The table of `server` from now on, for the server that runs.
+        .def("set_cors", [](probe::Runtime& r, const probe::ServerConfig& server, uint64_t generation) {
+            auto table = server.cors;
+            py::gil_scoped_release release;
+            r.set_cors(std::move(table), generation);
+        }, py::arg("server"), py::arg("generation") = 0)
         .def("stop", &probe::Runtime::stop, py::call_guard<py::gil_scoped_release>())
         .def("join", &probe::Runtime::join, py::call_guard<py::gil_scoped_release>())
         .def("close_fd", [](probe::Runtime& r) {

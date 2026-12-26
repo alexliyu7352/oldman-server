@@ -811,11 +811,6 @@ class NativeApplication:
             # Each of these costs every request several microseconds; most
             # come from the application's own settings, so say which.
             server_logger.info(f"The native host serves {app.name} without its fast path: {reason}")
-        if self._flat:
-            # Compiled for this app as TouchUp compiles handle_request: the
-            # dispatch of each http.* event without a signal is removed, so an
-            # app with none dispatches nothing.
-            self._call_flat = BaseScheme.build(NativeApplication._call_flat, globals(), app).__get__(self)
         # The flat path finishes a plain response natively (sanic_finish) unless
         # something receives http.lifecycle.response, dispatched between the
         # respond and the send: judged as TouchUp judged that dispatch above.
@@ -826,6 +821,17 @@ class NativeApplication:
         if self._standard_router and app.router.finalized:
             build_routes(app)
         self._cached_routes = cached_routes(app) or None  # None: the least to test for each request
+        self.compile_cors()
+
+    def compile_cors(self):
+        """What depends on whether a route has a CORS policy of its own; called
+        again when that changes while the application serves."""
+        app = self.app
+        if self._flat:
+            # Compiled for this app as TouchUp compiles handle_request: the
+            # dispatch of each http.* event without a signal is removed, so an
+            # app with none dispatches nothing.
+            self._call_flat = BaseScheme.build(NativeApplication._call_flat, globals(), app).__get__(self)
         # A route with a CORS policy of its own: answers name it (_with_cors).
         global _cors_codes
         table = app._cors_table
@@ -1464,7 +1470,9 @@ async def open_engine(app, config, *, python_cpus=()):
     # CORS (oldman_server.cors): the table finalize() compiled (compiled here
     # for a server created before the app starts), and the fixed responses'
     # policies; nothing when it is off.
-    table = app._cors_table if app.state.is_started else cors_compile(app)
+    if not app.state.is_started:
+        app._cors_table = cors_compile(app)
+    table = app._cors_table
     if table is not None:
         fixed = tuple((path, *response, table.fixed.get(path, 0))
                       for path, response in app.fixed_responses.items())
@@ -1493,12 +1501,24 @@ async def open_engine(app, config, *, python_cpus=()):
         def error_handler(native):
             return adapter_now().error(native)
         settles = True
+    def update_cors(finalized):
+        """app.finalize() while this Engine serves, as after app.amend(): the
+        routes may have other CORS policies now."""
+        engine, table = _engine, app._cors_table
+        if finalized is not app or table is None or engine.closed:
+            return
+        if adapter is not None and adapter._cors_codes != table.route_policies:
+            adapter.compile_cors()
+            if adapter._flat:
+                engine._application_handler = adapter.entry
+        engine.set_cors(table.native())
     def opened(engine):
         # Requests can arrive while the server starts (a worker sharing a unix
         # socket, say): the handlers reach the Engine through _engine.
         global _engine
         _engine = engine
         _compat.native_files = _NativeFiles(engine)
+        _compat.native_cors = update_cors
         if python_cpus:
             confine(python_cpus)
 
@@ -1510,7 +1530,7 @@ async def open_engine(app, config, *, python_cpus=()):
             application_error_handler=error_handler, application_settles=settles,
             application_connections=server_types.native_connections, opened=opened)
     except BaseException:
-        _engine = _compat.native_files = None
+        _engine = _compat.native_files = _compat.native_cors = None
         raise
 
 

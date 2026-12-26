@@ -312,6 +312,10 @@ struct QueueFull : std::runtime_error {
 };
 struct Shared {
     ServerConfig config;
+    // The CORS table in use: the configuration's, or the last one of
+    // set_cors(). A shard may still read one that was replaced, so they stay.
+    std::atomic<const CorsTable*> cors{&config.cors};
+    std::vector<std::unique_ptr<const CorsTable>> cors_tables;
     unsigned shard_count;
     std::function<void()> notify;
     // The shard runs on its poller's thread (Runtime's same-thread mode), which
@@ -828,12 +832,13 @@ class Service {
     std::string probe_lines;  // configured diagnostic header lines, fixed per shard
     std::string cors_lines;   // probe_lines plus one response's CORS lines
 
-    // CORS (ServerConfig::cors_policies): the policy of a response whose
-    // decision names `code` (0 the default; none when CORS is off).
+    const CorsTable& cors_table() const { return *shared.cors.load(std::memory_order_acquire); }
+    // CORS: the policy of a response whose decision names `code` (0 the
+    // default; none when CORS is off).
     const CorsPolicy* cors_policy(unsigned code) const {
-        const auto& policies = shared.config.cors_policies;
-        const size_t index = code ? code - 1 : shared.config.cors_default;
-        return index < policies.size() ? &policies[index] : nullptr;
+        const auto& table = cors_table();
+        const size_t index = code ? code - 1 : table.default_index;
+        return index < table.policies.size() ? &table.policies[index] : nullptr;
     }
     static bool cors_allows(const CorsPolicy& policy, std::string_view origin) {
         if (origin.empty()) return false;
@@ -1271,7 +1276,6 @@ public:
         size_t consumed = 0;
         http1::Head head;
         // CORS: a preflight's Access-Control-Request-Method and -Headers.
-        const bool cors_on = !config.cors_policies.empty();
         std::string cors_method, cors_request_headers;
         connection.buffer = &buffer;
         connection.consumed = &consumed;
@@ -1343,7 +1347,7 @@ public:
                 // no more than that, until the write deadline.
                 if (output.size() >= 65536) co_await flush_output(connection, output);
                 // Until this request's head is parsed, nothing is known of its origin.
-                if (cors_on) connection.origin.clear();
+                if (!cors_table().policies.empty()) connection.origin.clear();
                 head.clear();
                 // No field count of its own: the size limit bounds the head, as in the framework's Http.
                 const auto parsed = buffer.size() == consumed
@@ -1394,6 +1398,8 @@ public:
                                        {}, client, server, connection_key, ++sequence, unix_socket};
                 input.headers.reserve(head.headers.size(), head.size);
                 for (const auto& [name, value] : head.headers) input.headers.emplace_back(name, value);
+                const auto& cors = cors_table();
+                const bool cors_on = !cors.policies.empty();
                 if (cors_on) {
                     cors_method.clear();
                     cors_request_headers.clear();
@@ -1479,7 +1485,7 @@ public:
                     // A CORS preflight, answered here when only the default
                     // policy applies (no route has its own): from an allowed
                     // origin; any other goes on as an ordinary OPTIONS request.
-                    if (cors_on && !config.cors_route_policies && method == "OPTIONS" &&
+                    if (cors_on && !cors.route_policies && method == "OPTIONS" &&
                         !cors_method.empty()) {
                         const auto* policy = cors_policy(0);
                         if (policy && cors_allows(*policy, connection.origin)) {
@@ -2675,6 +2681,12 @@ void NetworkServer::drain() {
     std::lock_guard lock(p->lifecycle);
     if (!p->started || p->stopped) return;
     p->on_all([impl = p.get()](unsigned shard) { impl->services[shard]->drain(); });
+}
+void NetworkServer::set_cors(CorsTable table) {
+    std::lock_guard lock(p->lifecycle);
+    auto& tables = p->shared.cors_tables;
+    tables.push_back(std::make_unique<const CorsTable>(std::move(table)));
+    p->shared.cors.store(tables.back().get(), std::memory_order_release);
 }
 std::vector<RequestEvent> NetworkServer::drain(size_t count) {
     std::vector<RequestEvent> result;

@@ -324,11 +324,15 @@ class CorsTable:
 
 def compile(app: OldmanServer) -> CorsTable | None:
     """The application's table, or None when no policy allows anything (CORS
-    off). Each route's code is kept in ``route.extra.cors_code``."""
+    off). Each route's code is kept in ``route.extra.cors_code``.
+
+    Compiled again (a route was added while the application serves), the table
+    keeps the policies of the one before at their numbers: responses under way
+    and those the native host keeps carry the codes of then."""
     settings = _settings(app.config)
     default = _policy(settings, "the application (CORS_* settings)")
-    policies: list[Policy | None] = [None]
-    index = {None: 0}
+    policies: list[Policy | None] = [None] if app._cors_table is None else [*app._cors_table.policies]
+    index = {policy: number for number, policy in enumerate(policies)}
 
     def position(policy: Policy | None) -> int:
         if policy not in index:

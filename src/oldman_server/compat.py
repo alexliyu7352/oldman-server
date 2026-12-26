@@ -272,6 +272,9 @@ CancelledErrors = tuple([asyncio.CancelledError])
 # stat(path), read(path, offset, length) and open(path) (open() and fstat: the
 # stat) returning awaitables.
 native_files: Any = None
+# While the native host serves: a function that gives it the CORS policies of
+# an application whose routes were finalized again (oldman_server.cors).
+native_cors: Any = None
 
 _stat_async = stat_async
 

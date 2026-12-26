@@ -126,6 +126,16 @@ struct CorsPolicy {
     std::string preflight;     // a preflight's Allow-Methods, Allow-Headers and Max-Age lines
     bool reflect_headers = false;  // Allow-Headers echoes Access-Control-Request-Headers
 };
+// CORS (oldman_server.cors), off without policies: the policies (index 0
+// none), the index of the one a response gets when its decision names none
+// (cors 0: before routing, an error, the overload 503), and whether any route
+// has a policy of its own, so that only Python, which routes, can answer a
+// preflight; otherwise the host answers it.
+struct CorsTable {
+    std::vector<CorsPolicy> policies;
+    unsigned default_index = 0;
+    bool route_policies = false;
+};
 struct ServerConfig {
     unsigned http_port = 0;
     size_t max_requests = 256, max_bytes = 64 * 1024 * 1024, max_body_bytes = 1024 * 1024;
@@ -186,14 +196,7 @@ struct ServerConfig {
     // decision) and answer requests for the same target with it until it
     // expires (see Service::stored_response).
     bool response_cache = false;
-    // CORS (oldman_server.cors), off when empty: the policies (index 0 none),
-    // the index of the one a response gets when its decision names none (cors
-    // 0: before routing, an error, the overload 503), and whether any route has
-    // a policy of its own, so that only Python, which routes, can answer a
-    // preflight; otherwise the host answers it.
-    std::vector<CorsPolicy> cors_policies;
-    unsigned cors_default = 0;
-    bool cors_route_policies = false;
+    CorsTable cors;  // as it starts: see NetworkServer::set_cors
     // Same-thread mode only: the direct call to Python (see InlineCall) and
     // what it needs, set by the Python bridge, whose objects these are (the
     // Python side keeps them alive while the server runs): the Engine, its
@@ -319,6 +322,9 @@ public:
     void stop();
     // A graceful stop's first step: see Service::drain.
     void drain();
+    // The CORS table from now on: routes were added while it serves. The
+    // policies of the one before keep their indexes.
+    void set_cors(CorsTable table);
     std::vector<RequestEvent> drain(size_t count);
     void resolve_batch(std::vector<RequestDecision> decisions);
     // Resumes the connections of the batch Python has run (BatchSlot).

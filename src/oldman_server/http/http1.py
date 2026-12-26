@@ -371,8 +371,7 @@ class Http(Stream, metaclass=TouchUpMeta):
 
         if self.protocol.app._cors_table is not None:
             # As the native host appends them (oldman_server.cors): the fixed
-            # response's or the route's policy, else the default. TouchUp
-            # (OptionalCors) leaves this out while no application has CORS on.
+            # response's or the route's policy, else the default.
             cors = self.protocol.app._cors_table
             request = self.request
             if self.fixed is not None:

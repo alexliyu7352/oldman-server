@@ -44,6 +44,7 @@ from urllib.parse import urlencode, urlunparse
 from oldman_server.routing.exceptions import FinalizationError, NotFound
 from oldman_server.routing.route import Route
 
+from oldman_server import compat
 from oldman_server.application.state import ApplicationState, ServerStage
 from oldman_server.base.root import BaseApp
 from oldman_server.blueprint_group import BlueprintGroup
@@ -1428,8 +1429,7 @@ class OldmanServer(
             if self.path_rewriters:
                 self._rewrite_request_path(request)
             # A CORS preflight is answered here, before routing: no middleware
-            # or handler (oldman_server.cors). TouchUp (OptionalCors) leaves
-            # this check out while no application has CORS on.
+            # or handler (oldman_server.cors).
             if (
                 self._cors_table is not None
                 and request.method == "OPTIONS"
@@ -2259,6 +2259,8 @@ class OldmanServer(
         self.finalize_middleware()
         # Every route's CORS policy, collected now the routes are final.
         self._cors_table = cors_compile(self)
+        if compat.native_cors is not None:
+            compat.native_cors(self)
 
     def signalize(self, allow_fail_builtin: bool = True) -> None:
         """Finalize the signal handling configuration for the application.

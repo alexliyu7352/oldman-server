@@ -495,6 +495,7 @@ public:
     uint64_t start_server(ServerConfig server) override;
     void drain_server(uint64_t generation) override;
     void stop_server(uint64_t generation) override;
+    void set_cors(CorsTable table, uint64_t generation) override;
     void stop() override;
     void join() override;
     void close_fd() override;
@@ -649,6 +650,17 @@ void AsioRuntime::drain_server(uint64_t generation) {
         network = p->server.get();
     }
     if (network) network->drain();  // a no-op once it stops
+}
+void AsioRuntime::set_cors(CorsTable table, uint64_t generation) {
+    const auto life = p->hold_lifecycle();
+    NetworkServer* network;
+    {
+        std::lock_guard lock(p->mutex);
+        if (p->status.state != 1) return;
+        if (generation && generation != p->server_generation) return;
+        network = p->server.get();
+    }
+    if (network) network->set_cors(std::move(table));
 }
 void AsioRuntime::stop_server(uint64_t generation) {
     const auto life = p->hold_lifecycle();

@@ -458,3 +458,95 @@ def test_a_second_application_has_its_own(app: OldmanServer, by):
     second.prepare(host="127.0.0.1", port=ports["second"], single_process=True)
     OldmanServer.serve_single(primary=app)
     assert seen == {"first": [False, False], "second": [True, True]}
+
+
+@pytest.mark.parametrize("when", ["before_server_start", "serving"])
+@pytest.mark.parametrize("own", [False, True], ids=["", "another has its own"])
+@pytest.mark.parametrize("default", [None, "*"])
+def test_a_route_added_after_the_start_has_its_own(app: OldmanServer, default, own, when):
+    """And no other route gets that: their policies keep their numbers."""
+    if default:
+        app.config.CORS_ORIGINS = default
+
+    async def handler(request):
+        return text("ok")
+
+    def add():
+        # Before and after the others, whichever way the router sorts them.
+        for path in ("/a", "/z", "/a/b/c", "/<name:str>/x"):
+            app.add_route(handler, path, name=f"late{path.count('/')}{path[1]}",
+                          methods=["GET", "PUT"], cors=CORS(origins=B, credentials=True))
+        app.add_route(handler, "/closed", name="closed", cors=False)
+
+    @app.get("/add")
+    async def add_now(request):
+        with app.amend():
+            add()
+        return text("added")
+
+    app.add_route(handler, "/plain", methods=["GET", "PUT"])
+    if own:
+        app.add_route(handler, "/m/own", name="own", methods=["GET", "PUT"], cors=CORS(origins=A))
+    if when == "before_server_start":
+        @app.before_server_start
+        async def start(app):
+            with app.amend():
+                add()
+
+    preflight = {"access-control-request-method": "PUT"}
+
+    def allowed(client, path, who):
+        _, response = client.get(path, headers=origin(who))
+        _, asked = client.options(path, headers=origin(who, **preflight))
+        # A preflight that is not answered as one is an ordinary OPTIONS request.
+        return allow_origin(response), asked.headers.get("access-control-allow-methods") and allow_origin(asked)
+
+    def check_others(client):
+        assert allowed(client, "/plain", B) == (default, default)
+        if own:
+            assert allowed(client, "/m/own", A) == (A, A)
+            assert allowed(client, "/m/own", B) == (None, None)
+
+    with ReusableClient(app) as client:
+        if when == "serving":
+            check_others(client)
+            client.get("/add")
+        for path in ("/a", "/z", "/a/b/c", "/n/x"):
+            assert allowed(client, path, B) == (B, B)
+            assert allowed(client, path, A) == (None, None)
+        _, response = client.get("/closed", headers=origin(B))
+        assert allow_origin(response) is None
+        check_others(client)
+
+
+def test_a_route_added_after_create_server(app: OldmanServer):
+    """The server listens before the application starts."""
+    async def handler(request):
+        return text("ok")
+
+    async def allowed(port, path):
+        found = []
+        for who in (A, B):
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(f"GET {path} HTTP/1.1\r\nhost: a\r\norigin: {who}\r\nconnection: close\r\n\r\n".encode())
+            answer = (await reader.read()).decode()
+            writer.close()
+            assert answer.startswith("HTTP/1.1 200")
+            found.append(f"access-control-allow-origin: {who}" in answer.lower())
+        return found
+
+    async def main():
+        port = get_port()
+        server = await app.create_server(host="127.0.0.1", port=port, return_asyncio_server=True)
+        app.add_route(handler, "/a", name="b", cors=CORS(origins=B))
+        await server.startup()
+        await server.before_start()
+        await server.after_start()
+        try:
+            return await allowed(port, "/m"), await allowed(port, "/a")
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    app.add_route(handler, "/m", name="a", cors=CORS(origins=A))
+    assert asyncio.run(main()) == ([True, False], [False, True])
