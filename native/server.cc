@@ -1841,8 +1841,9 @@ public:
         std::optional<Decision> answer;
         // What a cached decision is kept under (response_cache): in `asked`,
         // not in locals of its own. With shard threads each request allocates
-        // this coroutine's frame. Above 1000 bytes glibc treats it as a large
-        // chunk, which costs the shard some 700 instructions more.
+        // this coroutine's frame. Above 1000 bytes (as Asio rounds it up: a
+        // frame of some 985) glibc treats it as a large chunk, which costs the
+        // shard some 700 instructions more.
         if (!asked.cors) asked.cors = &cors_table();
         if (shared.config.response_cache && method == "GET" && !streamed_id && size == 0 &&
             !asked.id && !credentialed(input))
