@@ -653,6 +653,31 @@ def test_an_invalid_policy_added_after_the_start_allows_nothing(app: OldmanServe
                 assert allow_origin(response) == (who if who == allowed else None), path
 
 
+@pytest.mark.parametrize("way", ["plain", "stream", "kept"])
+def test_the_default_changes_before_the_answer_is_written(app: OldmanServer, way):
+    """The route has a policy that is the same as the default of then."""
+    app.config.CORS_ORIGINS = A
+
+    def change():
+        with app.amend():
+            app.config.CORS_ORIGINS = "*"
+
+    async def handler(request):
+        asyncio.get_running_loop().call_soon(change)
+        if way != "stream":
+            return text("ok")
+        response = await request.respond(content_type="text/plain")
+        await response.send("ok")
+        await response.eof()
+
+    app.add_route(native_cache(30)(handler) if way == "kept" else handler, "/", cors=CORS(origins=A))
+    with ReusableClient(app) as client:
+        for who in (B, B, A):
+            _, response = client.get("/", headers=origin(who))
+            assert response.text == "ok"
+            assert allow_origin(response) == (A if who == A else None)
+
+
 @pytest.mark.parametrize("before", [A, None])
 def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, before):
     """Those of fixed responses and of responses that the host keeps too."""

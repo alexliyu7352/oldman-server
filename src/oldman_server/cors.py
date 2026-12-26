@@ -359,8 +359,9 @@ def compile(app: OldmanServer) -> None:
             return 0
         if settings is not None:
             try:
-                found = position(_resolve(option, settings, default, where))
-                return 0 if found == default_index else found + 1
+                # Not 0 where it is the same as the default: that can change
+                # before the native host writes the answer.
+                return position(_resolve(option, settings, default, where)) + 1
             except Exception as error:
                 failure = failure or error
         # 0 was the default of the table before
@@ -374,10 +375,8 @@ def compile(app: OldmanServer) -> None:
         route_policies = route_policies or extra.cors_code != 0
     fixed = {}
     for path, option in app._fixed_cors.items():
-        # The native host has these numbers from its start, and the default can
-        # change after that: never 0.
         fixed[path] = code(option, f"the fixed response {path}",
-                           before.fixed.get(path, 1) if before is not None else 1) or default_index + 1
+                           before.fixed.get(path, 1) if before is not None else 1)
     app._cors_table = (None if all(policy is None for policy in policies)
                        else CorsTable(policies, default_index, route_policies, fixed))
     if failure is not None:
