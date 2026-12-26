@@ -15,7 +15,8 @@ The framework's settings apply on both servers; the native host carries them out
 | `RESPONSE_TIMEOUT` | On expiry the handler is cancelled and the error handler answers 503 "Response Timeout"; while the body is still arriving, the timer restarts whenever data is received (as on the asyncio server). It runs until the response starts: a streaming response is not timed once it has started (both servers). Values over 24 h count as 24 h |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | On stop, the server stops accepting connections and closes idle ones, waits this long for in-flight requests to finish and their responses to be written, then cancels and cuts off the rest (see [Differences from Sanic](differences.md#under-the-native-host)). The tasks of `app.tasks.spawn()` may finish within the same time (see [Background tasks](background-tasks.md#when-the-server-stops)) |
 | `KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT` | The write deadline: a client that does not take the response for this long (per write; large responses per 1 MiB) is disconnected, and the handler is cancelled as when the client leaves; the same on the asyncio server |
-| `ACCESS_LOG`, `WEBSOCKET_*`, error handlers, `FALLBACK_ERROR_FORMAT` | As on the asyncio server |
+| `WEBSOCKET_HANDLER_GRACE` | For a WebSocket handler that lets another task read the messages: how many seconds it may go on once the connection has ended and that task, having read to the end, has finished; it is then cancelled, with a line in the log (default 10; `None` or `0`, `0` in the environment variable: no limit). A handler that reads to the end itself has no limit. For one that starts after its client has left (a `websocket.handler.before` signal took longer), with nothing to read, the time runs from its start. The same on the asyncio server |
+| `ACCESS_LOG`, other `WEBSOCKET_*` settings, error handlers, `FALLBACK_ERROR_FORMAT` | As on the asyncio server |
 
 ## Native host settings
 

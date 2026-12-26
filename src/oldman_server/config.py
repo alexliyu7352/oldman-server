@@ -89,6 +89,9 @@ DEFAULT_CONFIG = {
     # user connect, whom TRUSTED_PROXIES="unix" then trusts.
     "UNIX_SOCKET_MODE": 0o666,
     "USE_UVLOOP": _default,
+    # Seconds a WebSocket handler may go on once the client has left and the
+    # task that read for it has finished; None or 0: no limit.
+    "WEBSOCKET_HANDLER_GRACE": 10,
     "WEBSOCKET_MAX_SIZE": 2**20,  # 1 MiB
     "WEBSOCKET_PING_INTERVAL": 20,
     "WEBSOCKET_PING_TIMEOUT": 20,
@@ -233,6 +236,7 @@ class Config(dict, metaclass=DescriptorMeta):
     SERVER_NAME: str
     TOUCHUP: Default | bool
     USE_UVLOOP: Default | bool
+    WEBSOCKET_HANDLER_GRACE: float | None
     WEBSOCKET_MAX_SIZE: int
     WEBSOCKET_PING_INTERVAL: int
     WEBSOCKET_PING_TIMEOUT: int

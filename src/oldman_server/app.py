@@ -1581,8 +1581,8 @@ class OldmanServer(
         # needs to be cancelled due to the server being stopped
         fut = ensure_future(handler(request, ws, *args, **kwargs))
         self.websocket_tasks.add(fut)
-        # Cancelled when the connection is lost (WebsocketImplProtocol).
-        ws.handler_task = fut
+        # The WebSocket ends it when the client leaves.
+        ws.handler_started(fut, self.config.WEBSOCKET_HANDLER_GRACE)
         cancelled = False
         try:
             try:

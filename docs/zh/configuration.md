@@ -15,7 +15,8 @@
 | `RESPONSE_TIMEOUT` | 到期时取消 handler，由错误处理器回 503 “Response Timeout”；请求体还在到达时，每收到数据就重新计时（与 asyncio 服务器相同）。只计到响应开始为止，流式响应开始之后不再计时（两种服务器相同）。超过 24 h 按 24 h |
 | `GRACEFUL_SHUTDOWN_TIMEOUT` | 停止时不再接受连接、关闭空闲连接，在这段时间内等在途请求结束、响应写完，之后取消与切断剩下的（见[与 Sanic 的差异](differences.md#经原生主机时)）。`app.tasks.spawn()` 的任务也在这段时间内做完（见[后台任务](background-tasks.md#服务器停止时)） |
 | `KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT` | 写出的期限：请求方这么久不接收响应（一次写出，大响应按每 1 MiB 计）就断开连接，handler 像请求方断开时一样被取消；asyncio 服务器相同 |
-| `ACCESS_LOG`、`WEBSOCKET_*`、错误处理器、`FALLBACK_ERROR_FORMAT` | 与 asyncio 服务器相同 |
+| `WEBSOCKET_HANDLER_GRACE` | 用于由另一个任务读取消息的 WebSocket handler：连接结束、那个任务读到结束并且自己也结束之后，handler 还可以运行多少秒；之后被取消，并记一行日志（默认 10；`None` 或 `0` 不限，环境变量写 `0`）。自己读到结束的 handler 没有限制。客户端离开之后才启动（`websocket.handler.before` 信号用时更久）、又没有消息可读的 handler，从启动时算起。asyncio 服务器相同 |
+| `ACCESS_LOG`、其他 `WEBSOCKET_*` 设置、错误处理器、`FALLBACK_ERROR_FORMAT` | 与 asyncio 服务器相同 |
 
 ## 原生主机的设置
 

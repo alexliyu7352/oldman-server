@@ -2,6 +2,7 @@
 connection reaches the handler. The suite runs on both servers (the native
 host, and the asyncio server with OLDMAN_SERVER_NATIVE_SERVER=false)."""
 import asyncio
+import contextlib
 import os
 import signal
 import socket
@@ -14,10 +15,12 @@ import time
 import pytest
 
 from websockets.asyncio.client import connect
-from websockets.exceptions import ConnectionClosedOK
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+from websockets.frames import Frame, Opcode
 from websockets.protocol import State
+from websockets.server import ServerProtocol
 
-from oldman_server import OldmanServer
+from oldman_server import OldmanServer, Websocket
 
 
 def websocket_tasks():
@@ -180,6 +183,461 @@ async def test_a_lost_connection_ends_recv_with_connection_closed_error():
         ws.transport.abort()  # no closing handshake
         assert await until(lambda: app.ctx.events == ["ConnectionClosedError"]), app.ctx.events
         assert await until(lambda: not websocket_tasks()), websocket_tasks()
+
+
+# The time a handler gets when another task has read the end: long enough to
+# tell from a cancellation at once.
+GRACE = 0.4
+
+
+async def read(app, ws, pause=None):
+    """What a task beside the handler does: every message, then the end."""
+    async for message in ws:
+        app.ctx.received.append(message)
+        if pause:
+            await asyncio.sleep(pause)
+    app.ctx.events.append("reader ended")
+
+
+async def read_raising(app, ws):
+    while True:
+        app.ctx.received.append(await ws.recv())
+
+
+async def write(ws):
+    """A writer that nobody gives anything to send."""
+    await ws.send(await asyncio.Queue().get())
+
+
+async def closes(ws):
+    await ws.close()
+
+
+async def closes_after_a_pause(ws):
+    await asyncio.sleep(0.05)
+    await ws.close()
+
+
+async def is_lost(ws):
+    await asyncio.sleep(0.05)
+    ws.transport.abort()  # no closing handshake
+
+
+async def play(handler, leave=closes, *, grace=GRACE, messages=(), before=None):
+    """Run ``handler(app, ws)`` for a client that sends ``messages`` at once
+    and leaves; the app, once the handler has ended: ``ctx.took`` seconds
+    after the client."""
+    app = OldmanServer("WsHandlerEnds")
+    app.config.WEBSOCKET_HANDLER_GRACE = grace
+    app.ctx.received, app.ctx.events, app.ctx.ended = [], [], None
+
+    @app.websocket("/ws")
+    async def handle(request, ws):
+        app.ctx.ws = ws
+        try:
+            await handler(app, ws)
+            app.ctx.ended = "returned"
+        except BaseException as error:
+            app.ctx.ended = type(error).__name__
+            raise
+        finally:
+            app.ctx.took = time.monotonic() - app.ctx.left
+
+    @app.signal("websocket.handler.after")
+    async def after(**_):
+        app.ctx.events.append("after signal")
+
+    if before:
+        app.add_signal(before, "websocket.handler.before")
+
+    async with app.async_test_client as client:
+        ws = await connect(f"ws://127.0.0.1:{client.port}/ws")
+        for message in messages:
+            ws.protocol.send_text(message.encode())
+        ws.transport.write(b"".join(ws.protocol.data_to_send()))
+        app.ctx.left = time.monotonic()
+        await leave(ws)
+        # Here, as the server's stop cancels a handler that is still there.
+        assert await until(lambda: app.ctx.ended), "the handler does not end"
+        assert await until(lambda: not app.websocket_tasks)
+        assert await until(lambda: not websocket_tasks()), websocket_tasks()
+    return app
+
+
+async def sleeps_beside_a_reader(app, ws):
+    app.ctx.reader = asyncio.create_task(read(app, ws))
+    await asyncio.sleep(30)
+
+
+async def stops_its_reader(app, ws):
+    # Cancelled too early, this handler would end the reader before it has
+    # taken the messages left.
+    reader = asyncio.create_task(read(app, ws, pause=0.03))
+    try:
+        await asyncio.sleep(30)
+    finally:
+        reader.cancel()
+
+
+async def sleeps_beside_a_task_of_the_app(app, ws):
+    app.add_task(read(app, ws))
+    await asyncio.sleep(30)
+
+
+async def takes_from_a_queue(app, ws):
+    # The last message wakes this handler in the turn that ends the reader.
+    queue = asyncio.Queue()
+
+    async def feed():
+        async for message in ws:
+            queue.put_nowait(message)
+
+    app.ctx.reader = asyncio.create_task(feed())
+    while True:
+        app.ctx.received.append(await queue.get())
+
+
+async def looks_around_now_and_then(app, ws):
+    # Awake again and again, for reasons of its own.
+    app.ctx.reader = asyncio.create_task(read(app, ws))
+    while True:
+        await asyncio.sleep(0.001)
+
+
+async def gathers_a_reader_and_a_writer(app, ws):
+    await asyncio.gather(read(app, ws), write(ws))
+
+
+async def groups_a_reader_and_a_writer(app, ws):
+    async with asyncio.TaskGroup() as group:
+        group.create_task(read(app, ws))
+        group.create_task(write(ws))
+
+
+@pytest.mark.parametrize(
+    "handler, leave",
+    [
+        (sleeps_beside_a_reader, closes),
+        (sleeps_beside_a_reader, is_lost),
+        (stops_its_reader, closes),
+        (stops_its_reader, is_lost),
+        (sleeps_beside_a_task_of_the_app, closes),
+        (takes_from_a_queue, closes),
+        (looks_around_now_and_then, closes),
+        (gathers_a_reader_and_a_writer, closes),
+        (groups_a_reader_and_a_writer, closes),
+    ],
+    ids=lambda value: value.__name__,
+)
+async def test_a_handler_beside_its_reader_does_not_outlive_the_client(
+    handler, leave, caplog
+):
+    # The end of the messages reaches the task that reads. The handler waits
+    # for something else: it is cancelled, after the time it had to finish.
+    app = await play(handler, leave, messages=MESSAGES)
+    assert "WEBSOCKET_HANDLER_GRACE" in caplog.text
+    assert app.ctx.received == MESSAGES
+    assert app.ctx.ended == "CancelledError"
+    assert app.ctx.took > GRACE * 0.9
+    assert "after signal" not in app.ctx.events
+
+
+async def awaits_its_reader(app, ws):
+    with contextlib.suppress(ConnectionClosed):
+        await asyncio.create_task(read(app, ws))
+
+
+async def gathers_a_reader_that_raises(app, ws):
+    with contextlib.suppress(ConnectionClosed):
+        await asyncio.gather(read_raising(app, ws), write(ws))
+
+
+async def groups_a_reader_that_raises(app, ws):
+    with contextlib.suppress(ExceptionGroup):
+        async with asyncio.TaskGroup() as group:
+            group.create_task(read_raising(app, ws))
+            group.create_task(write(ws))
+
+
+async def awaits_a_task_that_gathers(app, ws):
+    await asyncio.create_task(gathers_a_reader_that_raises(app, ws))
+
+
+async def is_told_by_its_reader(app, ws):
+    told = asyncio.Event()
+
+    async def read_and_tell():
+        with contextlib.suppress(ConnectionClosed):
+            await read(app, ws)
+        told.set()
+
+    app.ctx.reader = asyncio.create_task(read_and_tell())
+    await told.wait()
+
+
+async def works_off_a_queue(app, ws):
+    # Slower than the messages come: most are left when the reader ends.
+    queue = asyncio.Queue()
+
+    async def feed():
+        with contextlib.suppress(ConnectionClosed):
+            async for message in ws:
+                queue.put_nowait(message)
+        queue.put_nowait(None)
+
+    async def work():
+        while (message := await queue.get()) is not None:
+            await asyncio.sleep(0.02)
+            app.ctx.received.append(message)
+
+    await asyncio.gather(feed(), work())
+
+
+async def waits_for_a_message_or_an_item(app, ws):
+    message = asyncio.create_task(ws.recv())
+    item = asyncio.create_task(asyncio.Queue().get())
+    while True:
+        await asyncio.wait({message, item}, return_when=asyncio.FIRST_COMPLETED)
+        try:
+            app.ctx.received.append(message.result())
+        except ConnectionClosed:
+            item.cancel()
+            return
+        message = asyncio.create_task(ws.recv())
+
+
+async def waits_for_the_connection_to_be_lost(app, ws):
+    app.ctx.reader = asyncio.create_task(read(app, ws))
+    await ws.wait_for_connection_lost()
+
+
+@pytest.mark.parametrize(
+    "leave", [closes_after_a_pause, is_lost], ids=lambda value: value.__name__
+)
+@pytest.mark.parametrize(
+    "handler",
+    [
+        awaits_its_reader,
+        gathers_a_reader_that_raises,
+        groups_a_reader_that_raises,
+        awaits_a_task_that_gathers,
+        is_told_by_its_reader,
+        works_off_a_queue,
+        waits_for_a_message_or_an_item,
+        waits_for_the_connection_to_be_lost,
+    ],
+    ids=lambda value: value.__name__,
+)
+async def test_a_handler_that_ends_after_its_reader_is_not_cancelled(handler, leave):
+    # However it learns of the end, it has the time to finish.
+    async def then_cleans_up(app, ws):
+        await handler(app, ws)
+        await asyncio.sleep(0.05)
+        app.ctx.events.append("cleaned up")
+
+    app = await play(then_cleans_up, leave, messages=MESSAGES)
+    assert app.ctx.received == MESSAGES
+    assert app.ctx.ended == "returned"
+    assert app.ctx.events[-2:] == ["cleaned up", "after signal"]
+    assert app.ctx.ws.handler_timer.cancelled()  # it would keep the connection
+
+
+@pytest.mark.parametrize("reads_on", [False, True], ids=["alone", "then_another_task"])
+async def test_a_handler_that_reads_the_end_itself_has_no_limit(reads_on):
+    async def handler(app, ws):
+        await read(app, ws)
+        if reads_on:
+            app.ctx.reader = asyncio.create_task(read(app, ws))
+        await asyncio.sleep(0.3)
+
+    app = await play(handler, messages=MESSAGES, grace=0.05)
+    assert app.ctx.received == MESSAGES
+    assert app.ctx.ended == "returned"
+
+
+async def gathers_a_reader_that_saves(app, ws):
+    async def read_and_save():
+        await read(app, ws)
+        await asyncio.sleep(0.3)
+        app.ctx.events.append("saved")
+
+    await asyncio.gather(read_and_save(), write(ws))
+
+
+async def test_the_time_of_the_handler_begins_when_its_reader_has_ended():
+    # What the reader does after the last message is not cut off by the
+    # handler's cancellation, which gather() passes on.
+    app = await play(gathers_a_reader_that_saves, messages=MESSAGES, grace=0.05)
+    assert app.ctx.events == ["reader ended", "saved"]
+    assert app.ctx.ended == "CancelledError"
+
+
+def test_the_time_of_the_handler_is_limited_by_default():
+    assert OldmanServer("WsDefaultGrace").config.WEBSOCKET_HANDLER_GRACE == 10
+
+
+@pytest.mark.parametrize("grace", [None, 0, -1])
+async def test_no_limit_for_a_handler_beside_its_reader(grace):
+    async def handler(app, ws):
+        app.ctx.reader = asyncio.create_task(read(app, ws))
+        await app.ctx.reader
+        await asyncio.sleep(0.3)
+
+    app = await play(handler, messages=MESSAGES, grace=grace)
+    assert app.ctx.ended == "returned"
+
+
+async def test_a_handler_is_cancelled_once():
+    # The connection is lost while nobody reads: the handler is cancelled at
+    # once. The reader, which asks from time to time, finds the end while the
+    # handler saves.
+    async def handler(app, ws):
+        async def ask():
+            while True:
+                app.ctx.received.extend(await ws.recv_burst())
+                await asyncio.sleep(0.05)
+
+        app.ctx.reader = asyncio.create_task(ask())
+        try:
+            await asyncio.sleep(30)
+        finally:
+            await asyncio.sleep(0.3)
+            app.ctx.events.append("saved")
+
+    app = await play(handler, closes_after_a_pause, messages=MESSAGES, grace=0.05)
+    assert app.ctx.received == MESSAGES
+    assert app.ctx.events == ["saved"]
+    assert app.ctx.ended == "CancelledError"
+
+
+@pytest.mark.parametrize("goes_on", [False, True], ids=["saves", "goes_on"])
+async def test_a_handler_that_somebody_else_has_cancelled(goes_on):
+    # What it does about that is not cut short, though it takes longer than
+    # the handler has. One that goes on all the same is cancelled later.
+    async def handler(app, ws):
+        me = asyncio.current_task()
+
+        async def read_and_cancel():
+            await read(app, ws)
+            me.cancel()
+
+        app.ctx.reader = asyncio.create_task(read_and_cancel())
+        try:
+            await asyncio.sleep(30)
+        except asyncio.CancelledError:
+            await asyncio.sleep(0.3)
+            app.ctx.events.append("saved")
+            if not goes_on:
+                raise
+            me.uncancel()
+            await asyncio.sleep(30)
+
+    app = await play(handler, messages=MESSAGES, grace=0.05)
+    assert app.ctx.events == ["reader ended", "saved"]
+    assert app.ctx.ended == "CancelledError"
+
+
+async def test_a_task_that_reads_many_connections_keeps_none_of_them():
+    # It lives as long as the application, and reads each connection to its
+    # end: nothing of a connection stays with it once the handler has ended.
+    app = OldmanServer("WsManyConnections")
+    app.ctx.open, app.ctx.seen, app.ctx.received = [], [], []
+    app.ctx.readers = []
+
+    async def ask_all():
+        while True:
+            for ws in list(app.ctx.open):
+                try:
+                    app.ctx.received.extend(await ws.recv_burst())
+                except ConnectionClosed:
+                    app.ctx.readers.append(ws.handler_reader)
+                    app.ctx.open.remove(ws)
+            await asyncio.sleep(0.01)
+
+    @app.websocket("/ws")
+    async def handler(request, ws):
+        app.ctx.seen.append(ws)
+        app.ctx.open.append(ws)
+        while ws in app.ctx.open:
+            await asyncio.sleep(0.01)
+
+    async with app.async_test_client as client:
+        for _ in range(5):
+            async with connect(f"ws://127.0.0.1:{client.port}/ws") as ws:
+                await send_messages(ws)
+        # Only now: with messages left, the end waits for whoever reads them.
+        reader = asyncio.create_task(ask_all())
+        assert await until(lambda: not app.ctx.open and not app.websocket_tasks)
+        assert app.ctx.readers == [reader] * 5
+        for ws in app.ctx.seen:
+            assert ws.handler_reader is None
+            assert not reader.remove_done_callback(ws._limit_handler)
+        reader.cancel()
+    assert app.ctx.received == MESSAGES * 5
+
+
+async def test_a_task_that_goes_on_reading_after_the_end():
+    # One callback for the handler's time, however often it meets the end.
+    async def handler(app, ws):
+        async def read_on():
+            for _ in range(5):
+                with contextlib.suppress(ConnectionClosed):
+                    await read_raising(app, ws)
+            reader = asyncio.current_task()
+            app.ctx.events.append(reader.remove_done_callback(ws._limit_handler))
+
+        await asyncio.create_task(read_on())
+
+    app = await play(handler, messages=MESSAGES)
+    assert app.ctx.events == [1, "after signal"]
+
+
+async def until_lost(websocket, **_):
+    """A before signal that takes longer than the client stays."""
+    await asyncio.wait_for(websocket.wait_for_connection_lost(), 3)
+
+
+async def test_a_handler_that_starts_after_the_client_has_left():
+    # Nobody could tell it: it learns of the end when it reads, or else is
+    # cancelled.
+    async def reads(app, ws):
+        await read(app, ws, pause=0.03)
+        await asyncio.sleep(0.3)
+
+    app = await play(reads, messages=MESSAGES, grace=0.05, before=until_lost)
+    assert app.ctx.received == MESSAGES
+    assert app.ctx.ended == "returned"
+
+    app = await play(reads, grace=0.05, before=until_lost)  # nothing to read
+    assert app.ctx.ended == "returned"
+
+    app = await play(gathers_a_reader_that_saves, grace=0.05, before=until_lost)
+    assert app.ctx.events == ["reader ended", "saved"]
+
+    app = await play(lambda app, ws: asyncio.sleep(30), before=until_lost)
+    assert app.ctx.ended == "CancelledError"
+    assert app.ctx.took > GRACE * 0.9
+
+
+async def test_a_recv_given_up_while_the_connection_closes_has_told_nobody():
+    # After a message that is not UTF-8, recv() waits for the connection to
+    # close. A handler that gives that up is cancelled when it does.
+    ws = Websocket(ServerProtocol())
+    ws.connection_lost_waiter = asyncio.get_running_loop().create_future()
+    ws.assembler.put(Frame(Opcode.TEXT, b"\xff"))
+    ws.fail_connection = lambda *_: None
+
+    async def handler():
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(ws.recv(), 0.01)
+        await asyncio.sleep(30)
+
+    task = asyncio.create_task(handler())
+    ws.handler_started(task, None)
+    await asyncio.sleep(0.05)
+    ws.connection_lost(None)
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 3)
 
 
 def reset(ws):

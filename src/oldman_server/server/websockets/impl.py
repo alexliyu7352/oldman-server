@@ -46,8 +46,14 @@ class WebsocketImplProtocol:
     connection_lost_waiter: asyncio.Future | None
     keepalive_ping_task: asyncio.Task | None
     auto_closer_task: asyncio.Task | None
-    # The application handler's Task (OldmanServer._websocket_handler sets it).
+    # The application handler's Task (handler_started), until it has ended or
+    # has read to the end of the connection.
     handler_task: asyncio.Future | None
+    # Another task that has read the end, and how many seconds the handler may
+    # go on after that task (WEBSOCKET_HANDLER_GRACE).
+    handler_reader: asyncio.Task | None
+    handler_grace: float | None
+    handler_timer: asyncio.TimerHandle | None
 
     def __init__(
         self,
@@ -75,6 +81,9 @@ class WebsocketImplProtocol:
         self.auto_closer_task = None
         self.connection_lost_waiter = None
         self.handler_task = None
+        self.handler_reader = None
+        self.handler_grace = None
+        self.handler_timer = None
         # Replies the protocol makes (a pong, the closing handshake) that wait
         # for a send in progress (_send_replies), and the task that writes them.
         self._replies: list[bytes] | None = None
@@ -610,7 +619,76 @@ class WebsocketImplProtocol:
         if self.connection_lost_waiter is None:
             return WebsocketClosed("The websocket connection was never open.")
         await asyncio.shield(self.connection_lost_waiter)
+        self._end_reached()
         return self.ws_proto.close_exc
+
+    def handler_started(
+        self, handler: asyncio.Future, grace: float | None
+    ) -> None:
+        """The application handler runs, as the Task ``handler``; ``grace`` is
+        the WEBSOCKET_HANDLER_GRACE setting."""
+        self.handler_task = handler
+        self.handler_grace = grace
+        handler.add_done_callback(self._handler_done)
+        lost = self.connection_lost_waiter and self.connection_lost_waiter.done()
+        if lost and not self._end_comes_through_recv():
+            # connection_lost() found no handler to cancel. This one may be
+            # about to read, and then learns of the end.
+            self._limit_handler()
+
+    def _handler_done(self, _handler: asyncio.Future) -> None:
+        """Nothing keeps this connection's objects any longer."""
+        self.handler_task = None
+        if self.handler_timer:
+            self.handler_timer.cancel()
+        if self.handler_reader:
+            self.handler_reader.remove_done_callback(self._limit_handler)
+            self.handler_reader = None
+
+    def _end_comes_through_recv(self) -> bool:
+        """Somebody is in recv(), or has messages left to read."""
+        return self.assembler.reaches_reader()
+
+    def _end_reached(self) -> None:
+        """The task that runs now has read to the end of the messages. The
+        handler then knows of it, and does what it has left to do. Another
+        task may tell the handler or not, which cannot be seen from here: once
+        the first one to read the end is done, the handler's time runs."""
+        if self.handler_task is None:
+            return
+        reader = asyncio.current_task()
+        if reader is self.handler_task:
+            self.handler_task = None
+        elif reader and self.handler_reader is None:
+            self.handler_reader = reader
+            reader.add_done_callback(self._limit_handler)
+        else:
+            return
+        if self.handler_timer:  # since handler_started()
+            self.handler_timer.cancel()
+
+    def _limit_handler(self, _reader: asyncio.Task | None = None) -> None:
+        if self.handler_task and self.handler_grace and self.handler_grace > 0:
+            self.handler_timer = asyncio.get_running_loop().call_later(
+                self.handler_grace,
+                self._handler_time_is_up,
+                self.handler_task,
+            )
+
+    def _handler_time_is_up(self, handler: asyncio.Future) -> None:
+        if isinstance(handler, asyncio.Task) and handler.cancelling():
+            # By somebody else (the server stops, say), and what it does about
+            # it is not to be cut short; or by a timeout of its own that runs
+            # out right now, after which it goes on: look again later.
+            self._limit_handler()
+            return
+        websockets_logger.info(
+            "Cancelling a WebSocket handler that still runs %s seconds after "
+            "the end of its connection and of the task that read from it "
+            "(WEBSOCKET_HANDLER_GRACE)",
+            self.handler_grace,
+        )
+        handler.cancel()
 
     async def send(self, message: Data | Iterable[Data]) -> None:
         """
@@ -833,12 +911,9 @@ class WebsocketImplProtocol:
         # A handler still running learns of the end through recv() when it is
         # waiting for a message or has messages left to read (they come
         # first, then ConnectionClosed); otherwise it is cancelled, as a
-        # request handler is when its connection is lost.
-        if (
-            self.handler_task is not None
-            and not self.handler_task.done()
-            and not self.assembler.reaches_reader()
-        ):
+        # request handler is when its connection is lost. When it is another
+        # task that reads, _end_reached() sees to the handler.
+        if self.handler_task and not self._end_comes_through_recv():
             self.handler_task.cancel()
 
     async def __aiter__(self):
