@@ -3,6 +3,8 @@ blueprints, groups, static routes and fixed responses, collected at startup
 and applied by the server to every response, without middleware. The same
 tests run on the asyncio server and the native host (three modes)."""
 
+import asyncio
+
 from pathlib import Path
 
 import pytest
@@ -13,6 +15,8 @@ from oldman_server.exceptions import Unauthorized
 from oldman_server.native import native_cache, native_server
 from oldman_server.response import text
 from oldman_server.testing.reusable import ReusableClient
+
+from .conftest import get_port
 
 
 A = "https://a.example"
@@ -406,3 +410,51 @@ def test_cached_responses_get_each_origin_its_own(app: OldmanServer):
     # The native host keeps the response without CORS headers: the Vary it
     # appends does not stop it caching (the asyncio server has no cache).
     assert len(calls) == (1 if native_server(app.config) else 4)
+
+
+@pytest.mark.parametrize("by", ["setting", "route"])
+def test_a_second_application_has_its_own(app: OldmanServer, by):
+    """The primary application starts first, and compiles the methods that all
+    of the process use."""
+    second = OldmanServer("second", configure_logging=False)
+    if by == "setting":
+        second.config.CORS_ORIGINS = A
+    seen = {}
+
+    async def handler(request):
+        return text("ok")
+
+    app.add_route(handler, "/")
+    second.add_route(handler, "/", methods=["GET", "PUT"],
+                     cors=CORS(origins=A) if by == "route" else None)
+
+    async def ask(port, method):
+        while True:  # until it listens
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                break
+            except OSError:
+                await asyncio.sleep(0.02)
+        writer.write((f"{method} / HTTP/1.1\r\nhost: a\r\norigin: {A}\r\n"
+                      "access-control-request-method: PUT\r\nconnection: close\r\n\r\n").encode())
+        answer = (await reader.read()).decode().lower()
+        writer.close()
+        return "access-control-allow-origin: " + A in answer
+
+    async def client():
+        try:
+            async with asyncio.timeout(10):
+                for name, port in ports.items():
+                    seen[name] = [await ask(port, "GET"), await ask(port, "OPTIONS")]
+        finally:
+            app.stop(terminate=False)
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.client = asyncio.create_task(client())
+
+    ports = {"first": get_port(), "second": get_port()}
+    app.prepare(host="127.0.0.1", port=ports["first"], single_process=True)
+    second.prepare(host="127.0.0.1", port=ports["second"], single_process=True)
+    OldmanServer.serve_single(primary=app)
+    assert seen == {"first": [False, False], "second": [True, True]}

@@ -18,10 +18,11 @@ from .base import BaseScheme
 class OptionalCors(BaseScheme):
     """CORS code on the request path is compiled in only where it applies
     (oldman_server.cors): an ``if`` whose test starts with ``._cors_table``
-    stays while some application has CORS on, one that starts with
-    ``._cors_codes`` (and the ``_Answered`` handler) while this application
-    has routes with policies of their own. Otherwise they are removed, so an
-    application without CORS runs no CORS check per request."""
+    stays while the application has CORS on or is not the only one of the
+    process, one that starts with ``._cors_codes`` (and the ``_Answered``
+    handler) while this application has routes with policies of their own.
+    Otherwise they are removed, so an application without CORS runs no CORS
+    check per request."""
 
     ident = "CORS"
 
@@ -30,11 +31,11 @@ class OptionalCors(BaseScheme):
         table = app._cors_table
         self._route_policies = table is not None and table.route_policies
         # Methods compiled once per class (OldmanServer.handle_request,
-        # Http.http1_response_header) serve every application of the process.
-        self._enabled = any(
-            other._cors_table is not None
-            for other in app.__class__._app_registry.values()
-        ) or table is not None
+        # Http.http1_response_header) serve every application of the process,
+        # and the others have no table yet: they start after the primary one.
+        self._enabled = table is not None or any(
+            other is not app for other in app.__class__._app_registry.values()
+        )
 
     def visitors(self) -> list[NodeTransformer]:
         return [RemoveCors(self._enabled, self._route_policies)]
