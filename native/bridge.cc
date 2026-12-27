@@ -1311,15 +1311,17 @@ PyObject* plain_response(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     return response;
 }
 
-// json_response(value, encoded, status, content_type, headers): JSONResponse(
+// json_response(value, encoded, status, content_type, headers=None): JSONResponse(
 // value, status, headers, content_type), whose default encoder returned `encoded`.
+// (oldman-sanic calls it too, without headers.)
 PyObject* json_response(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs != 5 || !sanic.json_response || !PyBytes_CheckExact(args[1])) {
-        PyErr_SetString(PyExc_TypeError, "json_response(value, encoded, status, content_type, headers)");
+    if (nargs < 4 || nargs > 5 || !sanic.json_response || !PyBytes_CheckExact(args[1])) {
+        PyErr_SetString(PyExc_TypeError, "json_response(value, encoded, status, content_type, headers=None)");
         return nullptr;
     }
     auto kwargs = py::reinterpret_steal<py::object>(PyDict_New());
-    PyObject* response = kwargs ? new_response(sanic.json_response, args[2], args[3], args[4]) : nullptr;
+    PyObject* const headers = nargs == 5 ? args[4] : Py_None;
+    PyObject* response = kwargs ? new_response(sanic.json_response, args[2], args[3], headers) : nullptr;
     if (!response) return nullptr;
     fill(response, sanic.j.initialized, Py_True);
     fill(response, sanic.j.manually_set, Py_False);

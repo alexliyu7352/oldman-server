@@ -609,3 +609,15 @@ def test_sanic_finish_settles_only_for_the_engine_serving():
         _native.clear_application_state(engine)
     request, made_request, exchange, response = made(text("x"))
     assert request.sanic_finish(made_request, exchange, response, engine) == 1  # cleared
+
+
+def test_json_response_without_headers():
+    """The fifth argument can be left out: 0.1.5 had four, and oldman-sanic
+    calls it with those."""
+    made, given = (_native.json_response({"a": 1}, b"{}", 201, "application/json", *more) for more in ((), (None,)))
+    assert (made.status, made.body, made.content_type, made.raw_body) == (201, b"{}", "application/json", {"a": 1})
+    assert state(made) == state(given) and "x-a" not in made.headers
+    with pytest.raises(TypeError):
+        _native.json_response({}, b"{}", 200)
+    with pytest.raises(TypeError):
+        _native.json_response({}, b"{}", 200, "a/b", None, None)
