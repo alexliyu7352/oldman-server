@@ -929,7 +929,7 @@ PyObject* request_answer(PyObject* self, PyObject* result) {
     if (size == 5) {
         const long kind = PyLong_AsLong(PyTuple_GET_ITEM(result, 3));
         const long length = PyLong_AsLong(PyTuple_GET_ITEM(result, 4));
-        PyErr_Clear();  // only _with_cors makes these, with two ints
+        PyErr_Clear();  // both are ints, from _with_cors and _cached
         if (kind < 0 || kind > INT_MAX || (kind & 0xff) != probe::DecisionKind::complete || length != -1)
             Py_RETURN_FALSE;
         cors = static_cast<unsigned>(kind >> 8);
