@@ -414,7 +414,7 @@ class Request(Generic[sanic_type, ctx_type]):
         Returns:
             ctx_type: A new context object.
         """
-        return cast(ctx_type, SimpleNamespace())
+        return SimpleNamespace()  # type: ignore[return-value]
 
     @classmethod
     def get_current(cls) -> Request:
