@@ -12,7 +12,7 @@ from oldman_server.http.constants import Stage
 from oldman_server.response import HTTPResponse, empty, html, json, raw, redirect, text
 import uvloop
 
-from oldman_server.native import _native
+from oldman_server.native import _native, host
 from oldman_server.native.engine import ApplicationRequest, Engine
 from oldman_server.native.host import NativeApplication, _BufferedExchange, _sent_content_type
 from oldman_server.request import Request
@@ -556,6 +556,39 @@ def test_sanic_finish_settles_as_application_finished(case):
     assert engine.state() == expected.state()
     if case == "first":
         assert engine.scheduled == [engine._flush_application]
+
+
+@pytest.mark.parametrize("route, code", [
+    ("none", 0), ("default", 0), (3, 3), (0x7FFFFF, 0x7FFFFF),
+    ("unset", None), (True, None), ("1", None), (-1, None), (0x800000, None)])
+def test_sanic_finish_settles_with_the_policy_of_the_route(monkeypatch, route, code):
+    request, made_request, exchange, response = made(text("settled", headers={"x-a": "1"}))
+    if route != "none":
+        made_request.route = Route(FINISHED_FOR.router, "/finish", "finish", lambda request: None, ["GET"])
+        made_request.route.extra.response_middleware = []
+        if route != "unset":
+            made_request.route.extra.cors_code = 0 if route == "default" else route
+    engine = Settling("batched", request.request_id)
+    _native.set_application_state(
+        engine, engine._application_tasks, engine._application_inbound, engine._application_timeouts,
+        engine._application_lost, engine._application_terminal, engine._application_returns,
+        engine._decision_stats, engine._call_soon)
+    monkeypatch.setattr(host, "_cors_codes", True)
+    _native.set_cors_codes(True)
+    before = state(made_request, exchange, response)
+    try:
+        finished = request.sanic_finish(made_request, exchange, response, engine)
+        if code is None:  # for the Python path to say
+            assert finished == 0 and state(made_request, exchange, response) == before
+            return
+        assert finished == 2
+        expected = Settling("batched", request.request_id)
+        expected._application_finished(request.request_id, request.shard,
+                                       host._with_cors(made_request, exchange.result))
+        assert engine.state() == expected.state()
+    finally:
+        _native.set_cors_codes(False)
+        _native.clear_application_state(engine)
 
 
 def test_sanic_finish_settles_only_for_the_engine_serving():

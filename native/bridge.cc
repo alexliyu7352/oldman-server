@@ -2,6 +2,7 @@
 #include "runtime.hh"
 #include "multipart.hh"
 #include <chrono>
+#include <climits>
 #include <pybind11/pybind11.h>
 #include "routes.hh"
 #include <pybind11/stl.h>
@@ -871,7 +872,8 @@ bool answers_slot(const probe::BatchSlot* slot, PyObject* body) {
 
 // Answers a request whose connection waits for the batch, in its slot; false
 // when it does not, or the answer is not valid (it goes through the queue).
-bool answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers) {
+// cors: its CORS policy, as RequestDecision::cors.
+bool answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers, unsigned cors) {
     if (!answers_slot(slot, body)) return false;
     probe::RequestDecision decision{};
     try {
@@ -884,6 +886,7 @@ bool answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObj
         return false;
     }
     slot->code = decision.code;
+    slot->cors = cors;
     slot->body = std::move(decision.body);
     slot->headers = std::move(decision.headers);
     slot->lines = nullptr;
@@ -893,7 +896,8 @@ bool answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObj
 
 // The same for request_sanic_finish, which has checked the status and the
 // body, with the headers of a content type _sent_content_type keeps.
-bool answer_slot_prepared(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers) {
+bool answer_slot_prepared(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers,
+                          unsigned cors) {
     if (!answers_slot(slot, body)) return false;
     const long code = PyLong_AsLong(status);
     const std::string* lines = nullptr;
@@ -906,24 +910,38 @@ bool answer_slot_prepared(probe::BatchSlot* slot, PyObject* status, PyObject* bo
         return false;
     }
     slot->code = static_cast<int>(code);
+    slot->cors = cors;
     slot->lines = lines;
     slot->state = probe::BatchSlot::answered;
     return true;
 }
 
-// request.answer((status, body, headers)): answer_slot, for
-// Engine._application_finished.
+// request.answer((status, body, headers[, cors << 8, -1])): answer_slot, for
+// Engine._application_finished. False for another kind of decision, and for one
+// with a length of its own.
 PyObject* request_answer(PyObject* self, PyObject* result) {
-    if (!PyTuple_CheckExact(result) || PyTuple_GET_SIZE(result) != 3) Py_RETURN_FALSE;
+    const Py_ssize_t size = PyTuple_CheckExact(result) ? PyTuple_GET_SIZE(result) : 0;
+    unsigned cors = 0;
+    if (size == 5) {
+        const long kind = PyLong_AsLong(PyTuple_GET_ITEM(result, 3));
+        const long length = PyLong_AsLong(PyTuple_GET_ITEM(result, 4));
+        PyErr_Clear();  // the queue refuses what is not an int
+        if (kind < 0 || kind > INT_MAX || (kind & 0xff) != probe::DecisionKind::complete || length != -1)
+            Py_RETURN_FALSE;
+        cors = static_cast<unsigned>(kind >> 8);
+    } else if (size != 3) {
+        Py_RETURN_FALSE;
+    }
     return PyBool_FromLong(answer_slot(reinterpret_cast<RequestObject*>(self)->slot, PyTuple_GET_ITEM(result, 0),
-                                       PyTuple_GET_ITEM(result, 1), PyTuple_GET_ITEM(result, 2)));
+                                       PyTuple_GET_ITEM(result, 1), PyTuple_GET_ITEM(result, 2), cors));
 }
 
-// Engine._application_finished(id, shard, (status, body, headers), request)
-// for the Engine in `application`; -1 with an exception set on failure. kept:
-// the headers are a tuple _sent_content_type keeps.
+// Engine._application_finished(id, shard, (status, body, headers), request),
+// or its answer named policy `cors` by _with_cors, for the Engine in
+// `application`; -1 with an exception set on failure. kept: the headers are a
+// tuple _sent_content_type keeps.
 int settle(probe::BatchSlot* slot, PyObject* id, PyObject* shard, PyObject* status, PyObject* body,
-           PyObject* headers, bool kept) {
+           PyObject* headers, bool kept, unsigned cors) {
     auto discard_key = [&](PyObject* dict) {
         if (!PyDict_GET_SIZE(dict)) return 0;
         if (PyDict_GetItemWithError(dict, id)) return PyDict_DelItem(dict, id);
@@ -935,9 +953,10 @@ int settle(probe::BatchSlot* slot, PyObject* id, PyObject* shard, PyObject* stat
         return -1;
     const int answered = discard(application.terminal);  // already answered natively
     if (answered < 0) return -1;
-    if (!answered && !(kept && answer_slot_prepared(slot, status, body, headers))
-            && !answer_slot(slot, status, body, headers)) {
-        PyObject* item = PyTuple_Pack(5, id, shard, status, body, headers);
+    if (!answered && !(kept && answer_slot_prepared(slot, status, body, headers, cors))
+            && !answer_slot(slot, status, body, headers, cors)) {
+        PyObject* item = cors ? Py_BuildValue("OOOOOIi", id, shard, status, body, headers, cors << 8, -1)
+                              : PyTuple_Pack(5, id, shard, status, body, headers);
         if (!item) return -1;
         const int appended = PyList_Append(application.returns, item);
         Py_DECREF(item);
@@ -1101,6 +1120,25 @@ PyObject* encoded_headers(PyObject*, PyObject* const* args, Py_ssize_t count) {
     });
 }
 
+PyObject* extra_of(PyObject* route) {
+    return route && PyObject_TypeCheck(route, sanic.route) ? slot(route, sanic.extra) : nullptr;
+}
+
+// Whether answers name the CORS policy of their route: _cors_codes in host.py.
+bool cors_codes = false;
+
+// The policy that _with_cors names for a request; -1 when only it can say.
+int cors_code(PyObject* request) {
+    auto* route = slot(request, sanic.r.route);
+    if (route == Py_None) return 0;
+    static PyObject* const name = PyUnicode_InternFromString("cors_code");
+    auto* extra = extra_of(route);
+    auto code = py::reinterpret_steal<py::object>(extra ? PyObject_GetAttr(extra, name) : nullptr);
+    const long value = code && PyLong_CheckExact(code.ptr()) ? PyLong_AsLong(code.ptr()) : -1;
+    PyErr_Clear();
+    return value < 0 || value > INT_MAX >> 8 ? -1 : static_cast<int>(value);
+}
+
 // Whether response middleware may run for a request: (request.route and
 // request.route.extra.response_middleware) or app.response_middleware. Also when
 // it cannot be told here.
@@ -1115,7 +1153,7 @@ bool has_response_middleware(PyObject* request) {
     auto* route = slot(request, sanic.r.route);
     if (!route || !app || !PyObject_TypeCheck(app, sanic.app)) return true;
     if (route != Py_None) {
-        auto* extra = PyObject_TypeCheck(route, sanic.route) ? slot(route, sanic.extra) : nullptr;
+        auto* extra = extra_of(route);
         auto own = py::reinterpret_steal<py::object>(extra && name ? PyObject_GetAttr(extra, name) : nullptr);
         if (some(own.ptr())) return true;
     }
@@ -1181,6 +1219,9 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     if (overflow < 0 || (overflow == 0 && PyBytes_GET_SIZE(body.ptr()) > limit)) return Py_NewRef(declined);
     const long code = PyLong_AsLongAndOverflow(status.ptr(), &overflow);
     if (overflow || code < 200 || code == 204 || code == 304) return Py_NewRef(declined);
+    const bool settles = nargs > 3 && args[3] != Py_None && args[3] == application.engine;
+    const int cors = settles && cors_codes ? cors_code(q) : 0;
+    if (cors < 0) return Py_NewRef(declined);
     // (the response's headers, the sent pairs), as _sent_content_type(
     // response.content_type) gives them for a response without headers.
     py::object entry;
@@ -1229,13 +1270,13 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     replace(q, o.responded, Py_True);
     Py_SETREF(*reinterpret_cast<PyObject**>(reinterpret_cast<char*>(x) + e.result), result);
     replace(x, e.stage, sanic.stage_idle);
-    if (nargs < 4 || args[3] == Py_None || args[3] != application.engine) return Py_NewRef(sanic.one);
+    if (!settles) return Py_NewRef(sanic.one);
     const Request& r = request_of(self);
     auto id = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLongLong(r.id));
     auto shard = py::reinterpret_steal<py::object>(PyLong_FromUnsignedLong(r.shard));
     if (!id || !shard
             || settle(reinterpret_cast<RequestObject*>(self)->slot, id.ptr(), shard.ptr(), status.ptr(), body.ptr(),
-                      PyTuple_GET_ITEM(result, 2), kept) < 0)
+                      PyTuple_GET_ITEM(result, 2), kept, static_cast<unsigned>(cors)) < 0)
         return nullptr;
     if (nargs == 5 && args[4] != Py_None && PyContextVar_Reset(sanic.current, args[4]) < 0) return nullptr;
     return Py_NewRef(sanic.two);
@@ -1772,6 +1813,7 @@ PYBIND11_MODULE(_native, m) {
     m.def("set_sanic_types", &set_sanic_types);
     m.def("set_header_lookups", &set_header_lookups);
     m.def("set_response_headers", &set_response_headers);
+    m.def("set_cors_codes", [](bool on) { cors_codes = on; });
     if (PyModule_AddFunctions(m.ptr(), header_functions) < 0) throw py::error_already_set();
     m.def("set_application_state", &set_application_state);
     m.def("clear_application_state", &clear_application_state);

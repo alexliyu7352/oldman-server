@@ -15,11 +15,11 @@ from .base import BaseScheme
 
 
 class OptionalCors(BaseScheme):
-    """The native host's code for routes with CORS policies of their own
-    (oldman_server.cors), an ``if`` whose test starts with ``._cors_codes``
-    and the ``_Answered`` handler, is compiled in only while the application
-    has such routes. It is compiled for one application, and again when that
-    changes (NativeApplication.compile_cors).
+    """The native host's code for the preflights of routes with CORS policies of
+    their own (oldman_server.cors), an ``if`` whose test starts with
+    ``._cors_routes`` and the ``_Answered`` handler, is compiled in only while
+    the application has such routes. It is compiled for one application, and
+    again when that changes (NativeApplication.compile_cors).
 
     The checks of ``_cors_table`` stay: the methods they are in are compiled
     once, when the first application of the process starts, and a route with a
@@ -38,7 +38,7 @@ class RemoveCors(NodeTransformer):
         test = node.test
         if isinstance(test, BoolOp) and isinstance(test.op, And):
             test = test.values[0]
-        if isinstance(test, Attribute) and test.attr == "_cors_codes":
+        if isinstance(test, Attribute) and test.attr == "_cors_routes":
             # The else branch, or a pass keeping the enclosing block valid.
             return node.orelse or copy_location(Pass(), node)
         return node

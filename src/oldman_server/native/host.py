@@ -61,9 +61,17 @@ _form.native_multipart = _native.parse_multipart
 # The native host's current Engine; at most one serves at a time. Streamed
 # responses queue their pieces through it.
 _engine = None
-# Whether the served app has a route with a CORS policy of its own: its
-# answers then name their route's policy (see _with_cors).
+# Whether answers name the CORS policy of their route (see _with_cors): when the
+# served app has a route with a number of its own. The bridge has the same.
 _cors_codes = False
+
+
+def _set_cors_codes(app, on=False):
+    """on: they do so already. It stays while the app is served, even if no
+    route has a number any more: the answers under way may need it."""
+    global _cors_codes
+    _cors_codes = on or any(getattr(route.extra, "cors_code", 0) for route in app.router.routes)
+    _native.set_cors_codes(_cors_codes)
 
 
 class _Answered(Exception):
@@ -821,28 +829,24 @@ class NativeApplication:
         if self._standard_router and app.router.finalized:
             build_routes(app)
         self._cached_routes = cached_routes(app) or None  # None: the least to test for each request
+        # Nothing after the send changes the answer (an access log line or a
+        # cached route): sanic_finish may settle the request too.
+        self._settle_natively = not self._access_log and not self._cached_routes
+        _set_cors_codes(app)
         self.compile_cors()
 
     def compile_cors(self):
-        """What depends on whether a route has a CORS policy of its own; called
-        again when that changes while the application serves."""
+        """What depends on whether a route has a CORS policy of its own, which
+        decides on the preflights; called again when that changes while the
+        application serves."""
         app = self.app
         if self._flat:
             # Compiled for this app as TouchUp compiles handle_request: the
             # dispatch of each http.* event without a signal is removed, so an
             # app with none dispatches nothing.
             self._call_flat = BaseScheme.build(NativeApplication._call_flat, globals(), app).__get__(self)
-        # A route with a CORS policy of its own: answers name it (_with_cors).
-        global _cors_codes
         table = app._cors_table
-        self._cors_codes = _cors_codes = table is not None and table.route_policies
-        # Nothing after the send changes the answer (an access log line, a
-        # cached route or a route's CORS policy): sanic_finish may settle the
-        # request too.
-        self._settle_natively = (not self._access_log and not self._cached_routes
-                                 and not self._cors_codes)
-        # __call__ changes an answer only for these (one check per request).
-        self._adjusts = bool(self._cached_routes) or self._cors_codes
+        self._cors_routes = table is not None and table.route_policies
 
     @staticmethod
     def _flat_unsupported(app):
@@ -962,7 +966,7 @@ class NativeApplication:
         policy."""
         if self._cached_routes and request.method == "GET":
             result = self._cached(request, result)
-        if self._cors_codes:
+        if _cors_codes:
             result = _with_cors(request, result)
         return result
 
@@ -1002,7 +1006,7 @@ class NativeApplication:
             result = exchange.finish()
             if self._access_log:
                 _log_access(request, exchange, started)
-            if self._adjusts:
+            if self._cached_routes or _cors_codes:
                 result = self._adjusted(request, result)
             return result
         finally:
@@ -1064,8 +1068,8 @@ class NativeApplication:
                     # (OldmanServer.handle_request), when routes have policies
                     # of their own (the host answers the default policy's).
                     # Compiled in only then (TouchUp's OptionalCors), as the
-                    # _cors_codes block at its end and the _Answered handler.
-                    if (self._cors_codes and request.method == "OPTIONS"
+                    # _Answered handler.
+                    if (self._cors_routes and request.method == "OPTIONS"
                             and await app._cors_table.preflight(app, request)):
                         raise _Answered
                     router = app.router
@@ -1258,7 +1262,7 @@ class NativeApplication:
                     _log_access(request, exchange, started)
                 if self._cached_routes and request.method == "GET":
                     result = self._cached(request, result)
-                if self._cors_codes:
+                if _cors_codes:
                     result = _with_cors(request, result)
                 answer = result
                 return answer
@@ -1507,7 +1511,10 @@ async def open_engine(app, config, *, python_cpus=()):
         app.amend(): the routes may have other CORS policies now."""
         nonlocal sent, codes_sent
         engine, table = _engine, app._cors_table
-        if finalized is not app or table is None or engine.closed:
+        if finalized is not app or engine.closed:
+            return
+        _set_cors_codes(app, _cors_codes)
+        if table is None:
             return
         # The responses that the host keeps carry the codes of the table before:
         # they are dropped too if a route has another policy of the same table.
@@ -1516,7 +1523,7 @@ async def open_engine(app, config, *, python_cpus=()):
             return
         sent, codes_sent = now, codes_now
         engine.set_cors(now)
-        if adapter is not None and adapter._cors_codes != table.route_policies:
+        if adapter is not None and adapter._cors_routes != table.route_policies:
             adapter.compile_cors()
             if adapter._flat:
                 engine._application_handler = adapter.entry

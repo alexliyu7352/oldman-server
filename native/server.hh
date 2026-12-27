@@ -38,6 +38,7 @@ struct BatchSlot {
     // The answer: its body (smaller than a separate write is worth) keeps its
     // capacity from request to request; its headers are `lines` or `headers`.
     int code = 0;
+    unsigned cors = 0;  // its CORS policy, as RequestDecision::cors
     std::string body;
     const std::string* lines = nullptr;  // encoded, kept by the bridge
     std::vector<std::pair<std::string, std::string>> headers;

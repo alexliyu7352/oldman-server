@@ -301,6 +301,126 @@ def test_a_policy_added_while_the_server_starts(when, default, layout):
             assert header(result, "access-control-allow-origin") == expected, (path, origin, method)
 
 
+# Answers of every kind on one connection after another, and many connections at
+# once: a connection's place for its answer in a batch is used again and again.
+EVERY_ANSWER = """
+    import sys
+    from oldman_server import CORS
+    from oldman_server.native import engine
+    from oldman_server.response import empty, json as json_response, raw
+
+    layout, backend = sys.argv[1].split()
+    app.config.NATIVE_SAME_THREAD = layout == "same-thread"
+    app.config.NATIVE_REACTOR_BACKEND = backend
+    app.config.ACCESS_LOG = False
+    queued = []
+    flush = engine.Engine._flush_application
+    def counted(self):
+        queued.extend(item[2] for item in self._application_returns if len(item) == 5 or not item[5] & 0xff)
+        flush(self)
+    engine.Engine._flush_application = counted
+
+    # The default allows a, /own/ b with credentials, /none/ nobody, /any/ all.
+    policies = {"default": None, "own": CORS(origins="https://b.example", credentials=True),
+                "none": False, "any": CORS(origins="*")}
+
+    def answers(name, cors):
+        @app.get(f"/{name}/plain", name=f"{name}_plain", cors=cors)
+        async def plain(request):
+            return text(name)
+
+        @app.get(f"/{name}/headers", name=f"{name}_headers", cors=cors)
+        def headers(request):
+            return json_response([name], headers={"X-Own": name, "Vary": "Accept"})
+
+        @app.get(f"/{name}/large", name=f"{name}_large", cors=cors)
+        async def large(request):
+            return raw(name.encode() * 6000)
+
+        @app.get(f"/{name}/empty", name=f"{name}_empty", cors=cors)
+        async def nothing(request):
+            return empty()
+
+        @app.get(f"/{name}/later", name=f"{name}_later", cors=cors)
+        async def later(request):
+            await asyncio.sleep(0.001)
+            return text(name)
+
+        @app.get(f"/{name}/raises", name=f"{name}_raises", cors=cors)
+        async def raises(request):
+            raise ValueError(name)
+
+        @app.get(f"/{name}/streams", name=f"{name}_streams", cors=cors)
+        async def streams(request):
+            response = await request.respond(headers={"content-length": str(len(name))})
+            await response.send(name)
+            await response.eof()
+
+    for name, cors in policies.items():
+        answers(name, cors)
+    kinds = ["plain", "headers", "large", "empty", "later", "raises", "streams"]
+    paths = [f"/{name}/{kind}" for kind in kinds for name in policies] + ["/nowhere"]
+
+    def ask(sock, path, origin):
+        method = "HEAD" if path.startswith("HEAD ") else "GET"
+        raw = f"{method} {path.removeprefix('HEAD ')} HTTP/1.1\\r\\nHost: x\\r\\nOrigin: https://{origin}.example\\r\\n\\r\\n"
+        if method == "GET":
+            return [path, origin, exchange(sock, raw.encode())]
+        sock.sendall(raw.encode())
+        head = b""
+        while b"\\r\\n\\r\\n" not in head:
+            chunk = sock.recv(65536)
+            assert chunk, (path, head)
+            head += chunk
+        lines = head.decode().split("\\r\\n")
+        return [path, origin, [lines[0], [line.split(": ", 1) for line in lines[1:] if line], ""]]
+
+    @app.after_server_start
+    def drive(app):
+        results = []
+        def one_after_another(shift):
+            with connect() as sock:
+                for number in range(len(paths)):
+                    path = paths[(number * 5 + shift) % len(paths)]
+                    results.append(ask(sock, path, "ab"[(number + shift) % 2]))
+                    results.append(ask(sock, "HEAD " + path, "ab"[number % 2]))
+        def client():
+            for shift in range(4):
+                one_after_another(shift)
+            several = [threading.Thread(target=one_after_another, args=(shift,)) for shift in range(24)]
+            for thread in several: thread.start()
+            for thread in several: thread.join()
+            results.append(queued)
+            finish(results)
+        threading.Thread(target=client).start()
+"""
+
+
+@pytest.mark.parametrize("layout", ["shards epoll", "shards io_uring", "same-thread epoll"])
+def test_each_answer_has_the_policy_of_its_route(layout):
+    *results, queued = run(EVERY_ANSWER, layout)[0]
+    assert len(results) == 28 * 2 * 29
+    for path, origin, result in results:
+        name = path.removeprefix("HEAD ").split("/")[1]
+        varies = ["Origin"]
+        if name == "own":
+            allowed = ["https://b.example"] if origin == "b" else []
+        elif name == "any":
+            allowed, varies = ["*"], []
+        elif name == "none":
+            allowed = varies = []
+        else:
+            allowed = ["https://a.example"] if origin == "a" else []
+        if path.endswith("/headers"):
+            varies = ["Accept", *varies]
+        assert header(result, "access-control-allow-origin") == allowed, (path, origin)
+        assert header(result, "access-control-allow-credentials") == ["true"] * (name == "own" and origin == "b")
+        assert header(result, "vary") == varies, (path, origin)
+    if layout == "same-thread epoll":
+        # The rest was handed over with its batch.
+        assert len(queued) == sum(path.endswith(("/large", "/later")) for path, _, _ in results)
+
+
 def test_the_policies_that_stay_are_kept_once():
     """Whatever number of tables there have been."""
     from oldman_server.native import _native
@@ -357,11 +477,11 @@ def test_cors_checks_are_compiled_in_only_where_they_apply():
         routes.finalize()
         for app in (off, default_only):
             flat = compiled(NativeApplication._call_flat, app)
-            assert "_cors" not in flat and "_Answered" not in flat
+            assert "_cors_routes" not in flat and "_cors_table" not in flat and "_Answered" not in flat
             assert "_cors_table" in compiled(OldmanServer.handle_request, app)
             assert "_cors_table" in compiled(Http.http1_response_header, app)
         flat = compiled(NativeApplication._call_flat, routes)
-        assert flat.count("self._cors_codes") == 2 and "except _Answered" in flat
+        assert flat.count("self._cors_routes") == 1 and "except _Answered" in flat
     finally:
         for app in (off, default_only, routes):
             OldmanServer.unregister_app(app)

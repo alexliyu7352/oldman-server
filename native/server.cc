@@ -1569,10 +1569,10 @@ public:
                             counts.response_bytes += head_request ? 0 : slot.body.size();
                             if (slot.lines)
                                 http1::append_prepared(output, slot.code, slot.body, *slot.lines, head_request,
-                                                       close, date(), extra_lines(0, connection.origin));
+                                                       close, date(), extra_lines(slot.cors, connection.origin));
                             else
                                 http1::append_response(output, slot.code, slot.body, slot.headers, head_request,
-                                                       close, date(), extra_lines(0, connection.origin));
+                                                       close, date(), extra_lines(slot.cors, connection.origin));
                             // An idle connection keeps no more than a small response's memory.
                             slot.headers = {};
                             if (slot.body.capacity() > 4096) std::string().swap(slot.body);
