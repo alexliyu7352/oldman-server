@@ -898,7 +898,6 @@ class StartupMixin(metaclass=AppMeta):
         """
         cls._set_startup_method()
         os.environ["OLDMAN_SERVER_STARTUP_LOGGED"] = "true"
-        apps = list(cls._app_registry.values())
         if factory:
             primary = factory()
         else:
@@ -906,19 +905,18 @@ class StartupMixin(metaclass=AppMeta):
                 if app_loader:
                     primary = app_loader.load()
                 if not primary:
-                    try:
-                        primary = apps[0]
-                    except IndexError:
-                        raise RuntimeError(
-                            "Did not find any applications."
-                        ) from None
+                    primary = next(iter(cls._app_registry.values()), None)
+                    if primary is None:
+                        raise RuntimeError("Did not find any applications.")
 
             # This exists primarily for unit testing
             if not primary.state.server_info:  # no cov
-                for app in apps:
+                for app in cls._app_registry.values():
                     app.state.server_info.clear()
                 return
 
+        # Those that the factory or the loader has just made as well.
+        apps = list(cls._app_registry.values())
         try:
             primary_server_info = primary.state.server_info[0]
         except IndexError:
