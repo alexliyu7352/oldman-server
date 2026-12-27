@@ -173,12 +173,12 @@ def _encode_header(name, value):
 
 
 def _cached_header(name, value):
-    encoded = _ENCODED_HEADERS.get((name, value))
-    if encoded is None:
-        encoded = _encode_header(name, value)
-        if len(_ENCODED_HEADERS) >= 1024:
-            _ENCODED_HEADERS.clear()
-        _ENCODED_HEADERS[name, value] = encoded
+    """For a header that is not in _ENCODED_HEADERS, where the native code looks
+    first."""
+    encoded = _encode_header(name, value)
+    if len(_ENCODED_HEADERS) >= 1024:
+        _ENCODED_HEADERS.clear()
+    _ENCODED_HEADERS[name, value] = encoded
     return encoded
 
 
