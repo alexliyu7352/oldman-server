@@ -2,6 +2,8 @@ English | [简体中文](../zh/README.md)
 
 # oldman-server documentation
 
+How to write an application (routing, requests and responses, middleware, WebSocket, testing) is described in the [user guide](https://oldman.go5.si/docs/oldman-server). These pages are the reference that belongs to each version.
+
 | Page | Contents |
 |---|---|
 | [Installation](installation.md) | Native wheels and the compatibility build, choosing the server, building from source |

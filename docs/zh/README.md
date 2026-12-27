@@ -2,6 +2,8 @@
 
 # oldman-server 文档
 
+编写应用的方法（路由、请求与响应、中间件、WebSocket、测试）见[使用指南](https://oldman.go5.si/zh-Hans/docs/oldman-server)。这里是与各版本对应的参考文档。
+
 | 页面 | 内容 |
 |---|---|
 | [安装](installation.md) | 原生 wheel 与兼容版、选择服务器、从源码构建 |

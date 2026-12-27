@@ -4,9 +4,19 @@ English | [简体中文](https://github.com/alexliyu7352/oldman-server/blob/main
 
 **The fastest Python web framework measured, with more than a million requests per second on one server. A C++ core with epoll and io_uring, and a smooth migration path from Sanic.**
 
+| | |
+|---|---|
+| Build | [![CI](https://github.com/alexliyu7352/oldman-server/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alexliyu7352/oldman-server/actions/workflows/ci.yml) |
+| Docs | [![User guide](https://img.shields.io/badge/user%20guide-oldman--server-blue)](https://oldman.go5.si/docs/oldman-server) [![Differences](https://img.shields.io/badge/differences-from%20Sanic-blue)](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/differences.md) [![Benchmarks](https://img.shields.io/badge/benchmarks-14%20frameworks-blue)](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/benchmarks.md) |
+| Package | [![PyPI](https://img.shields.io/pypi/v/oldman-server.svg)](https://pypi.org/project/oldman-server/) [![Python versions](https://img.shields.io/pypi/pyversions/oldman-server.svg)](https://pypi.org/project/oldman-server/) [![Wheel](https://img.shields.io/pypi/wheel/oldman-server.svg)](https://pypi.org/project/oldman-server/) [![License](https://img.shields.io/pypi/l/oldman-server.svg)](https://github.com/alexliyu7352/oldman-server/blob/main/LICENSE) |
+| Support | [![Issues](https://img.shields.io/github/issues/alexliyu7352/oldman-server.svg)](https://github.com/alexliyu7352/oldman-server/issues) |
+| Stats | [![Monthly downloads](https://img.shields.io/pypi/dm/oldman-server.svg)](https://pepy.tech/project/oldman-server) [![Weekly downloads](https://img.shields.io/pypi/dw/oldman-server.svg)](https://pepy.tech/project/oldman-server) |
+
 oldman-server is a high-performance asynchronous web framework for Python. Its HTTP server and its route lookup are written in C++, with Asio for the network. Middleware and handlers use standard Python `async`/`await`. On the same 2 CPUs it serves 7.5 times the requests of FastAPI and 2.9 times those of stock Sanic.
 
 It is the server and the core of the [oldman](https://github.com/alexliyu7352/oldman) framework, and also works on its own.
+
+[Source code](https://github.com/alexliyu7352/oldman-server) | [Documentation](https://oldman.go5.si/docs/oldman-server) | [Issues](https://github.com/alexliyu7352/oldman-server/issues) | [Releases](https://github.com/alexliyu7352/oldman-server/releases)
 
 ## Features
 
@@ -179,6 +189,26 @@ Example configurations for systemd and nginx are in [Deployment](https://github.
 
 ## Documentation
 
+The [user guide](https://oldman.go5.si/docs/oldman-server) is part of the oldman documentation site, in English, Simplified Chinese and Traditional Chinese:
+
+| Page | Contents |
+|---|---|
+| [Getting started](https://oldman.go5.si/docs/oldman-server/getting-started) | Installation, a first application, several workers, loading an application by name |
+| [Application and settings](https://oldman.go5.si/docs/oldman-server/application) | The application object, `app.ctx`, where settings come from |
+| [Routing](https://oldman.go5.si/docs/oldman-server/routing) | Routes, path parameters, static files, `url_for`, versions and hosts |
+| [Requests](https://oldman.go5.si/docs/oldman-server/request) | Query arguments, bodies, forms and files, JSON, headers, cookies, client addresses |
+| [Responses](https://oldman.go5.si/docs/oldman-server/response) | JSON, files, streaming responses, `abort()`, cookies |
+| [Middleware and listeners](https://oldman.go5.si/docs/oldman-server/middleware-and-listeners) | Middleware, listeners, signals |
+| [Blueprints and views](https://oldman.go5.si/docs/oldman-server/blueprints-and-views) | Blueprints, groups of blueprints, class-based views, decorators |
+| [Exceptions and logging](https://oldman.go5.si/docs/oldman-server/errors-and-logging) | Exceptions, error handlers, the format of error pages, logging |
+| [WebSocket](https://oldman.go5.si/docs/oldman-server/websockets) | WebSocket routes and the connection object |
+| [CORS](https://oldman.go5.si/docs/oldman-server/cors) | The policy of the application, of a blueprint and of a route |
+| [Native host](https://oldman.go5.si/docs/oldman-server/native-host) | The C++ server: its threads, several workers, fixed responses, the cache, io_uring |
+| [Deployment](https://oldman.go5.si/docs/oldman-server/deployment) | nginx, trusted proxies, unix sockets, systemd |
+| [Testing](https://oldman.go5.si/docs/oldman-server/testing) | The test client |
+
+This repository has the reference that belongs to each version:
+
 - [Installation](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/installation.md)
 - [Configuration](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/configuration.md)
 - [Background tasks](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/background-tasks.md)
@@ -188,7 +218,9 @@ Example configurations for systemd and nginx are in [Deployment](https://github.
 - [Benchmarks](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/benchmarks.md)
 - [Development](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/development.md)
 
-The usage guide for routing, middleware, WebSocket and testing will be published on the [oldman documentation site](https://alexliyu7352.github.io/oldman/) with oldman's next release.
+## Questions and contribution
+
+Questions, problem reports and pull requests are welcome in the [issues](https://github.com/alexliyu7352/oldman-server/issues). For a problem, a short program that shows it helps most, with the version of oldman-server, of Python and of the system. How to build the project and run its tests is described in [Development](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/development.md).
 
 ## License
 

@@ -38,7 +38,9 @@ dependencies = [
 ]
 
 [project.urls]
+Documentation = "https://oldman.go5.si/docs/oldman-server"
 Repository = "https://github.com/alexliyu7352/oldman-server"
+Issues = "https://github.com/alexliyu7352/oldman-server/issues"
 
 [build-system]
 requires = ["hatchling==1.31.0"]

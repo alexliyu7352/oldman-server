@@ -4,9 +4,19 @@
 
 **实测最快的 Python Web 框架，单台服务器每秒超过一百万个请求。C++ 内核，支持 epoll 和 io_uring，Sanic 项目可以平滑迁移。**
 
+| | |
+|---|---|
+| 构建 | [![CI](https://github.com/alexliyu7352/oldman-server/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/alexliyu7352/oldman-server/actions/workflows/ci.yml) |
+| 文档 | [![User guide](https://img.shields.io/badge/user%20guide-oldman--server-blue)](https://oldman.go5.si/zh-Hans/docs/oldman-server) [![Differences](https://img.shields.io/badge/differences-from%20Sanic-blue)](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/differences.md) [![Benchmarks](https://img.shields.io/badge/benchmarks-14%20frameworks-blue)](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md) |
+| 安装包 | [![PyPI](https://img.shields.io/pypi/v/oldman-server.svg)](https://pypi.org/project/oldman-server/) [![Python versions](https://img.shields.io/pypi/pyversions/oldman-server.svg)](https://pypi.org/project/oldman-server/) [![Wheel](https://img.shields.io/pypi/wheel/oldman-server.svg)](https://pypi.org/project/oldman-server/) [![License](https://img.shields.io/pypi/l/oldman-server.svg)](https://github.com/alexliyu7352/oldman-server/blob/main/LICENSE) |
+| 支持 | [![Issues](https://img.shields.io/github/issues/alexliyu7352/oldman-server.svg)](https://github.com/alexliyu7352/oldman-server/issues) |
+| 统计 | [![Monthly downloads](https://img.shields.io/pypi/dm/oldman-server.svg)](https://pepy.tech/project/oldman-server) [![Weekly downloads](https://img.shields.io/pypi/dw/oldman-server.svg)](https://pepy.tech/project/oldman-server) |
+
 oldman-server 是一个高性能的 Python 异步 Web 框架。它的 HTTP 服务器和路由查找用 C++ 编写，网络部分基于 Asio。中间件和 handler 使用标准的 Python `async`/`await`。同样使用 2 个 CPU 时，吞吐量是 FastAPI 的 7.5 倍、原版 Sanic 的 2.9 倍。
 
 本项目是 [oldman](https://github.com/alexliyu7352/oldman) 框架的服务器和核心，可以单独使用。
+
+[源代码](https://github.com/alexliyu7352/oldman-server) | [文档](https://oldman.go5.si/zh-Hans/docs/oldman-server) | [问题反馈](https://github.com/alexliyu7352/oldman-server/issues) | [版本发布](https://github.com/alexliyu7352/oldman-server/releases)
 
 ## 特性
 
@@ -179,6 +189,26 @@ systemd 和 nginx 的配置示例见[部署](https://github.com/alexliyu7352/old
 
 ## 文档
 
+[使用指南](https://oldman.go5.si/zh-Hans/docs/oldman-server)在 oldman 文档站，有简体中文、繁体中文和英文：
+
+| 页面 | 内容 |
+|---|---|
+| [入门](https://oldman.go5.si/zh-Hans/docs/oldman-server/getting-started) | 安装、第一个应用、多个 worker、按名称加载应用 |
+| [应用与配置](https://oldman.go5.si/zh-Hans/docs/oldman-server/application) | 应用对象、`app.ctx`、配置的来源 |
+| [路由](https://oldman.go5.si/zh-Hans/docs/oldman-server/routing) | 路由、路径参数、静态文件、`url_for`、版本与主机 |
+| [请求](https://oldman.go5.si/zh-Hans/docs/oldman-server/request) | 查询参数、请求体、表单与文件、JSON、请求头、Cookie、客户端地址 |
+| [响应](https://oldman.go5.si/zh-Hans/docs/oldman-server/response) | JSON、文件、流式响应、`abort()`、Cookie |
+| [中间件与监听器](https://oldman.go5.si/zh-Hans/docs/oldman-server/middleware-and-listeners) | 中间件、监听器、信号 |
+| [蓝图与类视图](https://oldman.go5.si/zh-Hans/docs/oldman-server/blueprints-and-views) | 蓝图、蓝图组、类视图、装饰器 |
+| [异常与日志](https://oldman.go5.si/zh-Hans/docs/oldman-server/errors-and-logging) | 异常、错误处理器、错误页面的格式、日志 |
+| [WebSocket](https://oldman.go5.si/zh-Hans/docs/oldman-server/websockets) | WebSocket 路由与连接对象 |
+| [跨域（CORS）](https://oldman.go5.si/zh-Hans/docs/oldman-server/cors) | 应用、蓝图和单个路由的策略 |
+| [原生主机](https://oldman.go5.si/zh-Hans/docs/oldman-server/native-host) | C++ 服务器：线程、多个 worker、固定响应、缓存、io_uring |
+| [部署](https://oldman.go5.si/zh-Hans/docs/oldman-server/deployment) | nginx、可信代理、unix socket、systemd |
+| [测试](https://oldman.go5.si/zh-Hans/docs/oldman-server/testing) | 测试客户端 |
+
+本仓库中是与各版本对应的参考文档：
+
 - [安装](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/installation.md)
 - [配置](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/configuration.md)
 - [后台任务](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/background-tasks.md)
@@ -188,7 +218,9 @@ systemd 和 nginx 的配置示例见[部署](https://github.com/alexliyu7352/old
 - [性能对照](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/benchmarks.md)
 - [开发](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/development.md)
 
-路由、中间件、WebSocket 和测试的使用指南将随 oldman 的下一个版本发布在 [oldman 文档站](https://alexliyu7352.github.io/oldman/)。
+## 提问与贡献
+
+欢迎在 [issues](https://github.com/alexliyu7352/oldman-server/issues) 提问、反馈问题，也欢迎提交 pull request。反馈问题时，附上一小段能重现问题的程序最有帮助，并写明 oldman-server、Python 和系统的版本。构建项目和运行测试的方法见[开发](https://github.com/alexliyu7352/oldman-server/blob/main/docs/zh/development.md)。
 
 ## 许可证
 
