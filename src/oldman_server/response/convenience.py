@@ -33,7 +33,7 @@ from .types import BaseHTTPResponse, FileResponse, HTTPResponse, JSONResponse, R
 
 
 # Set by the native host: the constructors of a plain response and of a JSON
-# response without headers, natively.
+# response, natively.
 native_plain = native_json = None
 
 
@@ -75,9 +75,9 @@ def json(
     """  # noqa: E501
     if kwargs:
         return JSONResponse(body, status, headers, content_type, dumps, **kwargs)
-    if native_json and not headers and not dumps and BaseHTTPResponse._dumps is json_dumps:
+    if native_json and not dumps and BaseHTTPResponse._dumps is json_dumps:
         # json_dumps without its Python frame, as JSONResponse calls it.
-        return native_json(body, orjson_dumps(body, json_default, OPT_NON_STR_KEYS), status, content_type)
+        return native_json(body, orjson_dumps(body, json_default, OPT_NON_STR_KEYS), status, content_type, headers)
     return JSONResponse(body, status, headers, content_type, dumps)
 
 
@@ -101,8 +101,8 @@ def text(
     Raises:
         TypeError: If the body is not a string.
     """  # noqa: E501
-    if native_plain and not headers and type(body) is str:
-        return native_plain(body, status, content_type)
+    if native_plain and type(body) is str:
+        return native_plain(body, status, content_type, headers)
     if not isinstance(body, str):
         raise TypeError(
             f"Bad body type. Expected str, got {type(body).__name__})"
@@ -129,8 +129,8 @@ def raw(
         HTTPResponse: A response object without encoding the body.
     """  # noqa: E501
     kind = type(body)
-    if native_plain and not headers and (kind is bytes or kind is str):
-        return native_plain(body, status, content_type)
+    if native_plain and (kind is bytes or kind is str):
+        return native_plain(body, status, content_type, headers)
     return HTTPResponse(body, status, headers, content_type)
 
 
@@ -158,8 +158,8 @@ def html(
             body = body._repr_html_()
 
     kind = type(body)
-    if native_plain and not headers and (kind is str or kind is bytes):
-        return native_plain(body, status, "text/html; charset=utf-8")
+    if native_plain and (kind is str or kind is bytes):
+        return native_plain(body, status, "text/html; charset=utf-8", headers)
     return HTTPResponse(
         body,
         status=status,

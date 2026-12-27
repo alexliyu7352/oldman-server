@@ -30,6 +30,10 @@ else:
 
 HEADER_TRANSLATION_TABLE = str.maketrans("", "", "\r\n\x00")
 
+# What a response keeps of the headers it is given until they are read; the
+# native host sets a function that builds no Header for a plain dict.
+keep_headers: Callable[[Mapping[str, str]], Header | tuple] = Header
+
 
 class BaseHTTPResponse:
     """The base class for all HTTP Responses"""
@@ -87,7 +91,8 @@ class BaseHTTPResponse:
 
     @headers.setter
     def headers(self, value: Header) -> None:
-        self._headers = value
+        # A tuple is what a response keeps of headers that nobody has read.
+        self._headers = Header(value) if type(value) is tuple else value
 
     @property
     def cookies(self) -> CookieJar:
@@ -273,7 +278,7 @@ class HTTPResponse(BaseHTTPResponse):
         else:
             self.body = self._encode_body(body)
         self.status = status
-        self._headers = Header(headers) if headers else None
+        self._headers = keep_headers(headers) if headers else None
         self._cookies = None
 
     async def eof(self):
@@ -407,7 +412,7 @@ class JSONResponse(HTTPResponse):
         else:
             self.body = self._encode_body(dumped)
         self.status = status
-        self._headers = Header(headers) if headers else None
+        self._headers = keep_headers(headers) if headers else None
         self._cookies = None
 
         self._initialized = True

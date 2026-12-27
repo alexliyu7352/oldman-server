@@ -964,6 +964,143 @@ int settle(probe::BatchSlot* slot, PyObject* id, PyObject* shard, PyObject* stat
     return count(application.stats, application.finished);
 }
 
+// The headers of an HTTPResponse or a JSONResponse: set_response_headers() takes
+// what it needs from Python.
+struct ResponseHeaders {
+    PyTypeObject* header = nullptr;  // Header
+    PyObject* known = nullptr;  // _ENCODED_HEADERS: (name, value) -> _encode_header()
+    PyObject *cached = nullptr, *encode = nullptr;  // _cached_header, _encode_header
+    PyObject* encode_headers = nullptr;  // _BufferedExchange._encode_headers
+} response_headers;
+
+void set_response_headers(py::handle header, py::handle known, py::handle cached, py::handle encode,
+                          py::handle encode_headers) {
+    if (!PyType_Check(header.ptr()) || !PyDict_CheckExact(known.ptr()) || !PyCallable_Check(cached.ptr())
+            || !PyCallable_Check(encode.ptr()) || !PyCallable_Check(encode_headers.ptr()))
+        throw py::type_error("set_response_headers(Header, dict, _cached_header, _encode_header, "
+                             "_BufferedExchange._encode_headers)");
+    response_headers = {reinterpret_cast<PyTypeObject*>(Py_NewRef(header.ptr())), Py_NewRef(known.ptr()),
+                        Py_NewRef(cached.ptr()), Py_NewRef(encode.ptr()), Py_NewRef(encode_headers.ptr())};
+}
+
+// keep_headers(headers): what a response keeps of the headers it is given until
+// they are read: a flat tuple for a dict of str, and otherwise a Header.
+PyObject* keep_headers(PyObject*, PyObject* headers) {
+    if (PyDict_CheckExact(headers)) {
+        PyObject* kept = PyTuple_New(2 * PyDict_GET_SIZE(headers));
+        if (!kept) return nullptr;
+        Py_ssize_t at = 0, i = 0;
+        for (PyObject *name, *value; PyDict_Next(headers, &at, &name, &value);) {
+            if (!PyUnicode_CheckExact(name) || !PyUnicode_CheckExact(value)) break;
+            PyTuple_SET_ITEM(kept, i++, Py_NewRef(name));
+            PyTuple_SET_ITEM(kept, i++, Py_NewRef(value));
+        }
+        if (i == PyTuple_GET_SIZE(kept)) return kept;
+        Py_DECREF(kept);
+    }
+    return PyObject_CallOneArg(reinterpret_cast<PyObject*>(response_headers.header), headers);
+}
+
+struct EncodedHeaders {
+    py::object pairs;  // a tuple of (name, value), both bytes, without Content-Length
+    py::list lengths;  // its values
+};
+
+// BaseHTTPResponse.processed_headers for `response`, encoded. With has_body (as
+// its status has one) its content type is among its headers from then on.
+EncodedHeaders encode_headers(PyObject* response, bool has_body) {
+    static PyObject* const content_type_name = PyUnicode_InternFromString("content-type");
+    static PyObject* const setdefault = PyUnicode_InternFromString("setdefault");
+    static PyObject* const items = PyUnicode_InternFromString("items");
+    auto owned = [](PyObject* made) {
+        if (!made) throw py::error_already_set();
+        return py::reinterpret_steal<py::object>(made);
+    };
+    auto attribute = [&](Py_ssize_t offset, const char* name) {
+        PyObject* value = slot(response, offset);
+        return value ? py::reinterpret_borrow<py::object>(value) : py::object(py::handle(response).attr(name));
+    };
+    auto headers = attribute(sanic.h.headers, "_headers");
+    const auto content_type = attribute(sanic.h.content_type, "content_type");
+    has_body = has_body && !content_type.is_none();
+    const bool flat = headers.is_none() || PyTuple_CheckExact(headers.ptr());
+    py::object pairs;  // an iterator over the (name, value) of a Header
+    if (flat) {
+        const Py_ssize_t size = headers.is_none() ? 0 : PyTuple_GET_SIZE(headers.ptr());
+        bool add = has_body;
+        for (Py_ssize_t i = 0; add && i < size; i += 2)
+            add = !probe::http1::iequals(ApplicationRequest::sought(PyTuple_GET_ITEM(headers.ptr(), i)),
+                                         "content-type");
+        if (add || headers.is_none()) {
+            py::tuple more(size + (add ? 2 : 0));
+            for (Py_ssize_t i = 0; i < size; ++i) more[i] = py::handle(PyTuple_GET_ITEM(headers.ptr(), i));
+            if (add) more[size] = py::handle(content_type_name), more[size + 1] = content_type;
+            headers = std::move(more);
+            replace(response, sanic.h.headers, headers.ptr());
+        }
+    } else {
+        if (has_body)
+            owned(PyObject_CallMethodObjArgs(headers.ptr(), setdefault, content_type_name, content_type.ptr(), nullptr));
+        pairs = owned(PyObject_GetIter(owned(PyObject_CallMethodNoArgs(headers.ptr(), items)).ptr()));
+    }
+    const Py_ssize_t count = flat ? PyTuple_GET_SIZE(headers.ptr()) / 2 : PyObject_Size(headers.ptr());
+    if (count < 0) throw py::error_already_set();
+    EncodedHeaders out{owned(PyTuple_New(count)), py::list()};
+    Py_ssize_t used = 0, bytes = 0;
+    for (Py_ssize_t i = 0; !flat || i < count; ++i) {
+        // (name, value), the key of _ENCODED_HEADERS.
+        py::object key;
+        if (flat) {
+            key = owned(PyTuple_Pack(2, PyTuple_GET_ITEM(headers.ptr(), 2 * i),
+                                     PyTuple_GET_ITEM(headers.ptr(), 2 * i + 1)));
+        } else {
+            key = py::reinterpret_steal<py::object>(PyIter_Next(pairs.ptr()));
+            if (!key && PyErr_Occurred()) throw py::error_already_set();
+            if (!key) break;
+            key = owned(PySequence_Tuple(key.ptr()));
+            if (PyTuple_GET_SIZE(key.ptr()) != 2 || i == count)
+                throw py::value_error("headers must be pairs that stay as they are");
+        }
+        PyObject* const* pair = &PyTuple_GET_ITEM(key.ptr(), 0);
+        const bool text = PyUnicode_CheckExact(pair[1]);
+        py::object encoded;  // ((name, value), lower-case name)
+        if (text) encoded = py::reinterpret_borrow<py::object>(PyDict_GetItemWithError(response_headers.known, key.ptr()));
+        if (!encoded && !PyErr_Occurred())
+            encoded = py::reinterpret_steal<py::object>(
+                PyObject_Vectorcall(text ? response_headers.cached : response_headers.encode, pair, 2, nullptr));
+        if (!encoded) throw py::error_already_set();
+        PyObject* sent = PyTuple_GET_ITEM(encoded.ptr(), 0);
+        PyObject* lower = PyTuple_GET_ITEM(encoded.ptr(), 1);
+        PyObject* value = PyTuple_GET_ITEM(sent, 1);
+        if (std::string_view(PyBytes_AS_STRING(lower), PyBytes_GET_SIZE(lower)) == "content-length") {
+            out.lengths.append(py::handle(value));
+            continue;
+        }
+        bytes += PyBytes_GET_SIZE(lower) + PyBytes_GET_SIZE(value) + 4;
+        if (used == 128 || bytes > 8192) throw py::value_error("response headers exceed the native limit");
+        PyTuple_SET_ITEM(out.pairs.ptr(), used++, Py_NewRef(sent));
+    }
+    if (used < count) {
+        PyObject* pairs = out.pairs.release().ptr();
+        if (_PyTuple_Resize(&pairs, used) < 0) throw py::error_already_set();
+        out.pairs = py::reinterpret_steal<py::object>(pairs);
+    }
+    return out;
+}
+
+// encode_headers(response, has_body): the above, for _BufferedExchange.
+PyObject* encoded_headers(PyObject*, PyObject* const* args, Py_ssize_t count) {
+    if (count != 2 || !response_headers.header
+            || (Py_TYPE(args[0]) != sanic.http_response && Py_TYPE(args[0]) != sanic.json_response)) {
+        PyErr_SetString(PyExc_TypeError, "encode_headers(HTTPResponse or JSONResponse, has_body)");
+        return nullptr;
+    }
+    return guarded([&] {
+        auto encoded = encode_headers(args[0], args[1] == Py_True);
+        return py::object(py::make_tuple(std::move(encoded.pairs), std::move(encoded.lengths)));
+    });
+}
+
 // Whether response middleware may run for a request: (request.route and
 // request.route.extra.response_middleware) or app.response_middleware. Also when
 // it cannot be told here.
@@ -987,13 +1124,14 @@ bool has_response_middleware(PyObject* request) {
 
 // request.sanic_finish(request, exchange, response, engine=None): the flat path's
 // Request.respond(response) followed by send(end_stream=True), for the case
-// _BufferedExchange.complete takes at once (a plain response, its headers
-// never read, a bytes body within max_body, a status with a body): the
-// state both leave, and 1; with the Engine set_application_state named, the
-// request also settled there (its answer queued) and Request._current reset
-// with `token`, and 2. 0, with nothing changed, for anything else, and when
-// response middleware is to run (the Python path then runs, and raises where it
-// raises).
+// _BufferedExchange.complete takes at once (a plain response, its headers as
+// they were given or a Header, a bytes body within max_body, a status with a
+// body): the state both leave, and 1; with the Engine set_application_state
+// named, the request also settled there (its answer queued) and Request._current
+// reset with `token`, and 2. 0 for anything else, and when response middleware is
+// to run (the Python path then runs, and raises where it raises): nothing has
+// changed, except that the content type can be among the response's headers
+// already, where the Python path puts it too.
 PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
     if (nargs < 3 || nargs > 5) {
         PyErr_SetString(PyExc_TypeError, "sanic_finish(request, exchange, response, engine=None, token=None)");
@@ -1025,9 +1163,11 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     auto status = py::reinterpret_borrow<py::object>(values[1]);
     auto content_type = py::reinterpret_borrow<py::object>(values[2]);
     auto headers = py::reinterpret_borrow<py::object>(values[3]);
-    if (!headers.is_none() || !PyBytes_CheckExact(body.ptr()) || !PyLong_CheckExact(status.ptr())
-            || content_type.is_none())
+    const bool given = !headers.is_none();
+    if (given ? !PyTuple_CheckExact(headers.ptr()) && Py_TYPE(headers.ptr()) != response_headers.header
+              : content_type.is_none())
         return Py_NewRef(declined);
+    if (!PyBytes_CheckExact(body.ptr()) || !PyLong_CheckExact(status.ptr())) return Py_NewRef(declined);
     PyObject* max_body = slot(x, e.max_body);
     if (!PyLong_CheckExact(max_body)) return Py_NewRef(declined);
     int overflow = 0;
@@ -1035,10 +1175,30 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     if (overflow < 0 || (overflow == 0 && PyBytes_GET_SIZE(body.ptr()) > limit)) return Py_NewRef(declined);
     const long code = PyLong_AsLongAndOverflow(status.ptr(), &overflow);
     if (overflow || code < 200 || code == 204 || code == 304) return Py_NewRef(declined);
-    // _sent_content_type(response.content_type): (the response's headers, the sent pair).
+    // (the response's headers, the sent pairs), as _sent_content_type(
+    // response.content_type) gives them for a response without headers.
     py::object entry;
     bool kept = false;
-    if (PyUnicode_CheckExact(content_type.ptr())) {
+    if (given) {
+        // Another encoder may have taken the place of the one in host.py.
+        static PyObject* const name = PyUnicode_InternFromString("_encode_headers");
+        auto encoder = py::reinterpret_steal<py::object>(
+            PyObject_GetAttr(reinterpret_cast<PyObject*>(sanic.exchange), name));
+        if (encoder.ptr() != response_headers.encode_headers) {
+            PyErr_Clear();
+            return Py_NewRef(declined);
+        }
+        try {
+            auto encoded = encode_headers(response, true);
+            // The length that the response to a HEAD request was given is sent.
+            if (PyList_GET_SIZE(encoded.lengths.ptr()) && request_of(self).method == "HEAD")
+                return Py_NewRef(declined);
+            entry = py::make_tuple(py::handle(slot(response, sanic.h.headers)), std::move(encoded.pairs));
+        } catch (...) {  // raised again by the Python path
+            PyErr_Clear();
+            return Py_NewRef(declined);
+        }
+    } else if (PyUnicode_CheckExact(content_type.ptr())) {
         PyObject* cached = PyDict_GetItemWithError(sanic.sent_types, content_type.ptr());
         if (!cached && PyErr_Occurred()) return nullptr;
         if (cached) entry = py::reinterpret_borrow<py::object>(cached), kept = true;
@@ -1075,41 +1235,44 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     return Py_NewRef(sanic.two);
 }
 
-// The slots both responses share, with headers None.
-PyObject* new_response(PyTypeObject* type, PyObject* status, PyObject* content_type) {
-    PyObject* response = type->tp_alloc(type, 0);
+// The slots both responses share.
+PyObject* new_response(PyTypeObject* type, PyObject* status, PyObject* content_type, PyObject* headers) {
+    const int given = PyObject_IsTrue(headers);
+    if (given < 0) return nullptr;
+    auto kept = py::reinterpret_steal<py::object>(given ? keep_headers(nullptr, headers) : Py_NewRef(Py_None));
+    PyObject* response = kept ? type->tp_alloc(type, 0) : nullptr;
     if (!response) return nullptr;
     fill(response, sanic.h.stream, Py_None);
     fill(response, sanic.h.content_type, content_type);
     fill(response, sanic.h.status, status);
-    fill(response, sanic.h.headers, Py_None);
+    fill(response, sanic.h.headers, kept.ptr());
     fill(response, sanic.h.cookies, Py_None);
     return response;
 }
 
-// plain_response(body, status, content_type): HTTPResponse(body, status, None,
-// content_type) for a str or bytes body, as its __init__ leaves it.
+// plain_response(body, status, content_type, headers): HTTPResponse(body, status,
+// headers, content_type) for a str or bytes body, as its __init__ leaves it.
 PyObject* plain_response(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs != 3 || !sanic.http_response) {
-        PyErr_SetString(PyExc_TypeError, "plain_response(body, status, content_type)");
+    if (nargs != 4 || !sanic.http_response) {
+        PyErr_SetString(PyExc_TypeError, "plain_response(body, status, content_type, headers)");
         return nullptr;
     }
     auto body = py::reinterpret_steal<py::object>(PyBytes_CheckExact(args[0]) ? Py_NewRef(args[0])
                                                                             : PyUnicode_AsUTF8String(args[0]));
-    PyObject* response = body ? new_response(sanic.http_response, args[1], args[2]) : nullptr;
+    PyObject* response = body ? new_response(sanic.http_response, args[1], args[2], args[3]) : nullptr;
     if (response) fill(response, sanic.h.body, body.ptr());
     return response;
 }
 
-// json_response(value, encoded, status, content_type): JSONResponse(value,
-// status, None, content_type), whose default encoder returned `encoded`.
+// json_response(value, encoded, status, content_type, headers): JSONResponse(
+// value, status, headers, content_type), whose default encoder returned `encoded`.
 PyObject* json_response(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs != 4 || !sanic.json_response || !PyBytes_CheckExact(args[1])) {
-        PyErr_SetString(PyExc_TypeError, "json_response(value, encoded, status, content_type)");
+    if (nargs != 5 || !sanic.json_response || !PyBytes_CheckExact(args[1])) {
+        PyErr_SetString(PyExc_TypeError, "json_response(value, encoded, status, content_type, headers)");
         return nullptr;
     }
     auto kwargs = py::reinterpret_steal<py::object>(PyDict_New());
-    PyObject* response = kwargs ? new_response(sanic.json_response, args[2], args[3]) : nullptr;
+    PyObject* response = kwargs ? new_response(sanic.json_response, args[2], args[3], args[4]) : nullptr;
     if (!response) return nullptr;
     fill(response, sanic.j.initialized, Py_True);
     fill(response, sanic.j.manually_set, Py_False);
@@ -1124,6 +1287,9 @@ PyMethodDef response_functions[] = {
     {"plain_response", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(plain_response)), METH_FASTCALL,
      nullptr},
     {"json_response", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(json_response)), METH_FASTCALL,
+     nullptr},
+    {"keep_headers", keep_headers, METH_O, nullptr},
+    {"encode_headers", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(encoded_headers)), METH_FASTCALL,
      nullptr},
     {nullptr, nullptr, 0, nullptr},
 };
@@ -1597,6 +1763,7 @@ PYBIND11_MODULE(_native, m) {
     add_framework_types(m);
     m.def("set_sanic_types", &set_sanic_types);
     m.def("set_header_lookups", &set_header_lookups);
+    m.def("set_response_headers", &set_response_headers);
     if (PyModule_AddFunctions(m.ptr(), header_functions) < 0) throw py::error_already_set();
     m.def("set_application_state", &set_application_state);
     m.def("clear_application_state", &clear_application_state);

@@ -33,7 +33,7 @@ from oldman_server.models import server_types
 from oldman_server.request import Request
 from oldman_server.request.types import _NATIVE_UNSET
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, JSONResponse, ResponseStream
-from oldman_server.response import convenience as _convenience
+from oldman_server.response import convenience as _convenience, types as _response_types
 from oldman_server.response.types import HEADER_TRANSLATION_TABLE
 from oldman_server.router import Router
 from oldman_server.signals import RESERVED_NAMESPACES
@@ -161,7 +161,7 @@ def _final_status(status):
 def _encode_header(name, value):
     name = name.translate(HEADER_TRANSLATION_TABLE).encode("ascii")
     value = f"{value}".translate(HEADER_TRANSLATION_TABLE).encode(errors="surrogateescape")
-    return name, value, name.lower()
+    return (name, value), name.lower()
 
 
 def _cached_header(name, value):
@@ -182,8 +182,7 @@ _SENT_CONTENT_TYPES = {}
 def _sent_content_type(content_type):
     entry = _SENT_CONTENT_TYPES.get(content_type) if type(content_type) is str else None
     if entry is None:
-        name, value, _ = _encode_header("content-type", content_type)
-        entry = ("content-type", content_type), ((name, value),)
+        entry = ("content-type", content_type), (_encode_header("content-type", content_type)[0],)
         if type(content_type) is str:
             if len(_SENT_CONTENT_TYPES) >= 256:
                 _SENT_CONTENT_TYPES.clear()
@@ -618,62 +617,48 @@ class _BufferedExchange:
 
     def _encode_headers(self, response):
         """processed_headers as owned bytes pairs, plus any Content-Length values."""
+        if type(response) in _COMPLETE_TYPES:
+            return _native.encode_headers(response, has_message_body(response.status))
         headers, lengths = [], []
         header_bytes = decoded_delta = 0
-        if type(response) in _COMPLETE_TYPES:
-            # BaseHTTPResponse.processed_headers, inlined: the same setdefault,
-            # sanitizing and encoding, so the same values and exceptions.
-            if has_message_body(response.status) and response.content_type is not None:
-                response.headers.setdefault("content-type", response.content_type)
-            for name, value in response.headers.items():
-                name, value, lower = (_cached_header(name, value) if type(value) is str
-                                      else _encode_header(name, value))
-                if lower == b"content-length":
-                    lengths.append(value)
-                else:
-                    header_bytes += len(name) + len(value) + 4
-                    if len(headers) == 128 or header_bytes > 8192:
-                        raise ValueError("response headers exceed the native limit")
+        # Snapshot the framework's encoded/sanitized values at logical send. The
+        # native batch later copies these owned bytes; no Response is queued.
+        for name, value in response.processed_headers:
+            lower = name.lower()
+            if lower == b"content-length":
+                lengths.append(value)
+            else:
+                original_size = len(name) + len(value) + 4
+                header_bytes += original_size
+                if len(headers) == 128 or header_bytes > 8192:
+                    raise ValueError("response headers exceed the native limit")
+                if type(name) is bytes and type(value) is bytes:
+                    if not name.isascii():
+                        name.decode("ascii")  # Preserve send-time rejection.
                     headers.append((name, value))
-        else:
-            # Snapshot the framework's encoded/sanitized values at logical send. The
-            # native batch later copies these owned bytes; no Response is queued.
-            for name, value in response.processed_headers:
-                lower = name.lower()
-                if lower == b"content-length":
-                    lengths.append(value)
                 else:
-                    original_size = len(name) + len(value) + 4
-                    header_bytes += original_size
-                    if len(headers) == 128 or header_bytes > 8192:
-                        raise ValueError("response headers exceed the native limit")
-                    if type(name) is bytes and type(value) is bytes:
-                        if not name.isascii():
-                            name.decode("ascii")  # Preserve send-time rejection.
-                        headers.append((name, value))
+                    # Custom generators may supply mutable values or bytes
+                    # subclasses with decode hooks. Preserve the old hook
+                    # semantics and freeze their result before returning.
+                    name, value = name.decode("ascii"), value.decode("latin-1")
+                    if type(name) is not str or type(value) is not str:
+                        # The old native str validator rejected these only
+                        # after the chain completed. Keep that failure time;
+                        # never reinterpret an invalid decoder result as bytes.
+                        headers.append((None, None))
                     else:
-                        # Custom generators may supply mutable values or bytes
-                        # subclasses with decode hooks. Preserve the old hook
-                        # semantics and freeze their result before returning.
-                        name, value = name.decode("ascii"), value.decode("latin-1")
-                        if type(name) is not str or type(value) is not str:
-                            # The old native str validator rejected these only
-                            # after the chain completed. Keep that failure time;
-                            # never reinterpret an invalid decoder result as bytes.
-                            headers.append((None, None))
+                        decoded_delta += len(name) + len(value) + 4 - original_size
+                        # A decode hook can expand a tiny value into a huge
+                        # preexisting str. Bound copies using the actual
+                        # cumulative size; keep consuming hooks on failure.
+                        if header_bytes + decoded_delta > 8192:
+                            pair = None, None
                         else:
-                            decoded_delta += len(name) + len(value) + 4 - original_size
-                            # A decode hook can expand a tiny value into a huge
-                            # preexisting str. Bound copies using the actual
-                            # cumulative size; keep consuming hooks on failure.
-                            if header_bytes + decoded_delta > 8192:
-                                pair = None, None
-                            else:
-                                try:
-                                    pair = name.encode("latin-1"), value.encode("latin-1")
-                                except UnicodeEncodeError:
-                                    pair = None, None  # Same deferred native rejection.
-                            headers.append(pair)
+                            try:
+                                pair = name.encode("latin-1"), value.encode("latin-1")
+                            except UnicodeEncodeError:
+                                pair = None, None  # Same deferred native rejection.
+                        headers.append(pair)
         return headers, lengths
 
     async def send_file(self, path, offset, size, chunk_size):
@@ -1742,5 +1727,8 @@ _native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER
 # The lookups in request.headers that a program makes most are native too.
 _native.set_header_lookups(NativeHeaders)
 Request.headers = Request.headers.getter(_native.request_headers)
+_native.set_response_headers(Header, _ENCODED_HEADERS, _cached_header, _encode_header,
+                             _BufferedExchange._encode_headers)
+_response_types.keep_headers = _native.keep_headers
 # json(), text(), raw() and html() make their responses natively.
 _convenience.native_plain, _convenience.native_json = _native.plain_response, _native.json_response

@@ -1,10 +1,12 @@
 """The flat path's native calls must leave the same state as the Python they replace."""
 import asyncio
+import random
 
 from httptools import parse_url
 from httptools.parser.errors import HttpParserInvalidURLError
 import pytest
 from oldman_server import Blueprint, OldmanServer
+from oldman_server.compat import Header
 from oldman_server.exceptions import BadURL, URITooLong
 from oldman_server.http.constants import Stage
 from oldman_server.response import HTTPResponse, empty, html, json, raw, redirect, text
@@ -158,9 +160,9 @@ def test_sanic_prepare_leaves_a_refused_request_to_the_python_path():
 FINISHED_FOR = OldmanServer("finished_for", configure_logging=False)  # without middleware
 
 
-def made(response, max_body=1 << 20):
+def made(response, max_body=1 << 20, method="GET"):
     """A prepared request and exchange (Python path), ready for sanic_finish."""
-    request = native("GET", b"/finish")
+    request = native(method, b"/finish")
     made_request, exchange = python_prepare(request, FINISHED_FOR, max_body, float("inf"))
     return request, made_request, exchange, response
 
@@ -200,10 +202,104 @@ def test_sanic_finish_leaves_what_respond_and_send_leave(make):
     assert response._headers is right[3]._headers  # the one that is cached
 
 
-def headers_read():
+def with_cookie():
     response = text("x")
-    response.headers  # noqa: B018 - built: the Python path sends them
+    response.add_cookie("k", "v")
+    response.headers["x-a"] = "1"
     return response
+
+
+def headers_read():
+    response = json({}, headers={"X-A": "1"})
+    response.headers["x-a"] = "2"
+    return response
+
+
+@pytest.mark.parametrize("make", [
+    lambda: json({"a": 1}, 401, {"WWW-Authenticate": 'Basic realm="api"'}),
+    lambda: text("x", headers={"X-A": "1", "CONTENT-type": "text/x-own", "x-b": "é\r\n"}),
+    lambda: html("x", headers={"content-length": "5", "X-A": ""}),
+    lambda: raw(b"x", headers={"X-A": "1"}, content_type=None),
+    lambda: HTTPResponse("x", headers=Header([("x-a", "1"), ("X-A", "2")])),
+    lambda: HTTPResponse("x", headers=[("x-a", "1"), ("X-A", "2")]),
+    lambda: redirect("/x"), with_cookie, headers_read,
+])
+def test_sanic_finish_sends_the_headers_that_processed_headers_gives(make):
+    request, made_request, exchange, response = made(make())
+    other = make()
+    expected = tuple(pair for pair in other.processed_headers if pair[0].lower() != b"content-length")
+    assert request.sanic_finish(made_request, exchange, response) == 1
+    assert exchange.result == (response.status, response.body, expected)
+    assert exchange.response is response and response.stream is exchange
+    assert made_request.responded and exchange.stage is Stage.IDLE
+    assert [(k, str(v)) for k, v in response.headers.items()] == [(k, str(v)) for k, v in other.headers.items()]
+
+
+@pytest.mark.parametrize("method, headers, result", [
+    ("HEAD", {"content-length": "5"}, (200, b"x", ((b"content-type", b"text/plain; charset=utf-8"),), 0, 5)),
+    ("GET", {"x-a": "1", "é": "1"}, UnicodeEncodeError),
+    ("GET", {f"x-{i}": "1" for i in range(128)}, ValueError),  # and the content type
+    ("GET", {"x-a": "x" * 8192}, ValueError),
+])
+def test_what_sanic_finish_leaves_to_the_python_path(method, headers, result):
+    request, made_request, exchange, response = made(text("x", headers=headers), method=method)
+    assert request.sanic_finish(made_request, exchange, response) == 0
+    assert exchange.response is exchange.result is response.stream is None and not made_request.responded
+    exchange.respond(response)
+    if type(result) is tuple:
+        exchange.complete()
+        assert exchange.result == result
+    else:
+        with pytest.raises(result):
+            exchange.complete()
+
+
+def test_a_tuple_assigned_as_the_headers_holds_pairs():
+    request, made_request, exchange, response = made(assigned((("x-a", "1"), ("X-A", "2"))))
+    assert request.sanic_finish(made_request, exchange, response) == 1
+    assert exchange.result[2] == ((b"x-a", b"1"), (b"X-A", b"2"), (b"content-type", b"text/plain; charset=utf-8"))
+    for headers in (("a",), (1, 2)):  # as for a response that is given them
+        with pytest.raises((TypeError, ValueError)):
+            assigned(headers)
+
+
+def test_another_encoder_of_the_headers_is_used(monkeypatch):
+    monkeypatch.setattr(_BufferedExchange, "_encode_headers", lambda self, response: ([(b"x", b"y")], []))
+    request, made_request, exchange, response = made(text("x", headers={"x-a": "1"}))
+    assert request.sanic_finish(made_request, exchange, response) == 0
+    exchange.respond(response)
+    exchange.complete()
+    assert exchange.result == (200, b"x", ((b"x", b"y"),))
+
+
+def test_the_headers_of_any_response_are_encoded_as_processed_headers():
+    """encode_headers against the encoder in Python, which subclasses have."""
+    choose = random.Random(1)
+    names = ["X-A", "x-a", "Content-Type", "content-type", "CONTENT-LENGTH", "Connection", "", "X A", "x:a", "é",
+             "x\r\ny", "a" * 50]
+    values = ["1", "0", "text/html", "é", "\udcff", "a\r\nb", "", "\x01", "x" * 4000]
+    exchange = object.__new__(_BufferedExchange)
+
+    def encoded(cls, *args, later):
+        try:
+            response = cls(*args)
+            if later:
+                response.headers["x-later"] = "2"
+                response.cookies.add_cookie("a", "b")
+            headers, lengths = exchange._encode_headers(response)
+            return tuple(headers), list(lengths), [(k, str(v)) for k, v in response.headers.items()]
+        except Exception as error:
+            return type(error), str(error)
+
+    for _ in range(3000):
+        count = choose.choice([126, 129]) if choose.random() < 0.02 else choose.randrange(5)
+        pairs = [(choose.choice(names) if count < 5 else f"x-{i}",
+                  choose.choice(values) if choose.random() < 0.97 else choose.choice([None, 5, b"x"]))
+                 for i in range(count)]
+        given = dict(pairs) if choose.random() < 0.6 else pairs
+        args = "b", choose.choice([200, 404, 204, 304]), given, choose.choice([None, "text/plain", "é"])
+        later = choose.random() < 0.2
+        assert encoded(HTTPResponse, *args, later=later) == encoded(TextResponse, *args, later=later), args
 
 
 class TextResponse(HTTPResponse):
@@ -211,13 +307,15 @@ class TextResponse(HTTPResponse):
 
 
 @pytest.mark.parametrize("case", [
-    "responded", "headers read", "cookie", "redirect", "no content", "not modified", "informational",
+    "responded", "no content", "not modified", "informational",
     "too large", "str body", "no content type", "subclass", "streaming", "other response",
+    "a dict as the headers",
     "stage", "result", "failure", "not a response", "other stream",
     "application middleware", "route middleware", "route without middleware", "another application",
 ])
 def test_sanic_finish_changes_nothing_it_does_not_finish(case):
-    response = {"headers read": headers_read, "redirect": lambda: redirect("/x"), "no content": empty,
+    response = {"no content": empty,
+                "a dict as the headers": lambda: assigned({"x-a": "1"}),
                 "not modified": lambda: text("", status=304),
                 "informational": lambda: text("", status=199),
                 "no content type": lambda: raw(b"x", content_type=None),
@@ -227,8 +325,6 @@ def test_sanic_finish_changes_nothing_it_does_not_finish(case):
     request, made_request, exchange, _ = made(response, max_body=2 if case == "too large" else 1 << 20)
     if case == "responded":
         made_request.responded = True
-    elif case == "cookie":
-        response.add_cookie("k", "v")
     elif case == "str body":
         response.body = "text"
     elif case == "streaming":
@@ -256,6 +352,12 @@ def test_sanic_finish_changes_nothing_it_does_not_finish(case):
     assert request.sanic_finish(made_request, exchange, response) == 0
     after = state(made_request, exchange, response) if case != "not a response" else state(made_request, exchange)
     assert after == before
+
+
+def assigned(headers):
+    response = text("x")
+    response.headers = headers
+    return response
 
 
 def finishing_app(name, receiver=False, middleware=None):
