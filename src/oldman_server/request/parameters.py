@@ -16,7 +16,8 @@ class RequestParameters(dict):
         Returns:
             Any | None: The first value of the list
         """  # noqa: E501
-        return super().get(name, [default])[0]
+        values = dict.get(self, name)
+        return default if values is None else values[0]
 
     def getlist(
         self, name: str, default: list[Any] | None = None

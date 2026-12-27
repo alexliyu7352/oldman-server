@@ -11,6 +11,7 @@ COOKIE_NAME_RESERVED_CHARS = re.compile(
 )
 OCTAL_PATTERN = re.compile(r"\\[0-3][0-7][0-7]")
 QUOTE_PATTERN = re.compile(r"[\\].")
+_HOST_PREFIX, _SECURE_PREFIX = Cookie.HOST_PREFIX, Cookie.SECURE_PREFIX
 
 
 def _unquote(str):  # no cov
@@ -144,7 +145,6 @@ class CookieRequestParameters(RequestParameters):
 
     def _sent_name(self, name: str) -> str:
         """The name that the cookie was sent with: with a prefix, if it was."""
-        for prefix in (Cookie.HOST_PREFIX, Cookie.SECURE_PREFIX):
-            if (sent := f"{prefix}{name}") in self:
-                return sent
+        if (sent := f"{_HOST_PREFIX}{name}") in self or (sent := f"{_SECURE_PREFIX}{name}") in self:
+            return sent
         return name

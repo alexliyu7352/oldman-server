@@ -574,6 +574,11 @@ def test_a_request_without_cookies(app, headers):
     assert response.json == [{}, None, "", False]
 
 
+def test_a_name_that_is_not_a_str_is_not_found():
+    cookies = CookieRequestParameters(parse_cookie("a=1"))
+    assert cookies.get(None) is None and cookies.get(5, "x") == "x" and cookies.getlist(None) == []
+
+
 def test_cookie_accessor_hyphens():
     cookies = CookieRequestParameters({"session-token": ["abc123"]})
 
