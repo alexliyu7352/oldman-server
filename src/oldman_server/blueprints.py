@@ -237,6 +237,10 @@ class Blueprint(BaseApp):
     ):
         """Copy a blueprint instance with some optional parameters to override the values of attributes in the old instance.
 
+        An object whose method is a handler is copied with it: the copy's
+        handler works on an object of its own, and one that cannot be copied
+        (as it holds a lock) raises `TypeError`.
+
         Args:
             name (str): Unique name of the blueprint.
             url_prefix (Optional[Union[str, Default]]): URL to be prefixed before all route URLs.
@@ -260,10 +264,18 @@ class Blueprint(BaseApp):
             "exceptions": self.exceptions,
             "listeners": self.listeners,
             "statics": self.statics,
+            "ctx": self.ctx,
+            "_allow_route_overwrite": self._allow_route_overwrite,
         }
 
         self.reset()
-        new_bp = deepcopy(self)
+        if not with_ctx:
+            self.ctx = SimpleNamespace()
+        try:
+            new_bp = deepcopy(self)
+        finally:
+            for key, value in attrs_backup.items():
+                setattr(self, key, value)
         new_bp.name = name
         new_bp.copied_from = self.name
 
@@ -278,9 +290,6 @@ class Blueprint(BaseApp):
         if not isinstance(allow_route_overwrite, Default):
             new_bp._allow_route_overwrite = allow_route_overwrite
 
-        for key, value in attrs_backup.items():
-            setattr(self, key, value)
-
         if with_registration and self._apps:
             if new_bp._future_statics:
                 raise OldmanServerException(
@@ -289,9 +298,6 @@ class Blueprint(BaseApp):
                 )
             for app in self._apps:
                 app.blueprint(new_bp)
-
-        if not with_ctx:
-            new_bp.ctx = SimpleNamespace()
 
         return new_bp
 

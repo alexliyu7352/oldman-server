@@ -1,3 +1,5 @@
+from threading import Lock
+
 import pytest
 
 from oldman_server.routing.exceptions import RouteExists
@@ -151,3 +153,65 @@ def test_bp_copy_with_route_overwriting(app: OldmanServer):
     _, response = app.test_client.get("/v3/my_api")
     assert response.status == 200
     assert response.text == "v3"
+
+
+@pytest.mark.parametrize("with_ctx", (False, True))
+def test_a_copy_has_objects_of_its_own(app: OldmanServer, with_ctx):
+    """What belonged together does so in the copy: handlers that are methods,
+    the values of ctx_*, and with it the ctx of the blueprint."""
+
+    class Limits:
+        blocked = False
+
+        def check(self, request):
+            return text("no", status=401) if self.blocked else None
+
+        def show(self, request):
+            return text(str(request.route.ctx.limits is self))
+
+    bp = Blueprint("bp", url_prefix="/bp")
+    limits = bp.ctx.limits = Limits()
+    bp.on_request(limits.check)
+    bp.add_route(limits.show, "/", ctx_limits=limits)
+    copy = bp.copy("copy", url_prefix="/copy", with_ctx=with_ctx)
+    for each in (bp, copy):
+        app.blueprint(each)
+
+    for path in ("/bp/", "/copy/"):
+        assert app.test_client.get(path)[1].text == "True"
+    limits.blocked = True
+    assert app.test_client.get("/bp/")[1].status == 401
+    assert app.test_client.get("/copy/")[1].status == 200
+    assert vars(copy.ctx).keys() == ({"limits"} if with_ctx else set())
+    if with_ctx:
+        copy.ctx.limits.blocked = True
+        assert app.test_client.get("/copy/")[1].status == 401
+
+
+def test_a_context_that_is_not_copied_can_hold_anything():
+    bp = Blueprint("bp")
+    lock = bp.ctx.lock = Lock()
+    assert not vars(bp.copy("copy").ctx)
+    assert bp.ctx.lock is lock
+
+
+def test_a_blueprint_that_was_copied_can_still_overwrite(app: OldmanServer):
+    bp = Blueprint("bp").copy("first", allow_route_overwrite=True)
+    bp.copy("second", allow_route_overwrite=False)
+    for answer in ("old", "new"):
+        bp.get("/", name=answer)(lambda request, answer=answer: text(answer))
+    app.blueprint(bp)
+    assert app.test_client.get("/")[1].text == "new"
+
+
+def test_a_blueprint_is_whole_after_a_copy_that_failed(app: OldmanServer):
+    bp = Blueprint("bp")
+    app.blueprint(bp)
+    bp.ctx.lock = Lock()
+
+    with pytest.raises(TypeError, match="lock"):
+        bp.copy("copy", with_ctx=True)
+
+    bp.get("/")(lambda request: text("added later"))
+    _, response = app.test_client.get("/")
+    assert response.text == "added later"
