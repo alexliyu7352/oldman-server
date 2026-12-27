@@ -6,6 +6,7 @@ tests run on the asyncio server and the native host (three modes)."""
 import asyncio
 import pickle
 
+from collections import deque
 from copy import deepcopy
 from pathlib import Path
 
@@ -632,6 +633,29 @@ def test_a_route_added_after_create_server(app: OldmanServer):
     assert asyncio.run(main()) == ([True, False], [False, True])
 
 
+def test_the_settings_change_after_create_server_without_its_stop_events(app: OldmanServer):
+    """Whoever closes the server alone, without after_stop(), can start again."""
+    async def run(who):
+        app.config.CORS_ORIGINS = who
+        port = get_port()
+        server = await app.create_server(host="127.0.0.1", port=port, return_asyncio_server=True)
+        await server.startup()
+        await server.before_start()
+        await server.after_start()
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            writer.write(f"GET / HTTP/1.1\r\nhost: a\r\norigin: {who}\r\nconnection: close\r\n\r\n".encode())
+            answer = (await reader.read()).decode()
+            writer.close()
+            return f"access-control-allow-origin: {who}" in answer.lower()
+        finally:
+            server.close()
+            await server.wait_closed()
+
+    app.get("/")(lambda request: text("ok"))
+    assert asyncio.run(run(A)) and asyncio.run(run(B))
+
+
 @pytest.mark.parametrize("invalid", ["route", "settings"])
 def test_an_invalid_policy_added_after_the_start_allows_nothing(app: OldmanServer, invalid):
     """app.amend() raises, but the routes serve already."""
@@ -795,10 +819,10 @@ def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, befo
             client.get("/change")
 
 
-@pytest.mark.parametrize("how", ["replaced", "in place"])
+@pytest.mark.parametrize("how", ["replaced", "in place", "in place, a deque", "in place, a dict"])
 def test_the_settings_stay_while_the_application_serves(app: OldmanServer, how):
     """app.amend() raises once it is done: what else it has changed serves."""
-    app.config.CORS_ORIGINS = [A]
+    app.config.CORS_ORIGINS = deque([A]) if "deque" in how else {A: "partner"} if "dict" in how else [A]
 
     async def handler(request):
         return text("ok")
@@ -809,6 +833,8 @@ def test_the_settings_stay_while_the_application_serves(app: OldmanServer, how):
             with app.amend():
                 if how == "replaced":
                     app.config.CORS_ORIGINS = "*"
+                elif "dict" in how:
+                    app.config.CORS_ORIGINS[B] = "partner"
                 else:
                     app.config.CORS_ORIGINS.append(B)
                 app.add_route(handler, "/late", name="late")
@@ -876,6 +902,30 @@ def test_a_listener_that_does_not_amend_does_not_end_the_start(app: OldmanServer
             for who in (A, B):
                 _, response = client.get(path, headers=origin(who))
                 assert allow_origin(response) == (who if who == A else None)
+
+
+def test_an_invalid_setting_that_is_put_right_before_the_start(app: OldmanServer):
+    app.config.CORS_ORIGINS = A
+
+    @app.before_server_start
+    async def change(app):
+        with pytest.raises(ValueError):
+            with app.amend():
+                app.config.CORS_ORIGINS = "nonsense"
+        app.config.CORS_ORIGINS = A
+
+    @app.after_server_start
+    async def add(app):
+        app.add_route(lambda request: text("late"), "/late", name="late")
+
+    @app.get("/")
+    async def handler(request):
+        return text("ok")
+
+    with ReusableClient(app) as client:
+        for path in ("/", "/late"):
+            _, response = client.get(path, headers=origin(A))
+            assert response.status == 200 and allow_origin(response) == A
 
 
 def test_the_settings_change_between_two_runs(app: OldmanServer):

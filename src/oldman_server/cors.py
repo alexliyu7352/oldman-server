@@ -20,7 +20,7 @@ from __future__ import annotations
 
 import re
 
-from collections.abc import Iterable
+from collections.abc import Iterable, MutableMapping, MutableSequence, MutableSet
 from copy import copy
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -211,7 +211,9 @@ class Policy(NamedTuple):
 def given_settings(config) -> dict[str, Any]:
     """The settings of `config` that _settings reads, as they are now."""
     given = {name: config[name] for name in SETTINGS if name in config}
-    return {name: copy(value) if isinstance(value, (list, set)) else value for name, value in given.items()}
+    # What can be changed in place is copied.
+    return {name: copy(value) if isinstance(value, (MutableSequence, MutableSet, MutableMapping)) else value
+            for name, value in given.items()}
 
 
 def _settings(config) -> dict[str, Any]:
@@ -347,11 +349,13 @@ def compile(app: OldmanServer) -> None:
     before = app._cors_table
     failure: Exception | None = None
     settings: dict[str, Any] | None = None
-    if not app.state.after_start_began or app._cors_settings is None:
-        app._cors_settings = given_settings(app.config)
+    given = app._cors_settings if app.state.after_start_began else None
+    if given is None:
+        given = given_settings(app.config)
     try:
-        settings = _settings(app._cors_settings)
+        settings = _settings(given)
         default = _policy(settings, "the application (CORS_* settings)")
+        app._cors_settings = given  # the last that were valid, as is the default
     except Exception as error:
         failure, settings = error, None
         default = before.policy(0) if before is not None else None
