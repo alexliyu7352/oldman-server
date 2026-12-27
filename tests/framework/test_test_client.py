@@ -3,6 +3,7 @@ the app it ran."""
 import subprocess
 import sys
 import warnings
+from socket import socket
 
 import pytest
 
@@ -183,14 +184,6 @@ def test_websocket_additional_headers(app: OldmanServer):
     assert seen == ["t"]
 
 
-def _closed_port():
-    import socket
-
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
-
 def test_no_response_raises_instead_of_returning_none(app: OldmanServer):
     import httpx
 
@@ -198,12 +191,16 @@ def test_no_response_raises_instead_of_returning_none(app: OldmanServer):
     async def index(request):
         return text("ok")
 
-    url = f"http://127.0.0.1:{_closed_port()}/"
-    with pytest.raises(ValueError, match="ConnectError"):
-        app.test_client.get(url)
-    with ReusableClient(app) as client:
-        with pytest.raises(httpx.ConnectError):
-            client.get(url)
+    # Bound and not listening: a connection is refused, and none of the servers
+    # that the clients start is given this port.
+    with socket() as closed:
+        closed.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{closed.getsockname()[1]}/"
+        with pytest.raises(ValueError, match="ConnectError"):
+            app.test_client.get(url)
+        with ReusableClient(app) as client:
+            with pytest.raises(httpx.ConnectError):
+                client.get(url)
 
 
 def test_a_server_that_does_not_start_raises(app: OldmanServer):

@@ -132,9 +132,10 @@ async def test_no_response_raises(app: OldmanServer):
     _app(app, [])
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
+        # Bound and not listening: refused, and not given to the client's server.
         closed = sock.getsockname()[1]
-    with pytest.raises(httpx.ConnectError):
-        await app.async_test_client.get(f"http://127.0.0.1:{closed}/")
+        with pytest.raises(httpx.ConnectError):
+            await app.async_test_client.get(f"http://127.0.0.1:{closed}/")
 
 
 async def test_a_server_that_does_not_start_raises(app: OldmanServer):
