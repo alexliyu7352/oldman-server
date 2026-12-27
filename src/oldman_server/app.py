@@ -52,7 +52,7 @@ from oldman_server.blueprints import Blueprint
 from oldman_server.compat import OS_IS_WINDOWS, enable_windows_color_support
 from oldman_server.config import ENV_PREFIX, Config
 from oldman_server.cors import CORS, CorsTable
-from oldman_server.cors import compile as cors_compile
+from oldman_server.cors import compile as cors_compile, given_settings as cors_settings
 from oldman_server.exceptions import (
     BadRequest,
     MethodNotAllowed,
@@ -167,6 +167,7 @@ class OldmanServer(
     )
     __slots__ = (
         "_blueprint_order",
+        "_cors_settings",
         "_cors_table",
         "_delayed_tasks",
         "_fixed_cors",
@@ -333,6 +334,7 @@ class OldmanServer(
         # the table finalize() compiles (None: CORS off).
         self._fixed_cors: dict[str, Any] = {}
         self._cors_table: CorsTable | None = None
+        self._cors_settings: dict[str, Any] | None = None  # those it was made of
         self.listeners: dict[str, list[ListenerType[Any]]] = defaultdict(list)
         self.named_request_middleware: dict[str, deque[Middleware]] = {}
         self.named_response_middleware: dict[str, deque[Middleware]] = {}
@@ -2203,6 +2205,10 @@ class OldmanServer(
         that is only refused at that end, such as ``/<x>/<x>``, is different:
         every request is answered with a 500 from then on.
 
+        The ``CORS_*`` settings stay those of the start: changing them here
+        once ``after_server_start`` has begun has no effect and raises a
+        ``ValueError`` at the end. A new route can have ``cors=CORS(...)``.
+
         Yields:
             None
 
@@ -2217,6 +2223,7 @@ class OldmanServer(
         else:
             do_router = self.router.finalized
             do_signal_router = self.signal_router.finalized
+            cors = cors_settings(self.config)
             if do_router:
                 self.router.reset()
             if do_signal_router:
@@ -2231,6 +2238,10 @@ class OldmanServer(
                 finally:
                     if do_router:
                         self.finalize()
+            if self.state.after_start_began and cors != cors_settings(self.config):
+                raise ValueError(
+                    "The CORS_* settings are read when the application starts and stay the "
+                    "same while it serves: set them before, or give a route cors=CORS(...)")
 
     def finalize(self) -> None:
         """Finalize the routing configuration for the application.
@@ -2311,6 +2322,7 @@ class OldmanServer(
                 raise e
 
     async def _startup(self):
+        self.state.after_start_began = False  # of an earlier run
         trusted = self.config.TRUSTED_PROXIES
         if trusted is not None:  # a malformed entry fails here, not per request
             trusted_networks(trusted_sources(trusted))
@@ -2396,6 +2408,8 @@ class OldmanServer(
             self.state.after_start_began = action == "after"
             if action == "after":
                 self.tasks._serve()
+        elif action == "after":
+            self.state.after_start_began = False
         if loop is None:
             loop = self.loop
         await self.dispatch(

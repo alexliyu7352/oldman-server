@@ -1380,7 +1380,6 @@ class StartupMixin(metaclass=AppMeta):
             try:
                 if first:
                     server_info.stage = ServerStage.SERVING
-                    app.state.after_start_began = False  # of an earlier run
                     await server.startup()
                     starts = True
                     await server.before_start()

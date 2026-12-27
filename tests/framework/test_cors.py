@@ -34,6 +34,15 @@ def allow_origin(response):
     return response.headers.get("access-control-allow-origin")
 
 
+class Starting(ReusableClient):
+    """The application answers, but after_server_start is still to come, as
+    with create_server(): its settings may still change."""
+
+    def run(self):
+        super().run()
+        self.app.state.after_start_began = False
+
+
 def vary(response):
     return [v.strip() for v in response.headers.get_list("vary") for v in v.split(",")]
 
@@ -646,7 +655,7 @@ def test_an_invalid_policy_added_after_the_start_allows_nothing(app: OldmanServe
     app.add_route(handler, "/plain", name="plain")
     app.add_route(handler, "/same", name="same", cors=CORS(origins=B))
     app.add_route(handler, "/own", name="own", cors=CORS(origins=A))
-    with ReusableClient(app) as client:
+    with (Starting if invalid == "settings" else ReusableClient)(app) as client:
         client.get("/add")
         for path, allowed in {"/late": None, "/late-default": B, "/plain": B, "/same": B, "/own": A}.items():
             for who in (A, B, "https://evil.example"):
@@ -673,7 +682,7 @@ def test_the_default_changes_before_the_answer_is_written(app: OldmanServer, way
         await response.eof()
 
     app.add_route(native_cache(30)(handler) if way == "kept" else handler, "/", cors=CORS(origins=A))
-    with ReusableClient(app) as client:
+    with Starting(app) as client:
         for who in (B, B, A):
             _, response = client.get("/", headers=origin(who))
             assert response.text == "ok"
@@ -694,7 +703,7 @@ def test_a_kept_answer_has_the_policy_of_its_route(app: OldmanServer):
         asyncio.get_running_loop().call_soon(change)
         return text("ok")
 
-    with ReusableClient(app) as client:
+    with Starting(app) as client:
         client.get("/", headers=origin(B))
         for who in (B, A):
             _, response = client.get("/", headers=origin(who))
@@ -717,7 +726,7 @@ def test_a_kept_answer_when_a_route_has_its_former_policy_again(app: OldmanServe
     async def handler(request):
         return text("ok")
 
-    with ReusableClient(app) as client:
+    with Starting(app) as client:
         for to in "10101":
             client.get(f"/change?to={to}")
             for _ in range(2):
@@ -745,7 +754,7 @@ def test_a_fixed_response_with_the_settings_of_the_application(app: OldmanServer
 
     app.add_fixed_response("/fixed", "ok", cors=CORS(expose="x-one"))
     app.add_fixed_response("/none", "ok", cors=False)
-    with ReusableClient(app) as client:
+    with Starting(app) as client:
         for to, allowed in ((A, A), ("nonsense", A), (B, B), ("*", "*"), (A, A)):
             _, response = client.get(f"/change?to={to}")
             assert response.text == ("invalid" if to == "nonsense" else "changed")
@@ -775,7 +784,7 @@ def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, befo
 
     app.add_fixed_response("/fixed", "fixed", cors=CORS(origins=A) if before else False)
     app.add_fixed_response("/fixed-default", "fixed")
-    with ReusableClient(app) as client:
+    with Starting(app) as client:
         for default in (before, "*"):
             for path in ("/kept", "/kept", "/fixed"):
                 for who in (A, B):
@@ -784,6 +793,134 @@ def test_a_policy_that_was_the_default_when_that_changes(app: OldmanServer, befo
             _, response = client.get("/fixed-default", headers=origin(A))
             assert allow_origin(response) == default
             client.get("/change")
+
+
+@pytest.mark.parametrize("how", ["replaced", "in place"])
+def test_the_settings_stay_while_the_application_serves(app: OldmanServer, how):
+    """app.amend() raises once it is done: what else it has changed serves."""
+    app.config.CORS_ORIGINS = [A]
+
+    async def handler(request):
+        return text("ok")
+
+    @app.get("/change")
+    async def change(request):
+        with pytest.raises(ValueError, match="CORS_"):
+            with app.amend():
+                if how == "replaced":
+                    app.config.CORS_ORIGINS = "*"
+                else:
+                    app.config.CORS_ORIGINS.append(B)
+                app.add_route(handler, "/late", name="late")
+                app.add_route(handler, "/late-own", name="late_own", cors=CORS(expose="x-one"))
+        return text("changed")
+
+    @app.get("/add")
+    async def add(request):  # the settings differ from those of the start already
+        with app.amend():
+            app.add_route(handler, "/later", name="later")
+        return text("added")
+
+    app.add_route(handler, "/", name="first")
+    with ReusableClient(app) as client:
+        for before, paths in (("/", ("/",)), ("/change", ("/", "/late", "/late-own")), ("/add", ("/", "/late", "/later"))):
+            _, response = client.get(before)
+            assert response.status == 200
+            for path in paths:
+                for who in (A, B):
+                    _, response = client.get(path, headers=origin(who))
+                    assert response.text == "ok"
+                    assert allow_origin(response) == (who if who == A else None), (before, path)
+
+
+@pytest.mark.parametrize("event", ["before_server_start", "after_server_start"])
+def test_a_listener_changes_the_settings(app: OldmanServer, event):
+    app.config.CORS_ORIGINS = A
+    raised = []
+
+    @app.listener(event)
+    async def change(app):
+        try:
+            with app.amend():
+                app.config.CORS_ORIGINS = B
+        except ValueError as error:
+            raised.append(error)
+
+    @app.get("/")
+    async def handler(request):
+        return text("ok")
+
+    _, response = app.test_client.get("/", headers=origin(B))
+    assert allow_origin(response) == (B if event == "before_server_start" else None)
+    assert len(raised) == (event == "after_server_start")
+
+
+def test_a_listener_that_does_not_amend_does_not_end_the_start(app: OldmanServer):
+    """Its value has no effect, and a route added later is no change of it."""
+    app.config.CORS_ORIGINS = A
+
+    @app.before_server_start
+    async def change(app):
+        app.config.CORS_ORIGINS = B
+
+    @app.after_server_start
+    async def add(app):
+        app.add_route(lambda request: text("late"), "/late", name="late")
+
+    @app.get("/")
+    async def handler(request):
+        return text("ok")
+
+    with ReusableClient(app) as client:
+        for path in ("/", "/late"):
+            for who in (A, B):
+                _, response = client.get(path, headers=origin(who))
+                assert allow_origin(response) == (who if who == A else None)
+
+
+def test_the_settings_change_between_two_runs(app: OldmanServer):
+    app.config.CORS_ORIGINS = A
+
+    @app.get("/")
+    async def handler(request):
+        return text("ok")
+
+    async def change(who):
+        with app.amend():
+            app.config.CORS_ORIGINS = who
+
+    for who in (A, B, "*"):
+        asyncio.run(change(who))
+        with ReusableClient(app) as client:
+            _, response = client.get("/", headers=origin(A))
+            assert allow_origin(response) == {A: A, B: None, "*": "*"}[who]
+
+
+@pytest.mark.parametrize("answer", ["plain", "headers", "stream"])
+def test_an_answer_under_way_when_the_last_policy_of_a_route_goes(app: OldmanServer, answer):
+    """It has that of its route, not the default, which allows more."""
+    app.config.CORS_ORIGINS = "*"
+
+    async def own(request):
+        with app.amend():
+            app.blueprint(later.copy("later", allow_route_overwrite=True))
+        await asyncio.sleep(0.01)
+        if answer != "stream":
+            return text("own", headers={"x-a": "1"} if answer == "headers" else None)
+        response = await request.respond(content_type="text/plain")
+        await response.send("own")
+
+    later = Blueprint("open")
+
+    @later.get("/")
+    async def plain(request):
+        return text("open")
+
+    app.add_route(own, "/", name="own", cors=False)
+    with ReusableClient(app) as client:
+        for expected in (("own", None), ("open", "*"), ("open", "*")):
+            _, response = client.get("/", headers=origin(A))
+            assert (response.text, allow_origin(response)) == expected
 
 
 @pytest.mark.parametrize("copied", [deepcopy, lambda policy: pickle.loads(pickle.dumps(policy)),

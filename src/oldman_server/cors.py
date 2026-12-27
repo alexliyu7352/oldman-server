@@ -21,6 +21,7 @@ from __future__ import annotations
 import re
 
 from collections.abc import Iterable
+from copy import copy
 from typing import TYPE_CHECKING, Any, NamedTuple
 
 from oldman_server.exceptions import MethodNotAllowed, NotFound
@@ -38,6 +39,8 @@ _UNSET: Any = type("_Unset", (), {"__repr__": lambda self: "<unset>", "__slots__
 
 DEFAULT_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
 DEFAULT_MAX_AGE = 600
+SETTINGS = ("CORS_ORIGINS", "CORS_ALLOW_CREDENTIALS", "CORS_ALLOW_METHODS", "CORS_ALLOW_HEADERS",
+            "CORS_EXPOSE_HEADERS", "CORS_MAX_AGE")
 
 # scheme://host[:port], or scheme://*.host[:port] for any subdomain of host.
 _ORIGIN = re.compile(r"(?P<scheme>[a-z][a-z0-9+.\-]*://)(?P<wild>\*\.)?(?P<host>[a-z0-9.\-\[\]:]+)")
@@ -205,6 +208,12 @@ class Policy(NamedTuple):
                 not self.any_origin, lines(self._preflight), self.headers is None)
 
 
+def given_settings(config) -> dict[str, Any]:
+    """The settings of `config` that _settings reads, as they are now."""
+    given = {name: config[name] for name in SETTINGS if name in config}
+    return {name: copy(value) if isinstance(value, (list, set)) else value for name, value in given.items()}
+
+
 def _settings(config) -> dict[str, Any]:
     return {
         "origins": _origins(config.get("CORS_ORIGINS")),
@@ -330,7 +339,7 @@ def compile(app: OldmanServer) -> None:
 
     Compiled again (a route was added while the application serves), the table
     keeps the policies of the one before at their numbers: responses under way
-    carry the codes of then.
+    carry the codes of then. The settings stay those of the start as well.
 
     An invalid policy raises only once the table is set: after ``app.amend()``
     the routes serve all the same. Such a route has the policy it had before,
@@ -338,8 +347,10 @@ def compile(app: OldmanServer) -> None:
     before = app._cors_table
     failure: Exception | None = None
     settings: dict[str, Any] | None = None
+    if not app.state.after_start_began or app._cors_settings is None:
+        app._cors_settings = given_settings(app.config)
     try:
-        settings = _settings(app.config)
+        settings = _settings(app._cors_settings)
         default = _policy(settings, "the application (CORS_* settings)")
     except Exception as error:
         failure, settings = error, None

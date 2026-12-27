@@ -77,6 +77,8 @@
 - 预检（`OPTIONS` 带 `Origin` 与 `Access-Control-Request-Method`）来自允许的来源时，在路由之前回答 204，不运行中间件与 handler。只有默认策略时对任何路径都这样回答；有路由级策略时按 `Access-Control-Request-Method` 会到达的路由取策略。来源不允许、或路由不做 CORS 时，按普通的 `OPTIONS` 请求处理。
 - 自己写 CORS 头的路由设 `cors=False`，服务器就不再附加。
 - 设置不合法（凭据与 `"*"`、来源格式不对）在应用启动时报 `ValueError`；WebSocket 路由不接受 `cors=`。
+- `CORS_*` 设置在应用启动时读取，服务期间不变。之后再改不起作用；在 `app.amend()` 里改了它们，`app.amend()` 结束时报 `ValueError`；在那里加入的路由可以用 `cors=CORS(...)`。`before_server_start` 的监听器仍可以在 `app.amend()` 里修改。
+- 关闭 CORS 时，每个请求上没有任何相关的工作。应用前面有 nginx 这类反向代理时，可以改由它附加这些头，应用就不承担这部分工作。
 
 ```python
 from oldman_server import CORS, OldmanServer
