@@ -65,16 +65,16 @@ def worker_serve(
         loop = asyncio.new_event_loop()
         asyncio.set_event_loop(loop)
 
-        # Hydrate server info if needed
+        # The addresses as the main process has opened them, in place of those
+        # that the program, loaded again, may have prepared here: only one
+        # process can bind them.
         if server_info:
             for app_name, server_info_objects in server_info.items():
                 a = OldmanServer.get_app(app_name)
-                if not a.state.server_info:
-                    a.state.server_info = []
-                    for info in server_info_objects:
-                        if not info.settings.get("app"):
-                            info.settings["app"] = a
-                        a.state.server_info.append(info)
+                a.state.server_info = list(server_info_objects)
+                for info in server_info_objects:
+                    if not info.settings.get("app"):
+                        info.settings["app"] = a
 
         # When in a worker process, do some init
         worker_name = os.environ.get("OLDMAN_SERVER_WORKER_NAME")

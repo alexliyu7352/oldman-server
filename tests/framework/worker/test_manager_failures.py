@@ -726,6 +726,49 @@ SECOND = BACKGROUND + """
 """
 
 
+@pytest.mark.parametrize("how", ["factory=make", "app_loader=AppLoader(factory=make)", ""])
+def test_the_workers_share_the_addresses_that_they_prepare_again(tmp_path, how):
+    """No application exists before serve() calls the factory, and each worker
+    prepares the addresses once more: it uses those that the main process has
+    opened all the same. So does a program that prepares them as it loads."""
+    ports = free_ports(3)
+    (tmp_path / "app.py").write_text(textwrap.dedent(f"""
+        from oldman_server import OldmanServer
+        from oldman_server.response import text
+        from oldman_server.worker.loader import AppLoader
+
+        async def up(app):
+            print("up", flush=True)
+
+        def make():
+            first, second = OldmanServer("first"), OldmanServer("second")
+            for app, port in zip((first, first, second), {ports}):
+                app.prepare("127.0.0.1", port, workers=2)
+            for app in (first, second):
+                app.get("/")(lambda request: text(request.app.name))
+                app.after_server_start(up)
+            return first
+
+        if not {how!r}:
+            make()
+        if __name__ == "__main__":
+            OldmanServer.serve({how})
+    """))
+    process = subprocess.Popen([sys.executable, "app.py"], cwd=tmp_path, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        output = read_until(process, b"up", count=4)
+        assert output.count(b"up") >= 4 and b"in use" not in output, output.decode(errors="replace")
+        assert [get(port) for port in ports] == ["first", "first", "second"]
+        process.terminate()
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert process.returncode == 0, output.decode(errors="replace")
+    assert session_gone(process.pid)
+
+
 @pytest.mark.parametrize("how", ["stops", "fails", "is interrupted"])
 def test_every_address_and_application_is_stopped(tmp_path, how):
     # The servers beside the first one: the second application takes longer
