@@ -766,7 +766,8 @@ def test_the_workers_share_the_addresses_that_they_prepare_again(tmp_path, how):
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
     assert process.returncode == 0, output.decode(errors="replace")
-    assert session_gone(process.pid)
+    if sys.platform.startswith("linux"):  # it reads /proc
+        assert session_gone(process.pid)
 
 
 @pytest.mark.parametrize(("method", "workers"), [("spawn", 1), ("spawn", 2), ("fork", 1), ("fork", 2)])
@@ -810,7 +811,8 @@ def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, metho
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
     assert process.returncode == 0, output.decode(errors="replace")
-    assert session_gone(process.pid)
+    if sys.platform.startswith("linux"):  # it reads /proc
+        assert session_gone(process.pid)
 
 
 @pytest.mark.parametrize(("how", "workers"), [("", 1), ("", 2), ("factory=make", 1), ("factory=make", 2)])
@@ -853,7 +855,8 @@ def test_a_worker_has_an_address_of_its_own(tmp_path, how, workers):
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
     assert process.returncode == 0, output.decode(errors="replace")
-    assert session_gone(process.pid)
+    if sys.platform.startswith("linux"):  # it reads /proc
+        assert session_gone(process.pid)
 
 
 @pytest.mark.parametrize("how", ["stops", "fails", "is interrupted"])
