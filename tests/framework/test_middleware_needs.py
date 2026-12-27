@@ -3,6 +3,7 @@ needs_ctx): perhaps once too often, never once too few."""
 
 import random
 
+from functools import partial
 from types import SimpleNamespace
 
 import pytest
@@ -167,6 +168,18 @@ def test_a_route_knows_whether_middleware_needs_a_cookie(app: OldmanServer):
     app.test_client.get("/a")
     needs = {route.path: route.extra.needs_cookie for route in app.router.routes}
     assert needs == {"a": False, "b": True}
+
+
+@pytest.mark.parametrize("on", ("on_request", "on_response"))
+def test_a_middleware_says_what_it_calls(on):
+    bp = Blueprint("bp")
+
+    def check(*args): ...
+
+    register = getattr(bp, on)
+    assert "check" in repr(register(check))
+    assert "partial" in repr(register(partial(check)))
+    assert "check" in repr(register(register(check)))
 
 
 @pytest.mark.parametrize("way", ways("on_response", {}))

@@ -86,7 +86,7 @@ class Middleware:
     def __repr__(self) -> str:
         return (
             f"{self.__class__.__name__}("
-            f"func=<function {self.func.__name__}>, "
+            f"func=<function {getattr(self.func, '__name__', self.func)}>, "
             f"priority={self.priority}, "
             f"location={self.location.name})"
         )
