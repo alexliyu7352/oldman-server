@@ -769,6 +769,48 @@ def test_the_workers_share_the_addresses_that_they_prepare_again(tmp_path, how):
     assert session_gone(process.pid)
 
 
+@pytest.mark.parametrize("workers", [1, 2])
+def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, workers):
+    """A name with the process id in it, and an application without an address
+    that only the main process has: every address is served all the same."""
+    ports = free_ports(2)
+    (tmp_path / "app.py").write_text(textwrap.dedent(f"""
+        import os
+        from oldman_server import OldmanServer
+        from oldman_server.response import text
+
+        def make():
+            app = OldmanServer(f"app-{{os.getpid()}}")
+            if "OLDMAN_SERVER_WORKER_NAME" not in os.environ:
+                OldmanServer("tools")
+            for port in {ports}:
+                app.prepare("127.0.0.1", port, workers={workers})
+            app.get("/")(lambda request: text("served"))
+
+            @app.after_server_start
+            async def up(app):
+                print("up", flush=True)
+
+            return app
+
+        if __name__ == "__main__":
+            OldmanServer.serve(factory=make)
+    """))
+    process = subprocess.Popen([sys.executable, "app.py"], cwd=tmp_path, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        output = read_until(process, b"up", count=workers)
+        assert output.count(b"up") >= workers and b"in use" not in output, output.decode(errors="replace")
+        assert [get(port) for port in ports] == ["served", "served"]
+        process.terminate()
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert process.returncode == 0, output.decode(errors="replace")
+    assert session_gone(process.pid)
+
+
 @pytest.mark.parametrize("how", ["stops", "fails", "is interrupted"])
 def test_every_address_and_application_is_stopped(tmp_path, how):
     # The servers beside the first one: the second application takes longer

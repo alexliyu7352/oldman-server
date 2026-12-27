@@ -69,8 +69,13 @@ def worker_serve(
         # that the program, loaded again, may have prepared here: only one
         # process can bind them.
         if server_info:
-            for app_name, server_info_objects in server_info.items():
-                a = OldmanServer.get_app(app_name)
+            for name, server_info_objects in server_info.items():
+                if name == app_name:
+                    a = app  # a factory may name it otherwise here (by its pid)
+                elif server_info_objects or name in OldmanServer._app_registry:
+                    a = OldmanServer.get_app(name)
+                else:
+                    continue  # only the main process has it, without an address
                 a.state.server_info = list(server_info_objects)
                 for info in server_info_objects:
                     if not info.settings.get("app"):
