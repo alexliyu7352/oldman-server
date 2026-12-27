@@ -31,17 +31,6 @@ else:
 HEADER_TRANSLATION_TABLE = str.maketrans("", "", "\r\n\x00")
 
 
-class _SentContentType:
-    """Headers never accessed before a send that applied only the default
-    Content-Type; ``headers`` materializes them as processed_headers would have.
-    """
-
-    __slots__ = ("content_type",)
-
-    def __init__(self, content_type):
-        self.content_type = content_type
-
-
 class BaseHTTPResponse:
     """The base class for all HTTP Responses"""
 
@@ -61,7 +50,8 @@ class BaseHTTPResponse:
         self.content_type: str | None = None
         self.stream: Http | None = None
         self.status: int = None
-        self._headers: Header | _SentContentType | None = None
+        # Until the headers are read: None, or (name, value, name, value, ...)
+        self._headers: Header | tuple | None = None
         self._cookies: CookieJar | None = None
 
     def __init_subclass__(cls, **kwargs):
@@ -89,26 +79,15 @@ class BaseHTTPResponse:
             Header: The response headers
         """
         headers = self._headers
-        if headers is None or type(headers) is _SentContentType:
-            sent, headers = headers, Header()
-            if sent is not None:
-                headers["content-type"] = sent.content_type
-            self._headers = headers
+        if headers is None:
+            headers = self._headers = Header()
+        elif type(headers) is tuple:
+            headers = self._headers = Header(zip(headers[::2], headers[1::2]))
         return headers
 
     @headers.setter
     def headers(self, value: Header) -> None:
         self._headers = value
-
-    def _has_header(self, name: str) -> bool:
-        """Whether `name` (lower case) is among the headers, without creating
-        them as `headers` would."""
-        headers = self._headers
-        if headers is None:
-            return False
-        if type(headers) is _SentContentType:
-            return name == "content-type"
-        return name in headers
 
     @property
     def cookies(self) -> CookieJar:

@@ -34,7 +34,7 @@ from oldman_server.request import Request
 from oldman_server.request.types import _NATIVE_UNSET
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, JSONResponse, ResponseStream
 from oldman_server.response import convenience as _convenience
-from oldman_server.response.types import HEADER_TRANSLATION_TABLE, _SentContentType
+from oldman_server.response.types import HEADER_TRANSLATION_TABLE
 from oldman_server.router import Router
 from oldman_server.signals import RESERVED_NAMESPACES
 from oldman_server.touchup.schemes.base import BaseScheme
@@ -174,7 +174,7 @@ def _cached_header(name, value):
     return encoded
 
 
-# content_type -> (shared _SentContentType marker, encoded header tuple) for
+# content_type -> (what the response keeps in _headers, encoded header tuple) for
 # responses whose only header is the default Content-Type. Markers are immutable.
 _SENT_CONTENT_TYPES = {}
 
@@ -183,7 +183,7 @@ def _sent_content_type(content_type):
     entry = _SENT_CONTENT_TYPES.get(content_type) if type(content_type) is str else None
     if entry is None:
         name, value, _ = _encode_header("content-type", content_type)
-        entry = _SentContentType(content_type), ((name, value),)
+        entry = ("content-type", content_type), ((name, value),)
         if type(content_type) is str:
             if len(_SENT_CONTENT_TYPES) >= 256:
                 _SENT_CONTENT_TYPES.clear()

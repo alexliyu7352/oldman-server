@@ -197,7 +197,7 @@ def test_sanic_finish_leaves_what_respond_and_send_leave(make):
     assert exchange.response is response and response.stream is exchange
     assert request.responded and exchange.stage is Stage.IDLE
     assert exchange.result == right[2].result
-    assert response._headers is right[3]._headers  # the one cached _SentContentType
+    assert response._headers is right[3]._headers  # the one that is cached
 
 
 def headers_read():
