@@ -861,9 +861,8 @@ class NativeApplication:
         if not app.signal_router.finalized:
             return "its signals are not finalized"
         request_class = app.request_class or Request
-        if request_class is not Request:
-            return (f"its request class is {request_class.__module__}.{request_class.__qualname__}, "
-                    "not Request")
+        if (change := _changes_request(request_class)) is not None:
+            return f"its request class {request_class!r} {change}"
         if type(app.router) is not Router:
             return f"its router is {type(app.router).__module__}.{type(app.router).__qualname__}, not Router"
         app_class = type(app)
@@ -1037,14 +1036,15 @@ class NativeApplication:
             started = perf_counter() if self._access_log else 0.0
             # The Request and its exchange made, and Request._current set, natively
             # in one call; None for a target refused below.
-            prepared = native.sanic_prepare(app, self.max_response_bytes, self.request_max_size)
+            prepared = native.sanic_prepare(app, self.max_response_bytes, self.request_max_size,
+                                            self._request_class)
             if prepared is not None:
                 request, exchange, token = prepared
             else:
                 try:
                     # Request._from_native with one validating native call.
                     target, version, method, body, more_body = native.sanic_request()
-                    request = Request._from_native_fields(target, version, method, app, native)
+                    request = self._request_class._from_native_fields(target, version, method, app, native)
                 except OldmanServerException as error:
                     answer = await self._error_response(native, error)
                     return answer
@@ -1281,6 +1281,34 @@ class NativeApplication:
             if engine is not None and not settled:
                 engine._application_finished(request_id, shard, answer, native)
         return answer
+
+
+# The names that the namespace of a class has without its author's doing.
+_OF_EVERY_CLASS = frozenset((
+    "__annotate__", "__annotate_func__", "__annotations__", "__annotations_cache__", "__dict__", "__doc__",
+    "__firstlineno__", "__module__", "__orig_bases__", "__parameters__", "__slots__", "__static_attributes__",
+    "__type_params__", "__weakref__"))
+# What Request calls on itself only when the application asks for the result.
+_REQUEST_HOOKS = frozenset(("generate_id", "make_context"))
+
+
+def _changes_request(request_class):
+    """How a request class changes what Request does, for the log; None when it
+    only adds to it. _call_flat makes its instances then, without __init__."""
+    if not isinstance(request_class, type) or not issubclass(request_class, Request):
+        return "is not a subclass of Request"
+    if type(request_class) is not type:
+        return "has a metaclass"
+    for cls in request_class.__mro__:
+        if cls in Request.__mro__:
+            continue
+        for name in vars(cls):
+            if name in _OF_EVERY_CLASS or name in _REQUEST_HOOKS:
+                continue
+            if hasattr(Request, name) or name.startswith("__") and name.endswith("__"):
+                return f"replaces {name}"
+    return None
+
 
 def cached_routes(app):
     """{id(route): ms} of the routes whose handler native_cache marked (a

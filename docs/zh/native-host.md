@@ -101,9 +101,11 @@ TLS 由前端代理（如 nginx）终止，本包不提供 TLS 与 HTTP/3（见[
 普通应用的请求由原生主机一次建好请求对象、由原生代码收尾与记账，每请求比一般路径（`OldmanServer.handle_request`）少数微秒。以下情况退回一般路径，行为相同，启动时在 `oldman_server.server` 记一条 INFO 说明原因：
 
 - debug 模式（TOUCHUP 关闭）；
-- 换了 `request_class` 或 router；
+- 换了 router，或 `request_class` 改变了 `Request` 的行为（见下）；
 - 覆写了 `handle_request` 等方法；
 - 注册了带参数的 `http.*` 信号。
+
+`Request` 的子类保留快速路径，条件是它自己与组成它的其他类都只增加 `Request` 没有的名称（属性、方法、property、`__slots__`），或者覆写 `make_context()`、`generate_id()`。覆写 `Request` 已有的其他名称、定义 `__init__`、`__getattr__` 这类特殊方法、使用元类（`abc.ABC` 就有）时走一般路径，INFO 记录会写出第一个这样的名称。这些类在启动时检查，之后再修改它们不受支持。
 
 ## 协议错误
 

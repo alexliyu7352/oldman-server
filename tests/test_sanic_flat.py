@@ -1,15 +1,25 @@
 """The flat native path must match the generic handle_request path exactly."""
 import asyncio
+import gc
 import logging
+import weakref
+
+from abc import ABC
+from functools import cached_property
+from inspect import get_annotations
+from itertools import count
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from oldman_server import Blueprint, OldmanServer
 from oldman_server.exceptions import NotFound, OldmanServerException
+from oldman_server.request import Request
 from oldman_server.response import empty, html, json, raw, redirect, text
 import uvloop
 
 from oldman_server.native.engine import ApplicationRequest
-from oldman_server.native.host import NativeApplication
+from oldman_server.native.host import NativeApplication, _changes_request
 
 
 def native(method, target, body=b"", headers=()):
@@ -232,7 +242,7 @@ def test_flat_path_matches_generic_handle_request(signals):
 
 @pytest.mark.parametrize("change, reason", [
     ("signal", "the signal http.lifecycle.* is a parameterized http event"),
-    ("request_class", "Custom, not Request"),
+    ("request_class", "Custom'> replaces respond"),
     ("handle_request", "Overridden replaces handle_request"),
     ("touchup", "TOUCHUP is off"),
 ])
@@ -241,7 +251,8 @@ def test_flat_path_is_not_used_outside_its_contract(change, reason, caplog):
         from oldman_server.request import Request
         if change == "request_class":
             class Custom(Request):
-                pass
+                async def respond(self, *args, **kwargs):
+                    return await super().respond(*args, **kwargs)
             app = OldmanServer(f"flat_off_{change}", configure_logging=False, request_class=Custom)
         elif change == "handle_request":
             class Overridden(OldmanServer):
@@ -273,6 +284,140 @@ def test_flat_path_is_not_used_outside_its_contract(change, reason, caplog):
         assert len(notes) == 1 and reason in notes[0], notes
         assert (await adapter(native("GET", b"/")))[:2] == (200, b"ok")
     uvloop.run(scenario())
+
+
+class Context:
+    user = None
+
+
+class Mixin:
+    kind = "mixin"
+
+    def describe(self):
+        return self.kind, self.path
+
+
+class Added(Request):
+    """With what a class of an application adds."""
+    account: Any = None
+
+    @cached_property
+    def lang(self):
+        return self.headers.get("accept-language", "en")
+
+
+class WithContext(Request[OldmanServer, Context]):
+    __slots__ = ()
+
+    def make_context(self):
+        return Context()
+
+
+class WithSlot(Request):
+    __slots__ = ("account",)
+
+
+class Numbered(Request):
+    numbers = count(1)
+
+    def generate_id(self):
+        return next(self.numbers)
+
+
+ADDING = {"plain": Request, "empty": type("Empty", (Request,), {}), "attributes": Added, "context": WithContext,
+          "slot": WithSlot, "id": Numbered, "mixin first": type("First", (Mixin, Added), {}),
+          "mixin last": type("Last", (Request, Mixin), {}),
+          "two put together": type("Request", (WithContext, Added), {})}
+
+
+@pytest.mark.parametrize("case", ADDING)
+def test_a_request_class_that_only_adds_keeps_the_flat_path(case, caplog):
+    cls = ADDING[case]
+    get_annotations(cls)  # which leaves names in the class
+
+    async def scenario():
+        app = OldmanServer("flat_adding_" + case.replace(" ", "_"), configure_logging=False, request_class=cls)
+        made = []
+
+        @app.on_request
+        def first(request):
+            request.ctx.seen = request.path
+
+        @app.get("/<number:int>")
+        async def handler(request, number):
+            await asyncio.sleep(0)
+            assert type(request) is cls and Request.get_current() is cls.get_current() is request
+            assert request.ctx.seen == request.path
+            if hasattr(request, "__dict__"):
+                assert "seen" not in vars(request)
+                request.cycle = [request]
+            if issubclass(cls, WithContext):
+                assert type(request.ctx) is Context and request.ctx.user is None
+            else:
+                assert type(request.ctx) is SimpleNamespace
+            if issubclass(cls, Added):
+                assert (request.account, request.lang) == (None, "zh")
+            if issubclass(cls, Mixin):
+                assert request.describe() == ("mixin", request.path)
+            if cls is WithSlot:
+                assert not hasattr(request, "account")
+                request.account = request.id
+            if cls is Numbered:
+                assert request.id == request.id == number
+            made.append(weakref.ref(request))
+            return json({"number": number}, headers={"x-a": "1"})
+
+        app.state.native_loop = asyncio.get_running_loop()
+        await app._startup()
+        with caplog.at_level(logging.INFO, logger="oldman_server.server"):
+            adapter = NativeApplication(app, 65536)
+        assert adapter._flat and not [each for each in caplog.records if "fast path" in each.getMessage()]
+        for number in range(1, 20):
+            answer = await adapter(native("GET", b"/%d" % number, headers=((b"Accept-Language", b"zh"),)))
+            assert answer[:2] == (200, b'{"number":%d}' % number)
+        assert (await adapter(native("GET", b"/none")))[0] == 404
+        assert (await adapter(native("GET", b"no url")))[0] == 400  # made in Python
+        gc.collect()
+        assert len(made) == 19 and not any(reference() for reference in made)
+    uvloop.run(scenario())
+
+
+class Installs:
+    def __set_name__(self, owner, name):
+        owner.respond = None
+
+
+class Falsy:
+    def __bool__(self):
+        return False
+
+
+@pytest.mark.parametrize("cls, change", [
+    (type("C", (Request,), {"__init__": lambda self, *args, **kwargs: None}), "replaces __init__"),
+    (type("C", (Request,), {"__getattr__": lambda self, name: None}), "replaces __getattr__"),
+    (type("C", (Request,), {"json": None}), "replaces json"),
+    (type("C", (Request,), {"__slots__": ("_headers",)}), "replaces _headers"),
+    (type("C", (Request,), {"installs": Installs()}), "replaces respond"),
+    (type("C", (Mixin, type("B", (Request,), {"ip": "::"})), {}), "replaces ip"),
+    (type("C", (Request, Falsy), {}), "replaces __bool__"),
+    (type("C", (Request, ABC), {}), "has a metaclass"),
+    (Request[OldmanServer, Context], "is not a subclass of Request"),
+    (SimpleNamespace, "is not a subclass of Request"),
+], ids=lambda value: value if isinstance(value, str) else "")
+def test_a_request_class_that_changes_a_step_has_none(cls, change):
+    assert _changes_request(cls) == change
+    app = OldmanServer("flat_changing", configure_logging=False, request_class=cls)
+    app.config.TOUCHUP = True
+    try:
+        uvloop.run(finalized(app))
+        assert NativeApplication._flat_unsupported(app) == f"its request class {cls!r} {change}"
+    finally:
+        OldmanServer.unregister_app(app)
+
+
+async def finalized(app):
+    app.add_route(lambda request: text("ok"), "/", name="index")
+    await app._startup()
 
 
 def test_flat_path_is_used_without_a_note(caplog):

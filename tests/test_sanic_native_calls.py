@@ -61,7 +61,7 @@ def test_sanic_prepare_assigns_what_the_python_path_assigns(method, target, body
     app, max_body, request_max_size = object(), 1 << 20, float("inf")
     first = native(method, target, body)
     second = native(method, target, body)
-    made, exchange, token = second.sanic_prepare(app, max_body, request_max_size)
+    made, exchange, token = second.sanic_prepare(app, max_body, request_max_size, Request)
     expected, expected_exchange = python_prepare(first, app, max_body, request_max_size)
     assert type(made) is Request and type(exchange) is _BufferedExchange
     assert Request._current.get() is made  # set as the Python path sets it
@@ -106,7 +106,7 @@ def test_targets_are_read_as_parse_url_reads_them():
             url = parse_url(target)
         except HttpParserInvalidURLError:
             url = None
-        made = native("GET", target).sanic_prepare(None, 1, 1)
+        made = native("GET", target).sanic_prepare(None, 1, 1, Request)
         if made is None:
             assert url is None, target
             with pytest.raises(BadURL):
@@ -132,7 +132,7 @@ def test_any_byte_anywhere_in_a_target_is_seen():
             for byte in range(256):
                 target = b"/" + bytes([97 + size % 7]) * (size - 1)
                 target = target[:at] + bytes([byte]) + target[at + 1:]
-                made = native("GET", target).sanic_prepare(None, 1, 1)
+                made = native("GET", target).sanic_prepare(None, 1, 1, Request)
                 if made is not None:
                     Request._current.reset(made[2])
                 assert (made is not None and type(made[0]._target) is bytes) is (_plain_target(target) is not None), target
@@ -142,19 +142,35 @@ def test_sanic_prepare_leaves_a_refused_request_to_the_python_path():
     app = object()
     long_target = b"/" + b"a" * 65535
     request = native("GET", long_target)
-    assert request.sanic_prepare(app, 1, 1) is None
+    assert request.sanic_prepare(app, 1, 1, Request) is None
     with pytest.raises(URITooLong):
         python_prepare(request, app, 1, 1)
     request = native("GET", b"no url")
-    assert request.sanic_prepare(app, 1, 1) is None
+    assert request.sanic_prepare(app, 1, 1, Request) is None
     with pytest.raises(BadURL):
         python_prepare(request, app, 1, 1)
     # Metadata the adapter requires: the same error either way.
     request = native("GET", b"/", http_version="")
     with pytest.raises(ValueError, match="metadata"):
-        request.sanic_prepare(app, 1, 1)
+        request.sanic_prepare(app, 1, 1, Request)
     with pytest.raises(ValueError, match="metadata"):
         request.sanic_request()
+
+
+def test_sanic_prepare_makes_the_type_of_request_it_is_given():
+    class Own(Request):
+        lang = "en"
+
+    request = native("GET", b"/a?b=1")
+    made, _, token = request.sanic_prepare(None, 1, 1, Own)
+    Request._current.reset(token)
+    assert type(made) is Own and vars(made) == {} and (made.path, made.lang) == ("/a", "en")
+    # Of any other type, its slots would be written where that has none.
+    for other in (object, type("Alone", (), {"__slots__": Request.__slots__}), int, None, made):
+        with pytest.raises(TypeError, match="type of Request"):
+            request.sanic_prepare(None, 1, 1, other)
+    with pytest.raises(TypeError, match="type of Request"):
+        request.sanic_prepare(None, 1, 1)
 
 
 FINISHED_FOR = OldmanServer("finished_for", configure_logging=False)  # without middleware

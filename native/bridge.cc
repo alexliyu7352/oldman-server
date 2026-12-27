@@ -681,19 +681,22 @@ bool plain_target(std::string_view target) {
     return !(other & high);
 }
 
-// request.sanic_prepare(app, max_body, request_max_size): the Request and
+// request.sanic_prepare(app, max_body, request_max_size, type): the Request (of
+// that type: host.py's _changes_request allows it) and
 // _BufferedExchange the framework host makes for this request, with the
 // same slots Request._from_native_fields and _BufferedExchange.__init__
 // assign (request.stream is the exchange), and the token of setting
 // Request._current to the Request. None, with nothing made or set, when the
 // target is not a URL or too long: the Python path raises.
 PyObject* request_sanic_prepare(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
-    if (nargs != 3) {
-        PyErr_SetString(PyExc_TypeError, "sanic_prepare(app, max_body, request_max_size)");
-        return nullptr;
-    }
     if (!sanic.request) {
         PyErr_SetString(PyExc_RuntimeError, "set_sanic_types() was not called");
+        return nullptr;
+    }
+    auto* const type = nargs == 4 && PyType_Check(args[3]) ? reinterpret_cast<PyTypeObject*>(args[3]) : nullptr;
+    // Its slots are filled at the offsets of Request's, which every subclass has.
+    if (!type || !PyType_IsSubtype(type, sanic.request)) {
+        PyErr_SetString(PyExc_TypeError, "sanic_prepare(app, max_body, request_max_size, a type of Request)");
         return nullptr;
     }
     return guarded([&]() -> py::object {
@@ -712,7 +715,8 @@ PyObject* request_sanic_prepare(PyObject* self, PyObject* const* args, Py_ssize_
         py::str version(r.http_version), method(r.method);
         const py::object body = body_of(self);
         auto match_info = py::reinterpret_steal<py::object>(PyDict_New());
-        auto request = py::reinterpret_steal<py::object>(sanic.request->tp_alloc(sanic.request, 0));
+        // object.__new__(type)
+        auto request = py::reinterpret_steal<py::object>(PyBaseObject_Type.tp_new(type, py::tuple().ptr(), nullptr));
         auto exchange = py::reinterpret_steal<py::object>(sanic.exchange->tp_alloc(sanic.exchange, 0));
         if (!match_info || !request || !exchange) throw py::error_already_set();
         PyObject* q = request.ptr();
@@ -1191,7 +1195,7 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     const auto& e = sanic.x;
     PyObject* const declined = sanic.zero;
     // Request.respond's checks and _BufferedExchange.complete's.
-    if (Py_TYPE(q) != sanic.request || Py_TYPE(x) != sanic.exchange
+    if (!PyObject_TypeCheck(q, sanic.request) || Py_TYPE(x) != sanic.exchange
             || slot(q, o.responded) != (responded ? Py_True : Py_False) || slot(q, o.stream) != x
             || slot(x, e.response) != (responded ? response : Py_None) || slot(x, e.stage) != sanic.stage_handler
             || slot(x, e.streaming) != Py_None || slot(x, e.result) != Py_None || slot(x, e.failure) != Py_None)

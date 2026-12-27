@@ -101,9 +101,11 @@ On a machine with 8 physical cores in two L3 groups:
 For an ordinary application, the native host builds the request object in one step and native code finishes the request and does its accounting, which saves a few microseconds per request over the full path (`OldmanServer.handle_request`). The following fall back to the full path, with the same behavior, and an INFO record in `oldman_server.server` at startup says why:
 
 - debug mode (TOUCHUP off);
-- a replaced `request_class` or router;
+- a replaced router, or a `request_class` that changes what `Request` does (see below);
 - an overridden `handle_request` or similar method;
 - a registered parameterized `http.*` signal.
+
+A subclass of `Request` keeps the fast path as long as it, and every other class it is made of, only adds names that `Request` does not have (attributes, methods, properties, `__slots__`), or overrides `make_context()` or `generate_id()`. Overriding anything else that `Request` has, special methods such as `__init__` or `__getattr__`, and a metaclass (`abc.ABC` has one) lead to the full path; the INFO record names the first of them. Classes are examined at startup: changing them later is not supported.
 
 ## Protocol errors
 

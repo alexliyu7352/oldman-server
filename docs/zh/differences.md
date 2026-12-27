@@ -106,7 +106,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 
 ## 经原生主机时
 
-- `request.headers` 是 `NativeHeaders`：`[]`、`get`、`getone`、`getall`、`in` 与属性访问（`headers.content_type`）直接查原生请求；迭代、`items()`、`len()`、`==`、`copy()` 与修改在第一次用到时建一个 `Header`，之后都在它上面进行，结果与 `Header` 相同。它是 `multidict.MultiMapping`（也是 `Mapping`），但不是 `CIMultiDict`：`isinstance(request.headers, CIMultiDict)` 为 False。
+- `request.headers` 是 `NativeHeaders`：`[]`、`get`、`getone`、`getall`、`in` 与属性访问（`headers.content_type`）直接查原生请求；迭代、`items()`、`len()`、`==`、`copy()` 与修改在第一次用到时建一个 `Header`，之后都在它上面进行，结果与 `Header` 相同。它是 `multidict.MultiMapping`（也是 `Mapping`），但不是 `CIMultiDict`：`isinstance(request.headers, CIMultiDict)` 为 False。只给 `Request` 增加内容的 `request_class` 也是这样（见[原生主机](native-host.md#快速路径)）；改变了 `Request` 的则是 `Header`。
 - 请求行之前的空行按 RFC 9112 跳过，计入请求头上限（`REQUEST_MAX_HEADER_SIZE` 等），超出回 413；原版对任何前导空行都回 400。
 - 路由在 C++ 里查找，结果与 Python 路由器相同（见[路由](native-host.md#路由)）。应用注册的参数类型，它的函数只在路径可能符合的路由上调用，Python 路由器则可能也为其他路由调用；因此抛出 `ValueError` 以外异常的函数会让更少的请求失败。
 - `request.head`、`raw_headers`、`request_line` 由解析出的请求行与字段重建（冒号后一个空格、值已去掉两端空白、名字保留请求方的大小写），不是请求方发来的原始字节。
