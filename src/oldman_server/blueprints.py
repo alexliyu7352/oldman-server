@@ -6,7 +6,6 @@ from collections import defaultdict
 from collections.abc import Iterable, Iterator, MutableSequence
 from copy import deepcopy
 from functools import partial, wraps
-from inspect import isfunction
 from types import SimpleNamespace
 from typing import (
     TYPE_CHECKING,
@@ -34,6 +33,15 @@ if TYPE_CHECKING:
     from oldman_server import OldmanServer
 
 
+def _is_handler(value) -> bool:
+    """Whether a registration method was given its handler: a function, or
+    whatever else can be called (a method, a partial, a Middleware that another
+    decorator returned), but the exception classes that exception() takes."""
+    return callable(value) and not (
+        isinstance(value, type) and issubclass(value, BaseException)
+    )
+
+
 def lazy(func, as_decorator=True):
     """Make a registration method of Blueprint record a future and, on a
     blueprint that is already registered, apply it to every registration.
@@ -50,7 +58,7 @@ def lazy(func, as_decorator=True):
         # Called with the handler first (bp.middleware(fn, "request")), the
         # method records the future at once instead of returning a decorator.
         # Decided per call: the decorator is shared by every blueprint.
-        decorates = as_decorator and not (args and isfunction(args[0]))
+        decorates = as_decorator and not (args and _is_handler(args[0]))
 
         def wrapper(handler):
             bp._ensure_not_started()

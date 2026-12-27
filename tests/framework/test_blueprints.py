@@ -2,6 +2,8 @@ import asyncio
 import inspect
 import os
 
+from functools import partial
+
 import pytest
 
 from oldman_server.app import OldmanServer
@@ -402,6 +404,76 @@ def test_bp_middleware_with_route(app: OldmanServer):
     assert response.text == "OK"
 
 
+class Refuse:
+    def method(self, request):
+        return text("refused", status=401)
+
+    __call__ = method
+
+
+@pytest.mark.parametrize(
+    "refuse",
+    (
+        Refuse().method,
+        Refuse(),
+        partial(Refuse.method, None),
+    ),
+    ids=("method", "object", "partial"),
+)
+@pytest.mark.parametrize("on", ("on_request", "middleware", "group"))
+def test_bp_middleware_is_any_callable(app: OldmanServer, refuse, on):
+    blueprint = Blueprint("bp", url_prefix="/bp")
+
+    @blueprint.get("/")
+    def handler(request):
+        return text("secret")
+
+    if on == "group":
+        assert Blueprint.group(blueprint).on_request(refuse) is None
+    else:
+        getattr(blueprint, on)(refuse)
+    app.blueprint(blueprint)
+
+    _, response = app.test_client.get("/bp/")
+
+    assert (response.status, response.text) == (401, "refused")
+
+
+def test_bp_middleware_of_two_blueprints(app: OldmanServer):
+    one, two = (Blueprint(name, url_prefix=name) for name in ("one", "two"))
+
+    @one.on_request
+    @two.on_request
+    async def refuse(request):
+        return text("refused", status=401)
+
+    for blueprint in (one, two):
+        blueprint.get("/")(lambda request: text("secret"))
+        app.blueprint(blueprint)
+
+    for path in ("/one/", "/two/"):
+        _, response = app.test_client.get(path)
+        assert response.status == 401
+
+
+@pytest.mark.parametrize("error", (ValueError, asyncio.CancelledError))
+def test_bp_exception_handler_after_registration(app: OldmanServer, error):
+    blueprint = Blueprint("bp")
+
+    @blueprint.get("/")
+    def handler(request):
+        raise error
+
+    app.blueprint(blueprint)
+
+    @blueprint.exception(error)
+    def handled(request, exception):
+        return text("handled", status=409)
+
+    _, response = app.test_client.get("/")
+    assert (response.status, response.text) == (409, "handled")
+
+
 def test_bp_middleware_order(app: OldmanServer):
     blueprint = Blueprint("test_bp_middleware_order")
     order = []
@@ -561,6 +633,26 @@ def test_bp_listeners(app: OldmanServer):
     request, response = app.test_client.get("/")
 
     assert order == [1, 2, 3, 4, 5, 6]
+
+
+def test_bp_listener_is_any_callable(app: OldmanServer):
+    app.route("/")(lambda request: text(""))
+    blueprint = Blueprint("bp")
+    order = []
+
+    class Database:
+        async def open(self, app):
+            order.append("open")
+
+        def close(self, name, app):
+            order.append(name)
+
+    blueprint.before_server_start(Database().open)
+    blueprint.listener(partial(Database().close, "close"), "after_server_stop")
+    app.blueprint(blueprint)
+    app.test_client.get("/")
+
+    assert order == ["open", "close"]
 
 
 def test_bp_static(app: OldmanServer):
