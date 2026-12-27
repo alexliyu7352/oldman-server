@@ -476,6 +476,19 @@ class Request(Generic[sanic_type, ctx_type]):
             self._ctx = self.make_context()
         return self._ctx
 
+    @property
+    def has_ctx(self) -> bool:
+        """Whether the request has a context already.
+
+        Reading `ctx` creates it. Code that only wants to know what others
+        have put there, such as a check for a user that a middleware has set,
+        can ask this first and leave the context uncreated.
+
+        Returns:
+            bool: Whether `ctx` was created or set.
+        """
+        return self._ctx is not None
+
     def reset_response(self) -> None:
         """Reset the response object.
 

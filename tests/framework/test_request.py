@@ -283,6 +283,14 @@ def test_request_cacheable(method, cacheable):
     assert request.is_cacheable is cacheable
 
 
+def test_has_ctx_creates_no_context():
+    request = Request(b"/", {}, None, "GET", None, None)
+    assert request.has_ctx is False
+    assert request.has_ctx is False
+    request.ctx.user = "someone"
+    assert request.has_ctx is True
+
+
 def test_custom_ctx():
     class CustomContext:
         FOO = "foo"
