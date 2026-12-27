@@ -28,6 +28,8 @@ class MiddlewareMixin(metaclass=AppMeta):
         apply: bool = True,
         *,
         priority: int = 0,
+        needs_cookie: str | None = None,
+        needs_ctx: str | None = None,
     ) -> MiddlewareType: ...
 
     @overload
@@ -38,6 +40,8 @@ class MiddlewareMixin(metaclass=AppMeta):
         apply: bool = True,
         *,
         priority: int = 0,
+        needs_cookie: str | None = None,
+        needs_ctx: str | None = None,
     ) -> Callable[[MiddlewareType], MiddlewareType]: ...
 
     def middleware(
@@ -47,6 +51,8 @@ class MiddlewareMixin(metaclass=AppMeta):
         apply: bool = True,
         *,
         priority: int = 0,
+        needs_cookie: str | None = None,
+        needs_ctx: str | None = None,
     ) -> MiddlewareType | Callable[[MiddlewareType], MiddlewareType]:
         """Decorator for registering middleware.
 
@@ -69,6 +75,10 @@ class MiddlewareMixin(metaclass=AppMeta):
                 later among response middleware (the outer layer). Equal
                 priorities keep registration order for request middleware
                 and the reverse for response middleware. Defaults to `0`.
+            needs_cookie (str | None): Call request middleware only for
+                requests with this cookie (see `on_request`).
+            needs_ctx (str | None): Call response middleware only when
+                `request.ctx` has this name (see `on_response`).
 
         Returns:
             Union[Callable, Callable[[Callable], Callable]]: The decorated
@@ -86,12 +96,13 @@ class MiddlewareMixin(metaclass=AppMeta):
         def register_middleware(middleware, attach_to="request"):
             nonlocal apply
 
-            location = (
-                MiddlewareLocation.REQUEST
-                if attach_to == "request"
-                else MiddlewareLocation.RESPONSE
+            middleware = Middleware(
+                middleware,
+                MiddlewareLocation[attach_to.upper()],
+                priority,
+                needs_cookie,
+                needs_ctx,
             )
-            middleware = Middleware(middleware, location, priority=priority)
             future_middleware = FutureMiddleware(middleware, attach_to)
             self._future_middleware.append(future_middleware)
             if apply:
@@ -108,7 +119,9 @@ class MiddlewareMixin(metaclass=AppMeta):
                 register_middleware, attach_to=middleware_or_request
             )
 
-    def on_request(self, middleware=None, *, priority=0) -> MiddlewareType:
+    def on_request(
+        self, middleware=None, *, priority=0, needs_cookie: str | None = None
+    ) -> MiddlewareType:
         """Register a middleware to be called before a request is handled.
 
         This is the same as *@app.middleware('request')*.
@@ -116,6 +129,13 @@ class MiddlewareMixin(metaclass=AppMeta):
         Args:
             middleware (Callable, optional): A callable that takes in a
                 request. Defaults to `None`.
+            priority (int, optional): See `middleware`. Defaults to `0`.
+            needs_cookie (str | None): The name of a cookie, as the client
+                sends it (`request.cookies.session_id` reads `session-id`).
+                The middleware is not called for a request without it, which
+                costs next to nothing. It may still be called when the `Cookie`
+                header only contains the name elsewhere, so it has to look for
+                itself.
 
         Returns:
             Callable: The decorated middleware function or a partial function
@@ -126,16 +146,31 @@ class MiddlewareMixin(metaclass=AppMeta):
             @app.on_request
             async def custom_middleware(request):
                 request.ctx.custom = 'value'
+
+            @app.on_request(needs_cookie="session_id")
+            async def load_session(request):
+                if session_id := request.cookies.get("session_id"):
+                    request.ctx.session = await load(session_id)
             ```
         """
         if callable(middleware):
-            return self.middleware(middleware, "request", priority=priority)
+            return self.middleware(
+                middleware,
+                "request",
+                priority=priority,
+                needs_cookie=needs_cookie,
+            )
         else:
             return partial(  # type: ignore
-                self.middleware, attach_to="request", priority=priority
+                self.middleware,
+                attach_to="request",
+                priority=priority,
+                needs_cookie=needs_cookie,
             )
 
-    def on_response(self, middleware=None, *, priority=0):
+    def on_response(
+        self, middleware=None, *, priority=0, needs_ctx: str | None = None
+    ):
         """Register a middleware to be called after a response is created.
 
         This is the same as *@app.middleware('response')*.
@@ -143,6 +178,13 @@ class MiddlewareMixin(metaclass=AppMeta):
         Args:
             middleware (Callable, optional): A callable that takes in a
                 request and response. Defaults to `None`.
+            priority (int, optional): See `middleware`. Defaults to `0`.
+            needs_ctx (str | None): The name of an attribute of `request.ctx`.
+                The middleware is not called when nothing has set it by the
+                time it would run, which costs next to nothing; values that a
+                context works out when they are read do not count until then.
+                With a context that is not a `types.SimpleNamespace`, as the
+                default one is, it is called whenever there is a context.
 
         Returns:
             Callable: The decorated middleware function or a partial function
@@ -153,13 +195,22 @@ class MiddlewareMixin(metaclass=AppMeta):
             @app.on_response
             async def custom_middleware(request, response):
                 response.headers['X-Server'] = 'oldman-server'
+
+            @app.on_response(needs_ctx="session")
+            async def save_session(request, response):
+                await save(request.ctx.session)
             ```
         """
         if callable(middleware):
-            return self.middleware(middleware, "response", priority=priority)
+            return self.middleware(
+                middleware, "response", priority=priority, needs_ctx=needs_ctx
+            )
         else:
             return partial(
-                self.middleware, attach_to="response", priority=priority
+                self.middleware,
+                attach_to="response",
+                priority=priority,
+                needs_ctx=needs_ctx,
             )
 
     def finalize_middleware(self) -> None:
@@ -194,6 +245,11 @@ class MiddlewareMixin(metaclass=AppMeta):
                 self.response_middleware,  # type: ignore
                 self.named_response_middleware.get(route.name, deque()),  # type: ignore  # noqa: E501
                 location=MiddlewareLocation.RESPONSE,
+            )
+            # Whether the native host is to look for cookies before any of them.
+            route.extra.needs_cookie = any(
+                middleware.needs_cookie is not None
+                for middleware in request_middleware
             )
             route.extra.request_middleware = deque(
                 sorted(

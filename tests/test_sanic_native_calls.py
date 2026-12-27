@@ -1,6 +1,8 @@
 """The flat path's native calls must leave the same state as the Python they replace."""
 import asyncio
+from collections import deque
 import random
+from types import SimpleNamespace
 
 from httptools import parse_url
 from httptools.parser.errors import HttpParserInvalidURLError
@@ -9,6 +11,7 @@ from oldman_server import Blueprint, OldmanServer
 from oldman_server.compat import Header
 from oldman_server.exceptions import BadURL, URITooLong
 from oldman_server.http.constants import Stage
+from oldman_server.middleware import Middleware, MiddlewareLocation
 from oldman_server.response import HTTPResponse, empty, html, json, raw, redirect, text
 import uvloop
 
@@ -20,6 +23,7 @@ from oldman_server.request.types import _plain_target, _read_target
 from oldman_server.routing.route import Route
 
 _UNSET = object()
+REQUEST, RESPONSE = MiddlewareLocation
 
 
 def native(method, target, body=b"", http_version="1.1"):
@@ -174,6 +178,7 @@ def test_sanic_prepare_makes_the_type_of_request_it_is_given():
 
 
 FINISHED_FOR = OldmanServer("finished_for", configure_logging=False)  # without middleware
+ASKED = OldmanServer("asked", configure_logging=False)
 
 
 def made(response, max_body=1 << 20, method="GET"):
@@ -368,6 +373,150 @@ def test_sanic_finish_changes_nothing_it_does_not_finish(case):
     assert request.sanic_finish(made_request, exchange, response) == 0
     after = state(made_request, exchange, response) if case != "not a response" else state(made_request, exchange)
     assert after == before
+
+
+class Context(SimpleNamespace):
+    def __getattr__(self, name):
+        raise RuntimeError("nobody may ask for this")
+
+
+class Subclass(Middleware):
+    __slots__ = ()
+
+
+class Refuses:
+    def __bool__(self):
+        raise RuntimeError("neither empty nor not")
+
+
+@pytest.mark.parametrize("ctx", [
+    None, SimpleNamespace(), SimpleNamespace(a=None), SimpleNamespace(b=1), SimpleNamespace(a=1, b=1),
+    Context(), Context(a=1), {"a": 1}, object()], ids=repr)
+@pytest.mark.parametrize("needs", [
+    (), ("a",), ("b", "a"), ("a", "a"), (None,), ("a", None), ("a", "function"), ("a", "subclass")], ids=str)
+@pytest.mark.parametrize("where", ["application", "route", "both"])
+def test_sanic_finish_asks_which_response_middleware_is_called(ctx, needs, where):
+    """As the Python path asks each in turn, with Middleware.finds_ctx."""
+    def leave(request, response): ...
+    middleware = [leave if name == "function" else Subclass(leave, RESPONSE, needs_ctx="a") if name == "subclass"
+                  else Middleware(leave, RESPONSE, needs_ctx=name) for name in needs]
+    request, made_request, exchange, response = made(text("body"))
+    made_request.app = ASKED
+    made_request._ctx = ctx
+    ASKED.response_middleware = deque(middleware if where != "route" else ())
+    if where != "application":
+        made_request.route = Route(FINISHED_FOR.router, "/finish", "finish", lambda request: None, ["GET"])
+        made_request.route.extra.response_middleware = deque(middleware)
+    if where == "both" and middleware:  # that of the route alone counts, if there is any
+        ASKED.response_middleware = deque([leave])
+
+    def called(item):
+        return type(item) is not Middleware or item.needs_ctx is None or item.finds_ctx(made_request)
+    before = state(made_request, exchange, response)
+    finished = request.sanic_finish(made_request, exchange, response)
+    assert finished == (not any(map(called, middleware)))
+    assert finished or state(made_request, exchange, response) == before
+
+
+def leaves(request, response): ...
+
+
+@pytest.mark.parametrize("collection", [5, Refuses(), {leaves}, ()], ids=["no collection", "refuses", "set", "empty"])
+def test_sanic_finish_leaves_middleware_it_cannot_read_to_the_python_path(collection):
+    request, made_request, exchange, response = made(text("body"))
+    made_request.app = ASKED
+    ASKED.response_middleware = collection
+    assert request.sanic_finish(made_request, exchange, response) == (collection == ())
+
+
+@pytest.mark.parametrize("change", ["collection", "context", "name"])
+def test_sanic_finish_while_python_code_changes_what_it_reads(change):
+    """What it looks at can lose its last reference while the names are compared."""
+    def needed():
+        return "".join(["miss", "ing"])  # a new one each time
+
+    def lose():
+        if change == "collection":
+            ASKED.response_middleware = None
+        elif change == "context":
+            made_request._ctx = None
+        else:
+            middleware.needs_ctx = None
+        made_request.stream = [bytes([255] * size) for size in range(8, 72) for _ in range(20)]  # in its place
+
+    class Changing:
+        def __len__(self):
+            return 20
+
+        def __getitem__(self, index):
+            lose()
+            return Middleware(leaves, RESPONSE, needs_ctx=needed())
+
+    class Name(str):
+        def __hash__(self):
+            return hash("missing")
+
+        def __eq__(self, other):
+            if finishing:
+                compared.append(type(other))
+                lose()
+            return False
+    compared = []
+    for _ in range(50):
+        finishing = False
+        request, made_request, exchange, response = made(text("body"))
+        made_request.app = ASKED
+        made_request._ctx = SimpleNamespace()
+        if change == "collection":
+            ASKED.response_middleware = Changing()
+        else:
+            vars(made_request._ctx).update({Name("a"): 1, Name("b"): 1})
+            middleware = Middleware(leaves, RESPONSE, needs_ctx=needed())
+            ASKED.response_middleware = deque([middleware] * 5)
+        finishing = True
+        request.sanic_finish(made_request, exchange, response)
+    assert set(compared) <= {str} and bool(compared) == (change != "collection")
+
+
+def test_sanic_calls_asks_which_request_middleware_is_called():
+    """As the Python path asks each in turn, with Middleware.finds_cookie."""
+    choose = random.Random(20261227)
+    names = "a", "session_id", "ession", "日", None
+    parts = (b"a", b"session_id", b"ession", "日".encode(), b"=", b"=", b";", b"; ", b" ", b"__Host-", b"\xe6", b"1")
+
+    def leave(request): ...
+
+    def item(name):
+        return choose.choice([leave, Subclass(leave, REQUEST, needs_cookie="a")]) if name is None \
+            else Middleware(leave, REQUEST, needs_cookie=choose.choice([name] * 9 + [None]))
+    seen = {True: 0, False: 0}
+    for _ in range(20000):
+        headers = [(choose.choice([b"Cookie", b"cookie", b"X-Cookie"]), b"".join(choose.choices(parts, k=choose.randrange(6))))
+                   for _ in range(choose.randrange(4))]
+        request = ApplicationRequest("GET", b"/", tuple(headers), b"", http_version="1.1",
+                                     client=("127.0.0.1", 40000), server=("127.0.0.1", 8000))
+        made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
+        middleware = deque(item(choose.choice(names[:4] * 5 + names)) for _ in range(choose.randrange(3)))
+        calls = request.sanic_calls(made_request, middleware)
+        assert made_request._headers is host._NATIVE_UNSET  # asked without making anything
+        asked = any(type(each) is not Middleware or each.needs_cookie is None or each.finds_cookie(made_request)
+                    for each in middleware)
+        ascii_only = all(getattr(each, "needs_cookie", None) != "日" for each in middleware)
+        assert calls == asked or (calls and not ascii_only), headers
+        seen[calls] += 1
+        # The headers were read (or changed) since: each is to be asked.
+        assert request.sanic_calls(made_request, middleware) == bool(middleware)
+    assert min(seen.values()) > 2000
+    for collection in (5, None, Refuses(), {leave}):
+        assert request.sanic_calls(made_request, collection)
+    # Cookies that other middleware has put there, while the headers are unread.
+    made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
+    needs = [Middleware(leave, REQUEST, needs_cookie="brought")]
+    assert not request.sanic_calls(made_request, needs)
+    made_request.parsed_cookies = {"brought": "1"}
+    assert request.sanic_calls(made_request, needs)
+    with pytest.raises(TypeError):
+        request.sanic_calls(object(), ())
 
 
 def assigned(headers):

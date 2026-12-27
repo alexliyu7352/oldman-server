@@ -510,6 +510,8 @@ class OldmanServer(
         attach_to: str = "request",
         *,
         priority: Default | int = _default,
+        needs_cookie: str | None = None,
+        needs_ctx: str | None = None,
     ) -> MiddlewareType | Middleware:
         """Register a middleware to be called before a request is handled.
 
@@ -519,6 +521,10 @@ class OldmanServer(
                 Defaults to `'request'`.
             priority (int): The priority level of the middleware.
                 Lower numbers are executed first. Defaults to `0`.
+            needs_cookie (str | None): Call request middleware only for
+                requests with this cookie (see `on_request`).
+            needs_ctx (str | None): Call response middleware only when
+                `request.ctx` has this name (see `on_response`).
 
         Returns:
             Union[Callable, Callable[[Callable], Callable]]: The decorated
@@ -528,18 +534,13 @@ class OldmanServer(
         retval = middleware
         location = MiddlewareLocation[attach_to.upper()]
 
-        if not isinstance(middleware, Middleware):
-            middleware = Middleware(
-                middleware,
-                location=location,
-                priority=priority if isinstance(priority, int) else 0,
-            )
-        elif middleware.priority != priority and isinstance(priority, int):
-            middleware = Middleware(
-                middleware.func,
-                location=middleware.location,
-                priority=priority,
-            )
+        middleware = Middleware.of(
+            middleware,
+            location,
+            priority if isinstance(priority, int) else None,
+            needs_cookie,
+            needs_ctx,
+        )
 
         if location is MiddlewareLocation.REQUEST:
             if middleware not in self.request_middleware:
@@ -576,18 +577,11 @@ class OldmanServer(
         retval = middleware
         location = MiddlewareLocation[attach_to.upper()]
 
-        if not isinstance(middleware, Middleware):
-            middleware = Middleware(
-                middleware,
-                location=location,
-                priority=priority if isinstance(priority, int) else 0,
-            )
-        elif middleware.priority != priority and isinstance(priority, int):
-            middleware = Middleware(
-                middleware.func,
-                location=middleware.location,
-                priority=priority,
-            )
+        middleware = Middleware.of(
+            middleware,
+            location,
+            priority if isinstance(priority, int) else None,
+        )
 
         if location is MiddlewareLocation.REQUEST:
             for _rn in route_names:
@@ -1668,6 +1662,13 @@ class OldmanServer(
         request._request_middleware_started = True
 
         for middleware in middleware_collection:
+            if (
+                type(middleware) is Middleware
+                and middleware.needs_cookie is not None
+                and not middleware.finds_cookie(request)
+            ):
+                continue
+
             await self.dispatch(
                 "http.middleware.before",
                 inline=True,
@@ -1700,6 +1701,13 @@ class OldmanServer(
         self, request, response, middleware_collection
     ):  # no cov
         for middleware in middleware_collection:
+            if (
+                type(middleware) is Middleware
+                and middleware.needs_ctx is not None
+                and not middleware.finds_ctx(request)
+            ):
+                continue
+
             await self.dispatch(
                 "http.middleware.before",
                 inline=True,

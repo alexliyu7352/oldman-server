@@ -458,6 +458,9 @@ struct SanicTypes {
     // Whose response middleware runs: the route's, or else the application's.
     PyTypeObject *route = nullptr, *app = nullptr;
     Py_ssize_t extra = 0, response_middleware = 0;
+    // What a Middleware needs to be called, and types.SimpleNamespace.
+    PyTypeObject *middleware = nullptr, *plain_context = nullptr;
+    Py_ssize_t needs_cookie = 0, needs_ctx = 0;
     struct {
         Py_ssize_t body, content_type, status, headers, stream, cookies;
     } h;  // a JSONResponse's too, but its body
@@ -487,15 +490,16 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
                      py::handle current, py::handle http_response,
                      py::handle json_response, py::handle stage_idle, py::handle sent_types,
                      py::handle sent_content_type, py::handle parse_url, py::handle json_dumps,
-                     py::handle not_found, py::handle route, py::handle app) {
+                     py::handle not_found, py::handle route, py::handle app, py::handle middleware) {
     if (!PyType_Check(request.ptr()) || !PyType_Check(exchange.ptr())
             || !PyContextVar_CheckExact(current.ptr()) || !PyType_Check(http_response.ptr())
             || !PyType_Check(json_response.ptr()) || !PyDict_CheckExact(sent_types.ptr())
             || !PyCallable_Check(sent_content_type.ptr()) || !PyCallable_Check(parse_url.ptr())
-            || !PyExceptionClass_Check(not_found.ptr()) || !PyType_Check(route.ptr()) || !PyType_Check(app.ptr()))
+            || !PyExceptionClass_Check(not_found.ptr()) || !PyType_Check(route.ptr()) || !PyType_Check(app.ptr())
+            || !PyType_Check(middleware.ptr()))
         throw py::type_error("set_sanic_types(Request, _BufferedExchange, unset, Stage.HANDLER, ContextVar, "
                              "HTTPResponse, JSONResponse, Stage.IDLE, dict, _sent_content_type, parse_url, "
-                             "json_dumps, NotFound, Route, OldmanServer)");
+                             "json_dumps, NotFound, Route, OldmanServer, Middleware)");
     auto* r = reinterpret_cast<PyTypeObject*>(request.ptr());
     auto* x = reinterpret_cast<PyTypeObject*>(exchange.ptr());
     auto* h = reinterpret_cast<PyTypeObject*>(http_response.ptr());
@@ -546,6 +550,10 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.app = reinterpret_cast<PyTypeObject*>(keep(app));
     sanic.extra = slot_offset(sanic.route, "extra");
     sanic.response_middleware = slot_offset(sanic.app, "response_middleware");
+    sanic.middleware = reinterpret_cast<PyTypeObject*>(keep(middleware));
+    sanic.needs_cookie = slot_offset(sanic.middleware, "needs_cookie");
+    sanic.needs_ctx = slot_offset(sanic.middleware, "needs_ctx");
+    sanic.plain_context = reinterpret_cast<PyTypeObject*>(keep(py::module_::import("types").attr("SimpleNamespace")));
     probe::routes::requests = {sanic.request, sanic.r.target, sanic.r.method, sanic.r.app, sanic.r.route,
                                sanic.r.match_info, sanic.r.body, sanic.r.stream, keep(not_found), sanic.exchange,
                                {sanic.x.body, sanic.x.request_body, sanic.x.more_body, sanic.x.request_max_size}};
@@ -1144,25 +1152,70 @@ int cors_code(PyObject* request) {
     return value < 0 || value > INT_MAX >> 8 ? -1 : static_cast<int>(value);
 }
 
+// Whether one of a collection of middleware is called: not if each needs something
+// (the name in its slot `needs`) that `finds` does not find. Also when it cannot be
+// told here: the Python path then asks each, and raises where it raises.
+// Everything is held: Python code that runs meanwhile can replace it.
+template <typename Finds>
+bool calls_one(PyObject* collection, Py_ssize_t needs, const Finds& finds) {
+    const auto middleware = py::reinterpret_borrow<py::object>(collection);
+    const Py_ssize_t count = PySequence_Size(middleware.ptr());
+    for (Py_ssize_t i = 0; i < count; ++i) {
+        auto item = py::reinterpret_steal<py::object>(PySequence_GetItem(middleware.ptr(), i));
+        const auto name = py::reinterpret_borrow<py::object>(
+            item && Py_TYPE(item.ptr()) == sanic.middleware ? slot(item.ptr(), needs) : nullptr);
+        if (name && !name.is_none() && !finds(name.ptr())) continue;
+        PyErr_Clear();
+        return true;
+    }
+    if (count < 0) PyErr_Clear();
+    return count < 0;
+}
+
 // Whether response middleware may run for a request: (request.route and
 // request.route.extra.response_middleware) or app.response_middleware. Also when
 // it cannot be told here.
 bool has_response_middleware(PyObject* request) {
-    auto some = [](PyObject* middleware) {
-        const int truth = middleware ? PyObject_IsTrue(middleware) : -1;
-        if (truth < 0) PyErr_Clear();
-        return truth != 0;
-    };
     static PyObject* const name = PyUnicode_InternFromString("response_middleware");
-    auto* app = slot(request, sanic.r.app);
+    const auto app = py::reinterpret_borrow<py::object>(slot(request, sanic.r.app));
     auto* route = slot(request, sanic.r.route);
-    if (!route || !app || !PyObject_TypeCheck(app, sanic.app)) return true;
+    if (!route || !app || !PyObject_TypeCheck(app.ptr(), sanic.app)) return true;
+    // Middleware.finds_ctx(), which takes 2000 instructions to ask.
+    const auto ctx = py::reinterpret_borrow<py::object>(slot(request, sanic.r.ctx));
+    const auto finds = [&ctx](PyObject* needed) {
+        if (ctx.is_none()) return false;
+        if (!ctx || !PyObject_TypeCheck(ctx.ptr(), sanic.plain_context)) return true;
+        auto names = py::reinterpret_steal<py::object>(PyObject_GenericGetDict(ctx.ptr(), nullptr));
+        return !names || PyDict_Contains(names.ptr(), needed) != 0;
+    };
     if (route != Py_None) {
         auto* extra = extra_of(route);
         auto own = py::reinterpret_steal<py::object>(extra && name ? PyObject_GetAttr(extra, name) : nullptr);
-        if (some(own.ptr())) return true;
+        const int some = own ? PyObject_IsTrue(own.ptr()) : -1;
+        if (some < 0) PyErr_Clear();
+        if (some) return some < 0 || calls_one(own.ptr(), sanic.needs_ctx, finds);
     }
-    return some(slot(app, sanic.response_middleware));
+    return calls_one(slot(app.ptr(), sanic.response_middleware), sanic.needs_ctx, finds);
+}
+
+// request.sanic_calls(request, middleware): whether one of these request middleware
+// is called. Middleware.finds_cookie() (as many instructions again), while nobody
+// has read the headers or the cookies, which may have been changed since.
+PyObject* request_sanic_calls(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
+    if (nargs != 2 || !sanic.request || !PyObject_TypeCheck(args[0], sanic.request)) {
+        PyErr_SetString(PyExc_TypeError, "sanic_calls(request, middleware)");
+        return nullptr;
+    }
+    const bool as_sent = slot(args[0], sanic.r.headers) == sanic.unset
+        && slot(args[0], sanic.r.parsed_cookies) == Py_None;
+    return PyBool_FromLong(calls_one(args[1], sanic.needs_cookie, [&](PyObject* needed) {
+        if (!as_sent || !PyUnicode_Check(needed) || !PyUnicode_IS_ASCII(needed)) return true;
+        const std::string_view name(reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(needed)),
+                                    static_cast<size_t>(PyUnicode_GET_LENGTH(needed)));
+        static PyObject* const header = PyUnicode_InternFromString("cookie");
+        const auto cookies = request_of(self).find_header(header);  // the first, as get_cookies()
+        return cookies && cookies->find(name) != std::string_view::npos;
+    }));
 }
 
 // request.sanic_finish(request, exchange, response, engine=None): the flat path's
@@ -1353,6 +1406,8 @@ PyMethodDef request_methods[] = {
     {"sanic_send", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_finish<true>)),
      METH_FASTCALL, nullptr},
     {"sanic_finish", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_finish<false>)),
+     METH_FASTCALL, nullptr},
+    {"sanic_calls", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_calls)),
      METH_FASTCALL, nullptr},
     {"sanic_prepare", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_prepare)),
      METH_FASTCALL, nullptr},

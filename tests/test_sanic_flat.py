@@ -78,6 +78,17 @@ def build(name, log, kept, signals=False):
     def bp_enter(request):
         log.append(("bp", request.path))
 
+    # Called only when they find what they need.
+    @app.on_request(needs_cookie="session_id")
+    async def load(request):
+        log.append(("load", request.path))
+        request.ctx.session = request.cookies["session_id"]
+
+    @app.on_response(needs_ctx="session", priority=1)
+    def save(request, response):
+        log.append(("save", request.path, request.ctx.session))
+        response.headers["x-saved"] = "1"
+
     @bp.get("/item/<value:int>")
     async def item(request, value):
         return json({"value": value, "args": request.args})
@@ -197,6 +208,9 @@ REQUESTS = [
 ]
 
 
+COOKIE = ((b"Cookie", b"a=1; session_id=2"),)
+
+
 def run_all(flat, signals=False):
     log, kept = [], []
 
@@ -208,11 +222,12 @@ def run_all(flat, signals=False):
         assert adapter._flat  # The fixture uses only features the flat path covers.
         adapter._flat = flat
         results = []
-        for method, target, body in REQUESTS:
-            try:
-                results.append(await adapter(native(method, target, body)))
-            except Exception as error:  # Compare escaping failures too.
-                results.append(("raised", type(error).__name__, str(error)))
+        for headers in ((), COOKIE):
+            for method, target, body in REQUESTS:
+                try:
+                    results.append(await adapter(native(method, target, body, headers)))
+                except Exception as error:  # Compare escaping failures too.
+                    results.append(("raised", type(error).__name__, str(error)))
         return results
 
     results = uvloop.run(scenario())
@@ -224,8 +239,9 @@ def test_flat_path_matches_generic_handle_request(signals):
     flat, flat_log, flat_kept = run_all(True, signals)
     generic, generic_log, generic_kept = run_all(False, signals)
     assert flat_kept == generic_kept
-    assert flat_kept == [[("content-type", "application/json")], []]
-    for request, left, right in zip(REQUESTS, flat, generic, strict=True):
+    assert flat_kept == [[("content-type", "application/json")], [],
+                         [("x-saved", "1"), ("content-type", "application/json")], [("x-saved", "1")]]
+    for request, left, right in zip(REQUESTS * 2, flat, generic, strict=True):
         assert left == right, request
     assert flat_log == generic_log
     # Spot-check that the fixture exercises what it claims.

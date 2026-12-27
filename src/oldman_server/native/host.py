@@ -1116,11 +1116,17 @@ class NativeApplication:
                     if middleware:
                         # ---- OldmanServer._run_request_middleware ----
                         request._request_middleware_started = True
+                        if extra.needs_cookie and not native.sanic_calls(request, middleware):
+                            middleware = ()  # each needs a cookie that is not there
                         for item in middleware:
+                            if type(item) is Middleware:
+                                if item.needs_cookie is not None and not item.finds_cookie(request):
+                                    continue
+                                item = item.func
                             await app.dispatch("http.middleware.before", inline=True,
                                                context={"request": request, "response": None},
                                                condition={"attach_to": "request"})
-                            result = item.func(request) if type(item) is Middleware else item(request)
+                            result = item(request)
                             if type(result) is CoroutineType or (
                                     type(result) not in _NOT_AWAITABLE and isawaitable(result)):
                                 result = await result
@@ -1196,11 +1202,14 @@ class NativeApplication:
                                 # as with the original assignment of its result.
                                 final = response
                                 for item in middleware:
+                                    if type(item) is Middleware:
+                                        if item.needs_ctx is not None and not item.finds_ctx(request):
+                                            continue
+                                        item = item.func
                                     await app.dispatch("http.middleware.before", inline=True,
                                                        context={"request": request, "response": final},
                                                        condition={"attach_to": "response"})
-                                    result = (item.func(request, final) if type(item) is Middleware
-                                              else item(request, final))
+                                    result = item(request, final)
                                     if type(result) is CoroutineType or (
                                             type(result) not in _NOT_AWAITABLE
                                             and isawaitable(result)):
@@ -1753,7 +1762,7 @@ async def serve(app, config):
 # sanic_finish handle them.
 _native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER,
                         Request._current, HTTPResponse, JSONResponse, Stage.IDLE, _SENT_CONTENT_TYPES,
-                        _sent_content_type, parse_url, json_dumps, NotFound, Route, OldmanServer)
+                        _sent_content_type, parse_url, json_dumps, NotFound, Route, OldmanServer, Middleware)
 # The lookups in request.headers that a program makes most are native too.
 _native.set_header_lookups(NativeHeaders)
 Request.headers = Request.headers.getter(_native.request_headers)

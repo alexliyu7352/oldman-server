@@ -1025,30 +1025,32 @@ class BlueprintGroup(bpg_base):
             return register_middleware_for_blueprints(fn)
         return register_middleware_for_blueprints
 
-    def on_request(self, middleware=None):
+    def on_request(self, middleware=None, **kwargs):
         """Convenience method to register a request middleware for all blueprints in the group.
 
         Args:
             middleware (Optional): Optional positional Parameters to be use middleware
+            **kwargs (Optional): Those of `Blueprint.on_request`
 
         Returns:
             Partial function to apply the middleware
         """  # noqa: E501
         if callable(middleware):
-            return self.middleware(middleware, "request")
+            return self.middleware(middleware, "request", **kwargs)
         else:
-            return partial(self.middleware, attach_to="request")
+            return partial(self.middleware, attach_to="request", **kwargs)
 
-    def on_response(self, middleware=None):
+    def on_response(self, middleware=None, **kwargs):
         """Convenience method to register a response middleware for all blueprints in the group.
 
         Args:
             middleware (Optional): Optional positional Parameters to be use middleware
+            **kwargs (Optional): Those of `Blueprint.on_response`
 
         Returns:
             Partial function to apply the middleware
         """  # noqa: E501
         if callable(middleware):
-            return self.middleware(middleware, "response")
+            return self.middleware(middleware, "response", **kwargs)
         else:
-            return partial(self.middleware, attach_to="response")
+            return partial(self.middleware, attach_to="response", **kwargs)
