@@ -6,7 +6,7 @@ A full comparison of oldman-server with stock Sanic 25.12.1 on the same machine 
 
 ## At a glance
 
-All of it was measured on 2026-12-24 with oldman-server 0.1.3, its native extension built like the released wheels: the static files at `630c89c`, everything else at `b84cd34`, which differs only in how files are served. The load client has every core that the server leaves free; up to 0.1.1 it had 3, which limited the fastest services, so absolute RPS cannot be compared with earlier versions of this page.
+The table was measured on 2026-12-24 with oldman-server 0.1.3, its native extension built like the released wheels: the static files at `630c89c`, everything else at `b84cd34`, which differs only in how files are served. The load client has every core that the server leaves free; up to 0.1.1 it had 3, which limited the fastest services, so absolute RPS cannot be compared with earlier versions of this page.
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |
 |---|---:|---:|---:|
@@ -40,6 +40,8 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 `f8a9c38`–`0fffb4e`, up to the 0.1.1 release: in same-thread mode, the requests that arrive together are parsed together, their handlers run one after the other, and the answers are written together; a request's header fields are kept in one block of memory; CPUs are allocated by physical core (see [CPU allocation](native-host.md#cpu-allocation)); the released wheels are compiled with the profile of a training run. The three ratios with 4 workers went from 2.49 / 2.59 / 1.78 to 3.13 / 3.21 / 1.86; the single process, which hands requests between threads, gained little (2.12 / 2.04 / 1.42). With the server on 2 fully loaded CPUs, a request through the framework went from 13.6 to 10.4 µs and the bare function from 9.1 to 8.5 µs.
 
 `0fffb4e`–`630c89c`, the 0.1.2 and 0.1.3 releases: the route of every ordinary request is found in C++, whatever the types of its parameters (regular expressions included), and so is the absence of a route. A request gets its route, its parameters and its body, if that has arrived, in one native call; plain responses are made natively; a request body is copied once instead of twice, into memory that is used again. The path of a static file is resolved once instead of twice, and its size and time are read on the way instead of by a file thread. Compared side by side with 0.1.1 (both builds taking turns every 0.2 seconds on the same CPUs), a same-thread worker uses 31% less CPU per request when every request asks for a different URL, 8% less for small JSON, 5% less for the echo and 8% less for the 1 ms timer. With a shard thread, the Python thread uses 24%, 8% and 5% less for the first three. A 4 KiB static file takes 21% less CPU per request, a 256 KiB one 15% less.
+
+The 0.1.4 to 0.1.6 releases did not change the speed of small JSON, of the echo, of different URLs or of the 1 ms timer (each compared side by side with the release before), so the table was not measured again. In 0.1.6, answers with headers of their own, applications with response middleware and routes with a CORS policy of their own are finished natively too, and middleware can be left out for the requests that it does not concern: see [0.1.6: headers, middleware and CORS](#016-headers-middleware-and-cors).
 
 ## Environment
 
@@ -197,6 +199,23 @@ oldman-server 0.1.3 with 576 connections, 3-second windows, two rounds in opposi
 - **To use a whole machine, run as many workers as it has cores.** Same-thread mode then answers 55–89% more requests than the best layout with shard threads.
 - The work divides differently for every handler. With one shard per worker, small JSON costs the Python thread and the shard about the same CPU, while the handler that computes costs the Python thread about 300 µs and the shard about 25 µs. A core reserved for the network is then mostly idle, and one such core could serve about twelve that run Python. In same-thread mode every core does whichever work is waiting, so no ratio has to be chosen.
 - Shard threads help when the number of workers is fixed and cores are left over: 9 workers with a shard each answer 28% more small JSON requests than 9 workers without, on twice the cores, but only 4% more when the handler computes.
+
+### 0.1.6: headers, middleware and CORS
+
+Measured on 2026-12-27 on the same server with one worker: in same-thread mode on one core with 64 connections, and with one shard thread on two cores with 128. Both versions were built twice, all services ran at the same time, and wrk went from one to the next every second, for seven rounds. The numbers are the averages of the two builds. Other programs used at most 0.36 CPUs of the server's cores.
+
+| Small JSON | 0.1.5 RPS | 0.1.6 RPS | Change | With a shard: 0.1.5 RPS | 0.1.6 RPS | Change |
+|---|---:|---:|---:|---:|---:|---:|
+| No middleware, no headers | 56,163 | 55,719 | −1% | 70,773 | 70,956 | 0% |
+| The answer has a header of its own | 31,168 | 49,441 | +59% | 37,143 | 63,798 | +72% |
+| Response middleware adds a header | 31,236 | 37,578 | +20% | — | — | — |
+| Session middleware, visitor without a session | 29,519 | 52,852 | +79% | 35,439 | 68,356 | +93% |
+| CORS for the application, request with `Origin` | 47,227 | 52,479 | +11% | 63,547 | 69,367 | +9% |
+| Route with a CORS policy of its own, request with `Origin` | 38,248 | 52,460 | +37% | 60,704 | 67,649 | +11% |
+
+- **The session** is one middleware that reads a cookie and one that looks at `request.ctx` before the answer leaves. With 0.1.6 they are registered with `needs_cookie` and `needs_ctx`, so neither is called for this visitor; with 0.1.5 both are called for every request.
+- **What CORS costs**: without CORS, 0.1.6 answers the same requests with `Origin` at 54,754 RPS in same-thread mode and 70,990 with a shard. The policy of the application takes 4% and 2% of that, the policy of a route 4% and 5%.
+- **Everything else is as fast as before**: small JSON, the echo, a different URL in every request and the 1 ms timer differ by −1% to +3% between the versions. Two builds of the same code differ by up to 2%.
 
 ## Other Python frameworks (wrk)
 

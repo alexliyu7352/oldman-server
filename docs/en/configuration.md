@@ -78,7 +78,7 @@ Cross-origin resource sharing is collected at startup: the settings below are th
 - A route that writes its own CORS headers sets `cors=False`, and the server adds none.
 - Invalid settings (credentials with `"*"`, a malformed origin) raise `ValueError` when the application starts; WebSocket routes take no `cors=`.
 - The `CORS_*` settings are read when the application starts and stay the same while it serves. Changing them later has no effect, and `app.amend()` raises `ValueError` if they were changed within it; a route added there can have `cors=CORS(...)`. Listeners of `before_server_start` can still change them, within `app.amend()`.
-- With CORS off, nothing is done for it per request. Where a reverse proxy such as nginx is in front of the application, the headers can be added there instead, which leaves the application none of that work.
+- With CORS off, nothing is done for it per request. With CORS on, an application that returns small JSON answers handled 2–5% fewer requests per second when every request had an `Origin` ([measurement](benchmarks.md#016-headers-middleware-and-cors)). Where a reverse proxy such as nginx is in front of the application, let it add the headers and leave `CORS_ORIGINS` unset: the application then has none of that work.
 
 ```python
 from oldman_server import CORS, OldmanServer
