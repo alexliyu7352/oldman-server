@@ -11,6 +11,8 @@ from signal import SIG_IGN, SIGINT, SIGTERM, signal
 from threading import Thread
 from typing import Any
 
+from oldman_server.log import logger
+
 
 # prctl(2) option: the signal this process gets when its parent dies.
 PR_SET_PDEATHSIG = 1
@@ -19,9 +21,32 @@ PR_SET_PDEATHSIG = 1
 def start_shared_state() -> SyncManager:
     """Start the process that holds the workers' shared state (the worker
     manager's and the workers' state dict)."""
+    if multiprocessing.get_start_method() == "forkserver":
+        _keep_fork_server()
     manager = SyncManager()
     manager.start(_shared_state_process)
     return manager
+
+
+def _keep_fork_server() -> None:
+    """multiprocessing's fork server, which starts with the first process,
+    preloads what has it outlast a stop signal; what the application has it
+    preload stays."""
+    from multiprocessing.forkserver import _forkserver
+
+    ours, others = "oldman_server.worker.forkserver", _forkserver._preload_modules
+    if ours in others:
+        return
+    if _forkserver._forkserver_pid is not None:
+        logger.warning(
+            "multiprocessing's fork server was started before oldman-server. A "
+            "stop signal that reaches every process of the service, as from "
+            "systemd, ends it too, and the service may then not stop. Start "
+            "processes and managers of your own in a main_process_start "
+            "listener."
+        )
+        return
+    _forkserver.set_forkserver_preload([*others, ours])
 
 
 def _shared_state_process() -> None:
@@ -49,8 +74,7 @@ def signal_with_parent(signum: int) -> None:
         return
     if os.getppid() != parent.pid:
         # With the start method "forkserver" the parent is multiprocessing's
-        # server, which a stop signal for the service ends as well: the main
-        # process is waited for. (Or that is dead already.)
+        # server, and the main process is waited for. (Or that is dead already.)
         Thread(target=_wait_for, args=(parent, signum), daemon=True).start()
         return
     import ctypes

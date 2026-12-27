@@ -1036,6 +1036,120 @@ def test_every_process_ends_with_the_signals_for_a_service(tmp_path, method):
     assert session_gone(process.pid), [describe(pid) for pid in session_processes(process.pid)]
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("method", ["fork", "spawn", "forkserver"])
+def test_the_main_process_waits_for_workers_when_all_get_the_signal(tmp_path, method):
+    # multiprocessing's fork server alone tells when a worker has ended.
+    process = start(
+        tmp_path,
+        f"""
+        OldmanServer.start_method = {method!r}
+
+        @app.after_server_start
+        async def started(app):
+            print("worker started", flush=True)
+
+        @app.before_server_stop
+        async def stopping(app):
+            await asyncio.sleep(1)
+            print("worker stopping", app.m.state["state"], flush=True)
+        """,
+    )
+    try:
+        text = read_until(process, b"Worker ready", count=2).decode()
+        os.killpg(process.pid, signal.SIGTERM)
+        text += finish(process)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert text.count("worker stopping") == 2, text
+    assert text.rindex("worker stopping") < text.index("main process stopped"), text
+    assert "Traceback" not in text, text
+    assert process.returncode == 0, text
+    assert session_gone(process.pid), [describe(pid) for pid in session_processes(process.pid)]
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("preload", [None, ["json"], []])
+def test_processes_of_the_application_end_with_sigterm_under_forkserver(tmp_path, preload):
+    # The fork server ignores it, the processes that it starts do not.
+    process = start(
+        tmp_path,
+        f"""
+        import multiprocessing
+        import signal
+        import time
+
+        OldmanServer.start_method = "forkserver"
+        if {preload!r} is not None and __name__ == "__main__":
+            multiprocessing.set_forkserver_preload({preload!r})
+
+        def own():
+            time.sleep(60)
+
+        @app.main_process_ready
+        async def ready(app):
+            child = multiprocessing.Process(target=own)
+            child.start()
+            child.terminate()
+            child.join(10)
+            server = multiprocessing.forkserver._forkserver
+            ignored = [line.split()[1] for line in open(f"/proc/{{server._forkserver_pid}}/status")
+                       if line.startswith("SigIgn")][0]
+            print("child", child.exitcode, "ignores", bool(int(ignored, 16) >> signal.SIGTERM - 1 & 1),
+                  "preloads", server._preload_modules, flush=True)
+        """,
+    )
+    try:
+        text = read_until(process, b"preloads", count=1).decode()
+        text += read_until(process, b"Worker ready", count=2 - text.count("Worker ready")).decode()
+        os.kill(process.pid, signal.SIGTERM)
+        text += finish(process)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert "child -15 ignores True" in text, text
+    assert "oldman_server.worker.forkserver" in text, text
+    assert all(f"'{name}'" in text for name in preload or ()), text
+    assert "Traceback" not in text and process.returncode == 0, text
+
+
+@pytest.mark.parametrize("when", ["before", "in main_process_start"])
+def test_a_fork_server_that_runs_already_is_warned_about(tmp_path, when):
+    # It cannot be told to outlast a stop signal any more.
+    process = start(
+        tmp_path,
+        f"""
+        import multiprocessing
+
+        OldmanServer.start_method = "forkserver"
+
+        def own():
+            pass
+
+        def run_own(*_):
+            child = multiprocessing.Process(target=own)
+            child.start()
+            child.join()
+
+        if {when == "before"} and __name__ == "__main__":
+            multiprocessing.set_start_method("forkserver")
+            run_own()
+        else:
+            app.main_process_start(run_own)
+        """,
+    )
+    try:
+        text = read_until(process, b"Worker ready", count=2).decode()
+        os.kill(process.pid, signal.SIGTERM)
+        text += finish(process)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert ("fork server was started before" in text) == (when == "before"), text
+    assert "Traceback" not in text and process.returncode == 0, text
+
+
 @pytest.mark.parametrize("method", ["spawn", "forkserver"])
 def test_workers_end_when_the_main_process_is_killed(tmp_path, method):
     process = start(
