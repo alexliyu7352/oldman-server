@@ -1007,14 +1007,15 @@ void set_response_headers(py::handle header, py::handle known, py::handle cached
 }
 
 // keep_headers(headers): what a response keeps of the headers it is given until
-// they are read: a flat tuple for a dict of str, and otherwise a Header.
+// they are read: a flat tuple for a dict whose names are str, and otherwise a
+// Header, which refuses other names.
 PyObject* keep_headers(PyObject*, PyObject* headers) {
     if (PyDict_CheckExact(headers)) {
         PyObject* kept = PyTuple_New(2 * PyDict_GET_SIZE(headers));
         if (!kept) return nullptr;
         Py_ssize_t at = 0, i = 0;
         for (PyObject *name, *value; PyDict_Next(headers, &at, &name, &value);) {
-            if (!PyUnicode_CheckExact(name) || !PyUnicode_CheckExact(value)) break;
+            if (!PyUnicode_CheckExact(name)) break;
             PyTuple_SET_ITEM(kept, i++, Py_NewRef(name));
             PyTuple_SET_ITEM(kept, i++, Py_NewRef(value));
         }
@@ -1245,7 +1246,7 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
             if (PyList_GET_SIZE(encoded.lengths.ptr()) && request_of(self).method == "HEAD")
                 return Py_NewRef(declined);
             entry = py::make_tuple(py::handle(slot(response, sanic.h.headers)), std::move(encoded.pairs));
-        } catch (...) {  // raised again by the Python path
+        } catch (...) {  // raised again by the Python path, which encodes them once more
             PyErr_Clear();
             return Py_NewRef(declined);
         }

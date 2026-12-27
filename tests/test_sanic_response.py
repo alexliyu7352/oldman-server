@@ -212,3 +212,16 @@ def test_the_helpers_make_natively_what_the_classes_make(monkeypatch):
     # An application's own encoder.
     monkeypatch.setattr(BaseHTTPResponse, "_dumps", staticmethod(lambda value: "own"))
     assert json(value).body == b"own" and convenience.native_json is not None
+
+
+def test_headers_whose_names_or_values_are_not_str():
+    """A name is refused where the response is made, a value is sent as str()."""
+    from oldman_server.response import html, json, text
+    for make in (text, html, lambda body, headers: json(body, headers=headers),
+                 lambda body, headers: HTTPResponse(body, headers=headers)):
+        with pytest.raises(TypeError):
+            make("x", headers={5: "x"})
+        response = make("x", headers={"X-Count": 3, "X-On": True})
+        assert type(response._headers) is tuple
+        assert dict(response.processed_headers).items() >= {(b"X-Count", b"3"), (b"X-On", b"True")}
+        assert (response.headers["x-count"], response.headers["x-on"]) == (3, True)
