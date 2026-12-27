@@ -120,8 +120,9 @@ async def end_with_data(clients, head, data):
     for client in clients:
         if head:
             client.send(head)
-            await asyncio.sleep(.05)
-            assert client.recv(4096).startswith(b"HTTP/1.1 101 ")
+            async with asyncio.timeout(5):
+                answer = await asyncio.get_running_loop().sock_recv(client, 4096)
+            assert answer.startswith(b"HTTP/1.1 101 ")
         client.setsockopt(socket.IPPROTO_TCP, socket.TCP_CORK, 1)
         async with asyncio.timeout(5):
             await asyncio.get_running_loop().sock_sendall(client, data)
