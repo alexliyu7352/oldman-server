@@ -67,7 +67,9 @@ def worker_serve(
 
         # The addresses as the main process has opened them, in place of those
         # that the program, loaded again, may have prepared here: only one
-        # process can bind them. Further ones are of this worker alone.
+        # process can bind them. Further ones are of this worker alone. (They
+        # are told apart by their number only: the call of prepare() that gives
+        # another port here than in the main process serves that one's port.)
         if server_info:
             for name, server_info_objects in server_info.items():
                 a = OldmanServer._app_registry.get(name)
