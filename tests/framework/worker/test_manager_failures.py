@@ -1114,13 +1114,17 @@ def test_processes_of_the_application_end_with_sigterm_under_forkserver(tmp_path
     assert "Traceback" not in text and process.returncode == 0, text
 
 
-@pytest.mark.parametrize("when", ["before", "in main_process_start"])
+@pytest.mark.parametrize("when", ["before", "before, and has ended", "in main_process_start"])
 def test_a_fork_server_that_runs_already_is_warned_about(tmp_path, when):
-    # It cannot be told to outlast a stop signal any more.
+    # It cannot be told to outlast a stop signal any more; the next one can.
     process = start(
         tmp_path,
         f"""
         import multiprocessing
+        import os
+        import time
+
+        from multiprocessing.forkserver import _forkserver
 
         OldmanServer.start_method = "forkserver"
 
@@ -1132,21 +1136,25 @@ def test_a_fork_server_that_runs_already_is_warned_about(tmp_path, when):
             child.start()
             child.join()
 
-        if {when == "before"} and __name__ == "__main__":
+        if {when.startswith("before")} and __name__ == "__main__":
             multiprocessing.set_start_method("forkserver")
             run_own()
-        else:
+            if {when.endswith("ended")}:
+                os.kill(_forkserver._forkserver_pid, 9)
+                time.sleep(1)
+        elif not {when.startswith("before")}:
             app.main_process_start(run_own)
         """,
     )
+    warned = when == "before"
     try:
         text = read_until(process, b"Worker ready", count=2).decode()
-        os.kill(process.pid, signal.SIGTERM)
+        (os.kill if warned else os.killpg)(process.pid, signal.SIGTERM)
         text += finish(process)
     finally:
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
-    assert ("fork server was started before" in text) == (when == "before"), text
+    assert ("fork server was started before" in text) == warned, text
     assert "Traceback" not in text and process.returncode == 0, text
 
 

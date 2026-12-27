@@ -37,7 +37,13 @@ def _keep_fork_server() -> None:
     ours, others = "oldman_server.worker.forkserver", _forkserver._preload_modules
     if ours in others:
         return
-    if _forkserver._forkserver_pid is not None:
+    _forkserver.set_forkserver_preload([*others, ours])
+    former = _forkserver._forkserver_pid
+    if former is None:
+        return
+    # One that has ended is started again, with this.
+    _forkserver.ensure_running()
+    if _forkserver._forkserver_pid == former:
         logger.warning(
             "multiprocessing's fork server was started before oldman-server. A "
             "stop signal that reaches every process of the service, as from "
@@ -45,8 +51,6 @@ def _keep_fork_server() -> None:
             "processes and managers of your own in a main_process_start "
             "listener."
         )
-        return
-    _forkserver.set_forkserver_preload([*others, ours])
 
 
 def _shared_state_process() -> None:
