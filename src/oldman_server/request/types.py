@@ -11,7 +11,6 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Generic,
-    cast,
 )
 
 from oldman_server.routing.route import Route
@@ -1020,8 +1019,10 @@ class Request(Generic[sanic_type, ctx_type]):
     """  # noqa: E501
 
     def get_cookies(self) -> RequestParameters:
-        cookie = self.headers.getone("cookie", "")
-        self.parsed_cookies = CookieRequestParameters(parse_cookie(cookie))
+        cookie = self.headers.get("cookie")
+        self.parsed_cookies = CookieRequestParameters(
+            parse_cookie(cookie) if cookie else ()
+        )
         return self.parsed_cookies
 
     @property
@@ -1032,9 +1033,8 @@ class Request(Generic[sanic_type, ctx_type]):
             RequestParameters: Incoming cookies on the request
         """
 
-        if self.parsed_cookies is None:
-            self.get_cookies()
-        return cast(CookieRequestParameters, self.parsed_cookies)
+        cookies = self.parsed_cookies
+        return self.get_cookies() if cookies is None else cookies
 
     @property
     def content_type(self) -> str:

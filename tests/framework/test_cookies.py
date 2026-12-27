@@ -547,6 +547,33 @@ def test_cookie_accessors(app: OldmanServer):
     }
 
 
+def test_a_cookie_sent_with_a_prefix_comes_first():
+    sent = {"a": ["1"], "__Secure-a": ["2"], "__Host-a": ["3", "4"]}
+    for values in (["3", "4"], ["2"], ["1"]):
+        cookies = CookieRequestParameters(sent)
+        assert cookies["a"] == cookies.getlist("a") == values
+        assert cookies.get("a", "none") == cookies.a == values[0]
+        del sent[next(name for name in reversed(sent))]
+    for cookies in (CookieRequestParameters(sent), CookieRequestParameters({"b": ["1"]})):
+        assert cookies.get("a") is None and cookies.get("a", "none") == "none"
+        assert cookies.getlist("a") == [] and cookies.getlist("a", ["none"]) == ["none"]
+        with pytest.raises(KeyError, match="^'a'$"):
+            cookies["a"]
+
+
+@pytest.mark.parametrize("headers", [{}, {"cookie": ""}, {"cookie": ";"}])
+def test_a_request_without_cookies(app, headers):
+    @app.get("/")
+    def handler(request):
+        cookies = request.cookies
+        assert type(cookies) is CookieRequestParameters
+        assert request.cookies is cookies
+        return json([cookies, cookies.get("a"), cookies.a, "a" in cookies])
+
+    _, response = app.test_client.get("/", headers=headers)
+    assert response.json == [{}, None, "", False]
+
+
 def test_cookie_accessor_hyphens():
     cookies = CookieRequestParameters({"session-token": ["abc123"]})
 

@@ -125,11 +125,7 @@ class CookieRequestParameters(RequestParameters):
     """  # noqa: E501
 
     def __getitem__(self, key: str) -> list[str]:
-        try:
-            value = self._get_prefixed_cookie(key)
-        except KeyError:
-            value = super().__getitem__(key)
-        return value
+        return super().__getitem__(self._sent_name(key))
 
     def __getattr__(self, key: str) -> str:
         if key.startswith("_"):
@@ -138,22 +134,17 @@ class CookieRequestParameters(RequestParameters):
         return str(self.get(key, ""))
 
     def get(self, name: str, default: Any | None = None) -> Any | None:
-        try:
-            return self._get_prefixed_cookie(name)[0]
-        except KeyError:
-            return super().get(name, default)
+        # Without cookies, as most requests are, nothing is looked for.
+        return super().get(self._sent_name(name), default) if self else default
 
     def getlist(
         self, name: str, default: list[Any] | None = None
     ) -> list[Any]:
-        try:
-            return self._get_prefixed_cookie(name)
-        except KeyError:
-            return super().getlist(name, default)
+        return super().getlist(self._sent_name(name), default)
 
-    def _get_prefixed_cookie(self, name: str) -> Any:
-        getitem = super().__getitem__
-        try:
-            return getitem(f"{Cookie.HOST_PREFIX}{name}")
-        except KeyError:
-            return getitem(f"{Cookie.SECURE_PREFIX}{name}")
+    def _sent_name(self, name: str) -> str:
+        """The name that the cookie was sent with: with a prefix, if it was."""
+        for prefix in (Cookie.HOST_PREFIX, Cookie.SECURE_PREFIX):
+            if (sent := f"{prefix}{name}") in self:
+                return sent
+        return name
