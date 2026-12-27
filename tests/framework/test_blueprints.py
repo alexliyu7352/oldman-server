@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import os
 
+from dataclasses import dataclass
 from functools import partial
 
 import pytest
@@ -490,6 +491,63 @@ def test_bp_exception_handler_of_two_blueprints(app: OldmanServer, groups):
     for path in ("/one/", "/two/"):
         _, response = app.test_client.get(path)
         assert response.status == 409
+
+
+@dataclass
+class Unhashable:
+    """As every dataclass that is not frozen."""
+
+    calls: list
+
+    def __call__(self, *args):
+        self.calls.append(len(args))
+
+
+def test_bp_handlers_that_have_no_hash(app: OldmanServer):
+    blueprint = Blueprint("bp")
+    listener, before, after = (Unhashable([]) for _ in range(3))
+    blueprint.before_server_start(listener)
+    blueprint.on_request(before)
+    blueprint.on_response(after)
+    blueprint.get("/")(lambda request: text(""))
+    app.blueprint(blueprint)
+
+    app.test_client.get("/")
+
+    assert len(listener.calls) == 1
+    assert (before.calls, after.calls) == ([1], [2])
+
+
+def test_bp_listeners_that_are_equal(app: OldmanServer):
+    """Each registration counts, as on the application."""
+
+    class Equal:
+        def __init__(self):
+            self.calls = 0
+
+        def __call__(self, *args):
+            self.calls += 1
+
+        def __eq__(self, other):
+            return True
+
+    def register(target):
+        listeners = Equal(), Equal()
+        for listener in (*listeners, listeners[0]):
+            target.before_server_start(listener)
+        return listeners
+
+    blueprint = Blueprint("bp")
+    blueprint.get("/")(lambda request: text(""))
+    of_app, of_blueprint = register(app), register(blueprint)
+    group = Blueprint.group(blueprint, url_prefix="/a", name_prefix="a")
+    app.blueprint(group)
+    app.blueprint(blueprint, url_prefix="/b")
+
+    app.test_client.get("/a/")
+
+    assert [each.calls for each in of_app] == [2, 1]
+    assert [each.calls for each in of_blueprint] == [2, 1]
 
 
 @pytest.mark.parametrize("error", (ValueError, asyncio.CancelledError))

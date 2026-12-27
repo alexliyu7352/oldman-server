@@ -40,6 +40,11 @@ class FutureListener(NamedTuple):
     event: str
     priority: int
 
+    # Each registration counts, as on an application: also of the same
+    # listener, of one that equals another, and of one without a hash.
+    __eq__ = object.__eq__
+    __hash__ = object.__hash__
+
 
 class FutureMiddleware(NamedTuple):
     middleware: MiddlewareType
