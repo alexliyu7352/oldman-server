@@ -597,3 +597,19 @@ def test_cookie_passthru(app):
     assert cookie_jar.get_cookie("two", secure_prefix=True).max_age == 0
     assert len(response.cookies) == 1
     assert response.cookies["__Host-one"] == "1"
+
+
+def test_get_cookies_of_a_request_class_that_returns_nothing(app):
+    """Setting parsed_cookies is enough, as Request.cookies always took it."""
+    class Own(Request):
+        def get_cookies(self):
+            self.parsed_cookies = {"mine": 1}
+
+    app.request_class = Own
+
+    @app.get("/")
+    async def handler(request):
+        return json([request.cookies, request.cookies])
+
+    _, response = app.test_client.get("/")
+    assert response.json == [{"mine": 1}, {"mine": 1}]

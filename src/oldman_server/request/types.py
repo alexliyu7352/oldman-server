@@ -1033,8 +1033,9 @@ class Request(Generic[sanic_type, ctx_type]):
             RequestParameters: Incoming cookies on the request
         """
 
-        cookies = self.parsed_cookies
-        return self.get_cookies() if cookies is None else cookies
+        if self.parsed_cookies is None:
+            self.get_cookies()  # a subclass may only set parsed_cookies
+        return self.parsed_cookies
 
     @property
     def content_type(self) -> str:
