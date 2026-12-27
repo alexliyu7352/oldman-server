@@ -769,8 +769,8 @@ def test_the_workers_share_the_addresses_that_they_prepare_again(tmp_path, how):
     assert session_gone(process.pid)
 
 
-@pytest.mark.parametrize("workers", [1, 2])
-def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, workers):
+@pytest.mark.parametrize(("method", "workers"), [("spawn", 1), ("spawn", 2), ("fork", 1), ("fork", 2)])
+def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, method, workers):
     """A name with the process id in it, and an application without an address
     that only the main process has: every address is served all the same."""
     ports = free_ports(2)
@@ -778,6 +778,8 @@ def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, worke
         import os
         from oldman_server import OldmanServer
         from oldman_server.response import text
+
+        OldmanServer.start_method = {method!r}
 
         def make():
             app = OldmanServer(f"app-{{os.getpid()}}")
@@ -802,6 +804,49 @@ def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, worke
         output = read_until(process, b"up", count=workers)
         assert output.count(b"up") >= workers and b"in use" not in output, output.decode(errors="replace")
         assert [get(port) for port in ports] == ["served", "served"]
+        process.terminate()
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert process.returncode == 0, output.decode(errors="replace")
+    assert session_gone(process.pid)
+
+
+@pytest.mark.parametrize(("how", "workers"), [("", 1), ("", 2), ("factory=make", 1), ("factory=make", 2)])
+def test_a_worker_has_an_address_of_its_own(tmp_path, how, workers):
+    """One that the main process does not open (each worker's metrics, say) is
+    served besides those that it does."""
+    port, *own = free_ports(1 + workers)
+    (tmp_path / "app.py").write_text(textwrap.dedent(f"""
+        import os
+        from oldman_server import OldmanServer
+        from oldman_server.response import text
+
+        def make():
+            app = OldmanServer("app")
+            app.prepare("127.0.0.1", {port}, workers={workers})
+            if name := os.environ.get("OLDMAN_SERVER_WORKER_NAME"):  # Oldman-Server-0-0
+                app.prepare("127.0.0.1", {own}[int(name.split("-")[-2])])
+            app.get("/")(lambda request: text("served"))
+
+            @app.after_server_start
+            async def up(app):
+                print("up", flush=True)
+
+            return app
+
+        if not {how!r}:
+            make()
+        if __name__ == "__main__":
+            OldmanServer.serve({how})
+    """))
+    process = subprocess.Popen([sys.executable, "app.py"], cwd=tmp_path, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        output = read_until(process, b"up", count=workers)
+        assert output.count(b"up") >= workers and b"in use" not in output, output.decode(errors="replace")
+        assert [get(each) for each in (port, *own)] == ["served"] * (1 + workers)
         process.terminate()
         output += finish(process).encode()
     finally:

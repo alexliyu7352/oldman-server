@@ -67,16 +67,22 @@ def worker_serve(
 
         # The addresses as the main process has opened them, in place of those
         # that the program, loaded again, may have prepared here: only one
-        # process can bind them.
+        # process can bind them. Further ones are of this worker alone.
         if server_info:
             for name, server_info_objects in server_info.items():
-                if name == app_name:
-                    a = app  # a factory may name it otherwise here (by its pid)
-                elif server_info_objects or name in OldmanServer._app_registry:
+                a = OldmanServer._app_registry.get(name)
+                if name == app_name and a is not app:
+                    # A factory names it otherwise in each process (by the
+                    # pid). That of the main process, which is here as well
+                    # after a fork, serves nothing.
+                    if a is not None:
+                        a.state.server_info = []
+                    a = app
+                elif a is None:
+                    if not server_info_objects:
+                        continue  # only the main process has it
                     a = OldmanServer.get_app(name)
-                else:
-                    continue  # only the main process has it, without an address
-                a.state.server_info = list(server_info_objects)
+                a.state.server_info[: len(server_info_objects)] = server_info_objects
                 for info in server_info_objects:
                     if not info.settings.get("app"):
                         info.settings["app"] = a
