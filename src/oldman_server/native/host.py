@@ -1218,21 +1218,16 @@ class NativeApplication:
                         if isinstance(response, BaseHTTPResponse):
                             await app.dispatch("http.lifecycle.response", inline=True,
                                                context={"request": request, "response": response})
-                            if (response.stream is exchange and type(response) in _COMPLETE_TYPES
+                            # BaseHTTPResponse.send(end_stream=True): natively for a
+                            # plain response, as sanic_finish above.
+                            if finished := native.sanic_send(
+                                    request, exchange, response,
+                                    engine if self._settle_natively else None, token):
+                                if finished == 2:
+                                    settled, token = True, None
+                            elif (response.stream is exchange and type(response) in _COMPLETE_TYPES
                                     and exchange.streaming is None):
-                                # BaseHTTPResponse.send(end_stream=True): exchange.complete(),
-                                # its usual case (headers never accessed) inlined.
-                                body, status = response.body, response.status
-                                if (response._headers is None and exchange.result is None
-                                        and exchange.failure is None and type(body) is bytes
-                                        and len(body) <= exchange.max_body and type(status) is int
-                                        and status >= 200 and status != 204 and status != 304
-                                        and response.content_type is not None):
-                                    response._headers, headers = _sent_content_type(response.content_type)
-                                    exchange.result = status, body, headers
-                                    exchange.stage = Stage.IDLE
-                                else:
-                                    exchange.complete()
+                                exchange.complete()
                             else:
                                 await response.send(end_stream=True)
                         elif isinstance(response, ResponseStream):

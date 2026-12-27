@@ -1132,9 +1132,14 @@ bool has_response_middleware(PyObject* request) {
 // to run (the Python path then runs, and raises where it raises): nothing has
 // changed, except that the content type can be among the response's headers
 // already, where the Python path puts it too.
+//
+// request.sanic_send(...), with the same arguments and results: the send alone,
+// after Request.respond(response) and the response middleware.
+template <bool responded>
 PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
     if (nargs < 3 || nargs > 5) {
-        PyErr_SetString(PyExc_TypeError, "sanic_finish(request, exchange, response, engine=None, token=None)");
+        PyErr_SetString(PyExc_TypeError,
+                        "sanic_finish or sanic_send(request, exchange, response, engine=None, token=None)");
         return nullptr;
     }
     if (!sanic.http_response) {
@@ -1148,13 +1153,14 @@ PyObject* request_sanic_finish(PyObject* self, PyObject* const* args, Py_ssize_t
     const auto& e = sanic.x;
     PyObject* const declined = sanic.zero;
     // Request.respond's checks and _BufferedExchange.complete's.
-    if (Py_TYPE(q) != sanic.request || Py_TYPE(x) != sanic.exchange || slot(q, o.responded) != Py_False
-            || slot(q, o.stream) != x || slot(x, e.response) != Py_None || slot(x, e.stage) != sanic.stage_handler
+    if (Py_TYPE(q) != sanic.request || Py_TYPE(x) != sanic.exchange
+            || slot(q, o.responded) != (responded ? Py_True : Py_False) || slot(q, o.stream) != x
+            || slot(x, e.response) != (responded ? response : Py_None) || slot(x, e.stage) != sanic.stage_handler
             || slot(x, e.streaming) != Py_None || slot(x, e.result) != Py_None || slot(x, e.failure) != Py_None)
         return Py_NewRef(declined);
     const bool plain = Py_TYPE(response) == sanic.http_response;
     if (!plain && Py_TYPE(response) != sanic.json_response) return Py_NewRef(declined);
-    if (has_response_middleware(q)) return Py_NewRef(declined);
+    if (responded ? slot(response, sanic.h.stream) != x : has_response_middleware(q)) return Py_NewRef(declined);
     PyObject* values[] = {slot(response, plain ? sanic.h.body : sanic.j.body), slot(response, sanic.h.status),
                           slot(response, sanic.h.content_type), slot(response, sanic.h.headers)};
     for (auto* value : values)
@@ -1296,7 +1302,9 @@ PyMethodDef response_functions[] = {
 
 PyMethodDef request_methods[] = {
     {"answer", request_answer, METH_O, nullptr},
-    {"sanic_finish", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_finish)),
+    {"sanic_send", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_finish<true>)),
+     METH_FASTCALL, nullptr},
+    {"sanic_finish", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_finish<false>)),
      METH_FASTCALL, nullptr},
     {"sanic_prepare", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(request_sanic_prepare)),
      METH_FASTCALL, nullptr},

@@ -370,6 +370,11 @@ def finishing_app(name, receiver=False, middleware=None):
         @app.on_response
         async def leave(request, response):
             response.headers["x-left"] = request.path
+    if middleware == "another":
+        @app.on_response
+        def other(request, response):
+            if response.body and response.status == 200:
+                return text(f"[{response.body.decode()}]", headers={"X-Other": "1"})
     bp = Blueprint("bp", url_prefix="/bp")
     if middleware == "route":
         @bp.on_response
@@ -423,19 +428,35 @@ FINISHING = [("GET", b"/bp/text", b""), ("GET", b"/text", b""), ("GET", b"/json/
              ("POST", b"/text", b""), ("HEAD", b"/text", b"")]
 
 
-@pytest.mark.parametrize("receiver, middleware", [(False, None), (True, None), (False, "app"), (False, "route")])
-def test_the_flat_path_answers_the_same_with_and_without_sanic_finish(receiver, middleware):
+class InPython:
+    """A native request whose answers the Python path finishes and sends."""
+
+    def __init__(self, request):
+        self.request = request
+
+    def __getattr__(self, name):
+        return getattr(self.request, name)
+
+    def sanic_finish(self, *args):
+        return 0
+
+    sanic_send = sanic_finish
+
+
+@pytest.mark.parametrize("receiver, middleware", [
+    (False, None), (True, None), (False, "app"), (False, "route"), (False, "another")])
+def test_the_flat_path_answers_the_same_natively_and_in_python(receiver, middleware):
     async def scenario(natively):
         app = finishing_app(f"finish_{receiver}_{middleware}_{natively}", receiver, middleware)
         app.state.native_loop = asyncio.get_running_loop()
         await app._startup()
         adapter = NativeApplication(app, 2048)
         assert adapter._flat and adapter._finish_natively is not receiver
-        adapter._finish_natively = natively and not receiver
         results = []
         for method, target, body in FINISHING * 2:  # the second round with each target cached
             try:
-                results.append(await adapter._call_flat(native(method, target, body)))
+                request = native(method, target, body)
+                results.append(await adapter._call_flat(request if natively else InPython(request)))
             except Exception as error:  # Compare escaping failures too.
                 results.append(("raised", type(error).__name__, str(error)))
         return results
@@ -447,9 +468,46 @@ def test_the_flat_path_answers_the_same_with_and_without_sanic_finish(receiver, 
     # /large is over the adapter's 2048-byte limit: the error handler answers.
     # HEAD /text is answered by its GET route (HTTP_AUTO_HEAD).
     assert statuses == [200, 200, 200, 200, 500, 204, 200, 500, 200, 404, 405, 200]
-    if middleware:  # it ran, on the route it applies to
+    if middleware == "another":
+        assert natively[1][1] == b"[plain]" and dict(natively[1][2])[b"X-Other"] == b"1"
+    elif middleware:  # it ran, on the route it applies to
         name = b"x-bp" if middleware == "route" else b"x-left"
         assert dict(natively[0][2]).get(name) and (middleware == "route") != bool(dict(natively[1][2]).get(name))
+
+
+@pytest.mark.parametrize("make", [
+    lambda: text("plain"), lambda: json({"a": 1}, headers={"x-a": "1"}), with_cookie, headers_read,
+    lambda: HTTPResponse("x", headers={"content-length": "5"})])
+def test_sanic_send_leaves_what_complete_leaves(make):
+    left, right = made(make()), made(make())
+    for _, made_request, exchange, response in (left, right):
+        exchange.respond(response)
+        made_request.responded = True
+    assert left[0].sanic_send(*left[1:]) == 1
+    right[2].complete()
+    assert left[2].result == right[2].result and left[2].stage is right[2].stage is Stage.IDLE
+    assert left[3].stream is left[2] and left[2].response is left[3]
+    assert [(k, str(v)) for k, v in left[3].headers.items()] == [(k, str(v)) for k, v in right[3].headers.items()]
+
+
+@pytest.mark.parametrize("case", ["not responded", "another response", "another stream", "sent", "streaming", "failed"])
+def test_sanic_send_leaves_the_rest_to_the_python_path(case):
+    request, made_request, exchange, response = made(text("x"))
+    exchange.respond(response)
+    made_request.responded = case != "not responded"
+    if case == "another response":
+        exchange.response = text("y")
+    elif case == "another stream":
+        response.stream = None
+    elif case == "sent":
+        exchange.result = (200, b"", ())
+    elif case == "streaming":
+        exchange.streaming = "open"
+    elif case == "failed":
+        exchange.failure = RuntimeError()
+    before = state(made_request, exchange, response)
+    assert request.sanic_send(made_request, exchange, response) == 0
+    assert state(made_request, exchange, response) == before
 
 
 class Settling:
