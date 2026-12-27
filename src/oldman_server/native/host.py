@@ -20,7 +20,7 @@ from oldman_server import OldmanServer
 from oldman_server.application.constants import ServerStage
 from oldman_server.application.state import ApplicationServerInfo
 from oldman_server import compat as _compat
-from oldman_server.compat import Header
+from oldman_server.compat import Header, NativeHeaders
 from oldman_server.cors import compile as cors_compile
 from oldman_server.exceptions import (BadRequest, ExpectationFailed, NotFound, PayloadTooLarge, RequestCancelled,
                               OldmanServerException, RequestTimeout, ServerError, ServiceUnavailable)
@@ -1739,5 +1739,8 @@ async def serve(app, config):
 _native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER,
                         Request._current, HTTPResponse, JSONResponse, Stage.IDLE, _SENT_CONTENT_TYPES,
                         _sent_content_type, parse_url, json_dumps, NotFound, Route, OldmanServer)
+# The lookups in request.headers that a program makes most are native too.
+_native.set_header_lookups(NativeHeaders)
+Request.headers = Request.headers.getter(_native.request_headers)
 # json(), text(), raw() and html() make their responses natively.
 _convenience.native_plain, _convenience.native_json = _native.plain_response, _native.json_response

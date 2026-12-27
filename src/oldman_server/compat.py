@@ -117,6 +117,9 @@ class NativeHeaders:
 
     # ---- Lookups ----
 
+    # The native host answers most of `get`, `[]`, `in` and `bool()` itself
+    # (set_header_lookups in native/bridge.cc) and calls these for the rest.
+
     @staticmethod
     def _check(key: Any) -> None:
         if not isinstance(key, str):

@@ -122,32 +122,23 @@ struct ApplicationRequest {
             : std::string_view(target).substr(separator + 1));
     }
 
-    // The values of the headers named `name` (ASCII case-insensitively), in
-    // order; with `first`, only the first. A non-ASCII name raises
-    // UnicodeEncodeError (no header can have it).
-    std::vector<std::string_view> find_headers(py::handle name, bool first) const {
+    // `name` as the headers are compared with it (ASCII case-insensitively). A
+    // non-ASCII name raises UnicodeEncodeError (no header can have it).
+    static std::string_view sought(py::handle name) {
         if (!PyUnicode_Check(name.ptr())) throw py::type_error("header name must be str");
-        auto* encoded = PyUnicode_AsASCIIString(name.ptr());
-        if (!encoded) throw py::error_already_set();
-        auto key = py::reinterpret_steal<py::bytes>(encoded);
-        const std::string_view sought(PyBytes_AS_STRING(key.ptr()), PyBytes_GET_SIZE(key.ptr()));
-        auto lower = [](unsigned char c) { return c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c; };
-        std::vector<std::string_view> found;
-        for (const auto& [header_name, value] : headers) {
-            if (header_name.size() != sought.size()) continue;
-            size_t i = 0;
-            while (i < sought.size() && lower(header_name[i]) == lower(sought[i])) ++i;
-            if (i == sought.size()) {
-                found.push_back(value);
-                if (first) break;
-            }
+        if (!PyUnicode_IS_ASCII(name.ptr())) {
+            Py_XDECREF(PyUnicode_AsASCIIString(name.ptr()));
+            throw py::error_already_set();
         }
-        return found;
+        return {reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(name.ptr())),
+                static_cast<size_t>(PyUnicode_GET_LENGTH(name.ptr()))};
     }
 
     std::optional<std::string_view> find_header(py::handle name) const {
-        const auto found = find_headers(name, true);
-        return found.empty() ? std::nullopt : std::optional(found.front());
+        const auto key = sought(name);
+        for (const auto& [header_name, value] : headers)
+            if (probe::http1::iequals(header_name, key)) return value;
+        return std::nullopt;
     }
 
     // A header value as sanic_headers() decodes it.
@@ -166,7 +157,9 @@ struct ApplicationRequest {
 
     py::list sanic_header_all(py::handle name) const {
         py::list out;
-        for (const auto value : find_headers(name, false)) out.append(sanic_value(value));
+        const auto key = sought(name);
+        for (const auto& [header_name, value] : headers)
+            if (probe::http1::iequals(header_name, key)) out.append(sanic_value(value));
         return out;
     }
 
@@ -570,6 +563,97 @@ inline void replace(PyObject* object, Py_ssize_t offset, PyObject* value) {
 inline void fill(PyObject* object, Py_ssize_t offset, PyObject* value) {
     *reinterpret_cast<PyObject**>(reinterpret_cast<char*>(object) + offset) = Py_NewRef(value);
 }
+
+// NativeHeaders (oldman_server.compat) reads the native request until it needs
+// a Header. What is asked most is answered here; all else, errors included, by
+// the method in Python in whose place this one is.
+struct HeaderLookups {
+    PyTypeObject* type = nullptr;
+    Py_ssize_t native = 0, header = 0;
+    PyObject *get = nullptr, *getitem = nullptr, *contains = nullptr, *truth = nullptr;  // those in Python
+} lookups;
+
+// The native request that has the headers of `self`; null if Python answers.
+const ApplicationRequest* unchanged(PyObject* self) {
+    PyObject* native = slot(self, lookups.native);
+    if (slot(self, lookups.header) != Py_None || !native || !Py_IS_TYPE(native, request_type)) return nullptr;
+    return &request_of(native);
+}
+
+// Whether the header `key` was looked for here, and its value.
+bool looked_up(PyObject* self, PyObject* key, std::optional<std::string_view>& value) {
+    const auto* request = unchanged(self);
+    if (!request || !PyUnicode_Check(key) || !PyUnicode_IS_ASCII(key)) return false;
+    value = request->find_header(key);
+    return true;
+}
+
+PyObject* headers_get(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* keywords) {
+    std::optional<std::string_view> value;
+    if (keywords || count < 1 || count > 2 || !looked_up(self, args[0], value)) {
+        PyObject* method = PyMethod_New(lookups.get, self);
+        PyObject* result = method ? PyObject_Vectorcall(method, args, static_cast<size_t>(count), keywords) : nullptr;
+        Py_XDECREF(method);
+        return result;
+    }
+    if (value) return guarded([&] { return ApplicationRequest::sanic_value(*value); });
+    return Py_NewRef(count == 2 ? args[1] : Py_None);
+}
+
+PyObject* headers_getitem(PyObject* self, PyObject* key) {
+    std::optional<std::string_view> value;
+    if (looked_up(self, key, value) && value)
+        return guarded([&] { return ApplicationRequest::sanic_value(*value); });
+    return PyObject_CallFunctionObjArgs(lookups.getitem, self, key, nullptr);
+}
+
+PyObject* headers_contains(PyObject* self, PyObject* key) {
+    std::optional<std::string_view> value;
+    if (looked_up(self, key, value)) return PyBool_FromLong(value.has_value());
+    return PyObject_CallFunctionObjArgs(lookups.contains, self, key, nullptr);
+}
+
+PyObject* headers_bool(PyObject* self, PyObject*) {
+    if (const auto* request = unchanged(self)) return PyBool_FromLong(request->headers.size() != 0);
+    return PyObject_CallOneArg(lookups.truth, self);
+}
+
+PyMethodDef header_methods[] = {
+    {"get", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(headers_get)), lookup_flags, nullptr},
+    {"__getitem__", headers_getitem, METH_O, nullptr},
+    {"__contains__", headers_contains, METH_O, nullptr},
+    {"__bool__", headers_bool, METH_NOARGS, nullptr},
+};
+
+void set_header_lookups(py::handle type) {
+    if (!PyType_Check(type.ptr())) throw py::type_error("set_header_lookups(NativeHeaders)");
+    if (type.ptr() == reinterpret_cast<PyObject*>(lookups.type)) return;  // has them
+    auto* headers = reinterpret_cast<PyTypeObject*>(Py_NewRef(type.ptr()));
+    lookups = {headers, slot_offset(headers, "_native"), slot_offset(headers, "_header")};
+    PyObject** const kept[] = {&lookups.get, &lookups.getitem, &lookups.contains, &lookups.truth};
+    for (size_t i = 0; i < std::size(header_methods); ++i) {
+        const char* name = header_methods[i].ml_name;
+        *kept[i] = py::object(type.attr(name)).release().ptr();
+        type.attr(name) = py::reinterpret_steal<py::object>(PyDescr_NewMethod(headers, &header_methods[i]));
+    }
+}
+
+// The getter of Request.headers (request/types.py).
+PyObject* request_headers(PyObject*, PyObject* request) {
+    PyObject* headers = PyObject_TypeCheck(request, sanic.request) ? slot(request, sanic.r.headers) : nullptr;
+    if (!headers) return PyObject_GetAttrString(request, "_headers");  // raises
+    if (headers != sanic.unset) return Py_NewRef(headers);
+    PyObject* native = slot(request, sanic.r.native_request);
+    if (!native) return PyObject_GetAttrString(request, "_native_request");  // raises
+    headers = lookups.type->tp_alloc(lookups.type, 0);
+    if (!headers) return nullptr;
+    fill(headers, lookups.native, native);
+    fill(headers, lookups.header, Py_None);
+    replace(request, sanic.r.headers, headers);
+    return headers;
+}
+
+PyMethodDef header_functions[] = {{"request_headers", request_headers, METH_O, nullptr}, {}};
 
 // A target that Request keeps as it came (_plain_target in request/types.py):
 // a path, and perhaps a query, which parse_url() would find to end where the
@@ -1512,6 +1596,8 @@ PYBIND11_MODULE(_native, m) {
     add_request_type(m);
     add_framework_types(m);
     m.def("set_sanic_types", &set_sanic_types);
+    m.def("set_header_lookups", &set_header_lookups);
+    if (PyModule_AddFunctions(m.ptr(), header_functions) < 0) throw py::error_already_set();
     m.def("set_application_state", &set_application_state);
     m.def("clear_application_state", &clear_application_state);
     // Engine._queue_stream_item: a piece of the response to request_id; when
