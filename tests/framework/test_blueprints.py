@@ -429,7 +429,7 @@ def test_bp_middleware_is_any_callable(app: OldmanServer, refuse, on):
         return text("secret")
 
     if on == "group":
-        assert Blueprint.group(blueprint).on_request(refuse) is None
+        assert Blueprint.group(blueprint).on_request(refuse) is refuse
     else:
         getattr(blueprint, on)(refuse)
     app.blueprint(blueprint)
@@ -439,11 +439,19 @@ def test_bp_middleware_is_any_callable(app: OldmanServer, refuse, on):
     assert (response.status, response.text) == (401, "refused")
 
 
-def test_bp_middleware_of_two_blueprints(app: OldmanServer):
+@pytest.mark.parametrize("groups", ((), ("one",), ("two",), ("one", "two")))
+@pytest.mark.parametrize("on", ("on_request", "on_request()", "middleware"))
+def test_bp_middleware_of_two_blueprints(app: OldmanServer, groups, on):
     one, two = (Blueprint(name, url_prefix=name) for name in ("one", "two"))
 
-    @one.on_request
-    @two.on_request
+    def decorator(blueprint):
+        if blueprint.name in groups:
+            blueprint = Blueprint.group(blueprint)
+        method = getattr(blueprint, on.removesuffix("()"))
+        return method() if on.endswith("()") else method
+
+    @decorator(one)
+    @decorator(two)
     async def refuse(request):
         return text("refused", status=401)
 
@@ -454,6 +462,34 @@ def test_bp_middleware_of_two_blueprints(app: OldmanServer):
     for path in ("/one/", "/two/"):
         _, response = app.test_client.get(path)
         assert response.status == 401
+
+
+@pytest.mark.parametrize("groups", (("one",), ("two",), ("one", "two")))
+def test_bp_exception_handler_of_two_blueprints(app: OldmanServer, groups):
+    one, two = (Blueprint(name, url_prefix=name) for name in ("one", "two"))
+
+    def decorator(blueprint):
+        if blueprint.name in groups:
+            blueprint = Blueprint.group(blueprint)
+        return blueprint.exception(ValueError)
+
+    @decorator(one)
+    @decorator(two)
+    def handled(request, exception):
+        return text("handled", status=409)
+
+    assert callable(handled)
+    for blueprint in (one, two):
+
+        @blueprint.get("/")
+        def handler(request):
+            raise ValueError
+
+        app.blueprint(blueprint)
+
+    for path in ("/one/", "/two/"):
+        _, response = app.test_client.get(path)
+        assert response.status == 409
 
 
 @pytest.mark.parametrize("error", (ValueError, asyncio.CancelledError))

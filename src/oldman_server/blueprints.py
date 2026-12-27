@@ -983,6 +983,7 @@ class BlueprintGroup(bpg_base):
         def register_exception_handler_for_blueprints(fn):
             for blueprint in self.blueprints:
                 blueprint.exception(*exceptions, **kwargs)(fn)
+            return fn
 
         return register_exception_handler_for_blueprints
 
@@ -1012,12 +1013,13 @@ class BlueprintGroup(bpg_base):
             **kwargs (Optional): Optional Keyword arg to use with Middleware
 
         Returns:
-            Partial function to apply the middleware
+            The middleware, or without one a decorator that returns it
         """  # noqa: E501
 
         def register_middleware_for_blueprints(fn):
             for blueprint in self.blueprints:
                 blueprint.middleware(fn, *args, **kwargs)
+            return fn
 
         if args and callable(args[0]):
             fn = args[0]
@@ -1033,7 +1035,7 @@ class BlueprintGroup(bpg_base):
             **kwargs (Optional): Those of `Blueprint.on_request`
 
         Returns:
-            Partial function to apply the middleware
+            The middleware, or without one a decorator that returns it
         """  # noqa: E501
         if callable(middleware):
             return self.middleware(middleware, "request", **kwargs)
@@ -1048,7 +1050,7 @@ class BlueprintGroup(bpg_base):
             **kwargs (Optional): Those of `Blueprint.on_response`
 
         Returns:
-            Partial function to apply the middleware
+            The middleware, or without one a decorator that returns it
         """  # noqa: E501
         if callable(middleware):
             return self.middleware(middleware, "response", **kwargs)
