@@ -504,7 +504,16 @@ def test_sanic_calls_asks_which_request_middleware_is_called():
         ascii_only = all(getattr(each, "needs_cookie", None) != "日" for each in middleware)
         assert calls == asked or (calls and not ascii_only), headers
         seen[calls] += 1
-        # The headers were read (or changed) since: each is to be asked.
+        # Reading the headers changes nothing; once they are changed, or are those
+        # of another request, each is to be asked.
+        made_request.headers.get("cookie")
+        assert request.sanic_calls(made_request, middleware) == calls
+        if choose.random() < .5:
+            made_request.headers["x"] = "1"
+        else:
+            other = ApplicationRequest("GET", b"/", (), b"", http_version="1.1",
+                                       client=("127.0.0.1", 40000), server=("127.0.0.1", 8000))
+            made_request.headers = python_prepare(other, FINISHED_FOR, 1 << 20, float("inf"))[0].headers
         assert request.sanic_calls(made_request, middleware) == bool(middleware)
     assert min(seen.values()) > 2000
     for collection in (5, None, Refuses(), {leave}):

@@ -1444,13 +1444,13 @@ void add_credential_guard(py::module_& m) {
 
 // request.sanic_calls(request, middleware): whether one of these request middleware
 // is called. Middleware.finds_cookie() (as many instructions again), while nobody
-// has read the headers or the cookies, which may have been changed since.
+// has changed the headers or read the cookies, which may have been changed since.
 PyObject* request_sanic_calls(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 2 || !sanic.request || !PyObject_TypeCheck(args[0], sanic.request)) {
         PyErr_SetString(PyExc_TypeError, "sanic_calls(request, middleware)");
         return nullptr;
     }
-    const bool as_sent = slot(args[0], sanic.r.headers) == sanic.unset
+    const bool as_sent = headers_sent(args[0]) == &request_of(self)
         && slot(args[0], sanic.r.parsed_cookies) == Py_None;
     return PyBool_FromLong(calls_one(args[1], sanic.needs_cookie, [&](PyObject* needed) {
         if (!as_sent || !PyUnicode_Check(needed) || !PyUnicode_IS_ASCII(needed)) return true;
