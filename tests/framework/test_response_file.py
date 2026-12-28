@@ -148,3 +148,17 @@ async def test_times_without_a_zone(zone, naive, monkeypatch, tmp_path):
     finally:
         monkeypatch.undo()
         time.tzset()
+
+
+async def test_a_file_of_the_epoch(tmp_path):
+    path = tmp_path / "old.txt"
+    path.write_text("old")
+    epoch = "Thu, 01 Jan 1970 00:00:00 GMT"
+
+    response = await file(path, last_modified=0)
+    assert response.headers["Last-Modified"] == epoch
+    response = await file(path, last_modified=0, request_headers=Header({"If-Modified-Since": epoch}))
+    assert response.status == 304
+    response = await file(path, last_modified=None, request_headers=Header({"If-Modified-Since": epoch}))
+    assert response.status == 200
+    assert "Last-Modified" not in response.headers
