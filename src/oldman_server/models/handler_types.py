@@ -1,5 +1,5 @@
 from asyncio.events import AbstractEventLoop
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Coroutine
 from typing import Any, Callable, TypeVar
 
 import oldman_server
@@ -26,5 +26,7 @@ ListenerType = (
     Callable[[AppVar], Coroutine[Any, Any, None] | None]
     | Callable[[AppVar, AbstractEventLoop], Coroutine[Any, Any, None] | None]
 )
-RouteHandler = Callable[..., Coroutine[Any, Any, HTTPResponse | None]]
+# (Awaitable: with Coroutine a type checker takes app.get("/")(handler), which
+# returns the handler, for a coroutine that nobody awaits.)
+RouteHandler = Callable[..., Awaitable[HTTPResponse | None]]
 SignalHandler = Callable[..., Coroutine[Any, Any, None]]
