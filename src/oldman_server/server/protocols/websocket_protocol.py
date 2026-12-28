@@ -1,3 +1,4 @@
+from asyncio import Task
 from collections.abc import Sequence
 from typing import cast
 
@@ -29,6 +30,7 @@ class WebSocketProtocol(HttpProtocol):
         "websocket_ping_timeout",
         "websocket_url",
         "websocket_peer",
+        "_close_task",
     )
 
     def __init__(
@@ -48,6 +50,7 @@ class WebSocketProtocol(HttpProtocol):
         self.websocket_ping_timeout = websocket_ping_timeout
         self.websocket_url: str | None = None
         self.websocket_peer: str | None = None
+        self._close_task: Task | None = None
 
     def connection_lost(self, exc):
         if self.websocket is not None:
@@ -95,7 +98,12 @@ class WebSocketProtocol(HttpProtocol):
             if self.websocket.ws_proto.state in (CLOSING, CLOSED):
                 return True
             elif self.websocket.loop is not None:
-                self.websocket.loop.create_task(self.websocket.close(1001))
+                # Once: a send that waits for the client holds the close up,
+                # and the server looks again meanwhile.
+                if self._close_task is None:
+                    self._close_task = self.websocket.loop.create_task(
+                        self.websocket.close(1001)
+                    )
             else:
                 self.websocket.end_connection(1001)
         else:

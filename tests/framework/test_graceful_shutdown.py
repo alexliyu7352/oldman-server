@@ -4,13 +4,16 @@ import socket
 import threading
 import time
 
+from contextlib import suppress
+
 import pytest
 
 from pytest import LogCaptureFixture
 
 from oldman_server.config import Config
 from oldman_server.native import native_server
-from oldman_server.response import empty
+from oldman_server.response import empty, raw
+from oldman_server.server.websockets.impl import WebsocketImplProtocol
 
 
 def test_no_exceptions_when_cancel_pending_request(
@@ -215,3 +218,85 @@ def test_what_the_transport_holds_goes_out_before_the_connection_is_cut(app, por
     app.ctx.client.join(timeout=10)
     assert received[0].count(b"x" * 8000) == len(sent)
     assert received[0].endswith(b"3\r\nbye\r\n0\r\n\r\n")
+
+
+@pytest.mark.parametrize("busy", ("the client", "the handler"))
+def test_a_kept_alive_connection_is_closed_once_its_response_ends(app, port, busy):
+    """When the stop begins, the client is still taking a large response, or
+    the handler has not answered yet. The server closes the connection after
+    the response; it does not wait for the client to do so, or for the time
+    to be up."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 8
+    size = 16 << 20
+    received = []
+
+    @app.get("/")
+    async def handler(request):
+        if busy == "the handler":
+            request.app.ctx.go.set()
+            await asyncio.sleep(1)
+        return raw(b"x" * size)
+
+    def client(loop):
+        with socket.create_connection(("127.0.0.1", port), timeout=20) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = bytearray(sock.recv(1024))
+            loop.call_soon_threadsafe(app.ctx.go.set)
+            if busy == "the client":
+                time.sleep(1)
+            while chunk := sock.recv(1 << 20):
+                data += chunk
+            received.append(len(data.partition(b"\r\n\r\n")[2]))
+
+    @app.listener("after_server_start")
+    async def _request(app, loop):
+        app.ctx.go = asyncio.Event()
+        app.ctx.client = threading.Thread(target=client, args=(loop,))
+        app.ctx.client.start()
+        await app.ctx.go.wait()
+        app.stop()
+
+    started = time.monotonic()
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    assert time.monotonic() - started < 5
+    app.ctx.client.join(timeout=10)
+    assert received == [size]
+
+
+@pytest.mark.skipif(native_server(Config()), reason="the asyncio server's connections")
+def test_a_websocket_is_asked_to_close_once(app, port, monkeypatch):
+    """Its handler goes on after the cancellation, and the close has to wait
+    for a task that sends to this client, which reads nothing: the server
+    does not start another close each time it looks."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 1
+    asked = []
+    close = WebsocketImplProtocol.close
+
+    def ask(self, code=1000, reason=""):
+        asked.append(code)
+        return close(self, code, reason)
+
+    monkeypatch.setattr(WebsocketImplProtocol, "close", ask)
+
+    async def broadcast(ws):
+        while True:  # (The first one is written at once, the second waits.)
+            await ws.send(b"x" * (16 << 20))
+
+    @app.websocket("/")
+    async def handler(request, ws):
+        app.add_task(broadcast(ws))
+        app.loop.call_later(0.2, app.stop)
+        with suppress(asyncio.CancelledError):
+            await ws.recv()
+
+    @app.listener("after_server_start")
+    async def _request(app, loop):
+        app.ctx.client = socket.create_connection(("127.0.0.1", port))
+        app.ctx.client.sendall(
+            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n"
+        )
+
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    app.ctx.client.close()
+    assert asked.count(1001) == 1

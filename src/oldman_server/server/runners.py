@@ -734,8 +734,6 @@ def _serve_http_1(
 
         # Complete all tasks on the loop
         signal.stopped = True
-        for connection in connections:
-            connection.close_if_idle()
 
         # Gracefully shutdown timeout.
         # We should provide graceful_shutdown_timeout,
@@ -744,6 +742,9 @@ def _serve_http_1(
         graceful = app.config.GRACEFUL_SHUTDOWN_TIMEOUT
         start_shutdown: float = 0
         while connections and (start_shutdown < graceful):
+            # Also those whose response has ended meanwhile.
+            for connection in tuple(connections):
+                connection.close_if_idle()
             _run_shutdown_coro(loop, partial(asyncio.sleep, 0.1))
             start_shutdown = start_shutdown + 0.1
 
