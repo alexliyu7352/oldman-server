@@ -1312,6 +1312,50 @@ def test_reactor_backend_setting(backend):
     assert [status for status, _ in json.loads(lines["RESULTS"])] == ["200", "200"]
 
 
+@pytest.mark.parametrize("same_thread", (True, False), ids=("same-thread", "shard-threads"))
+@pytest.mark.parametrize("backend", ["epoll", "io_uring"])
+def test_a_connection_that_a_forked_child_has_too(backend, same_thread):
+    # The server closes it, and the child still has it: what waits for clients
+    # that leave had it for ready until the child ended, and took a whole core.
+    # (In the same-thread mode that is Python's thread, so the time is taken
+    # from before the request.)
+    if backend == "io_uring" and not io_uring_available():
+        pytest.skip("io_uring_setup is not permitted here")
+    port = free_port()
+    lines, _ = run(f'''
+        import signal, time
+        app.config.NATIVE_SERVER = True
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        app.config.NATIVE_REACTOR_BACKEND = "{backend}"
+
+        @app.get("/fork")
+        async def fork(request):
+            app.ctx.child = os.fork()
+            if not app.ctx.child:
+                time.sleep(5)
+                os._exit(0)
+            return text("forked")
+
+        @app.after_server_start
+        async def requests(app):
+            raw = b"GET /fork HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n"
+            before = time.process_time()
+            print("ANSWER", *await exchange({port}, raw), flush=True)
+            await asyncio.sleep(1)
+            print("CPU", time.process_time() - before, flush=True)
+            app.stop()
+
+        @app.after_server_stop
+        async def stopped(app):
+            os.kill(app.ctx.child, signal.SIGKILL)
+            os.waitpid(app.ctx.child, 0)
+
+        app.run(host="127.0.0.1", port={port}, single_process=True)
+    ''')
+    assert lines["ANSWER"] == "200 forked"
+    assert float(lines["CPU"]) < 0.3
+
+
 @pytest.mark.parametrize("backend", ["epoll", "io_uring"])
 def test_the_same_thread_mode_serves_on_either_backend(backend):
     # One process in the same-thread mode: no shard thread, on the backend

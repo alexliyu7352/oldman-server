@@ -691,9 +691,11 @@ class Service {
     }
     // The peer leaving (FIN or RST) while Python handles a request on a
     // connection: one epoll set of the shard holds every connection, once,
-    // for EPOLLRDHUP, from its accept to its close. A connection leaves it
-    // when it fires; closing the socket takes it out too. This side's own
-    // input shutdowns fire it as well, and are not the peer leaving.
+    // from its accept, for one EPOLLRDHUP. Closing the socket takes it out,
+    // but not while another process has the connection too (one forked
+    // meanwhile): without EPOLLONESHOT it would fire until that one ends.
+    // This side's own input shutdowns fire it as well, and are not the peer
+    // leaving.
     int rdhup_set = -1;
     std::optional<asio::posix::stream_descriptor> rdhup_fd;
     // The set's wait, which stop() ends before the set closes: the io_uring
@@ -717,7 +719,6 @@ class Service {
                 auto it = app_peers.find(events[i].data.u64);
                 if (it == app_peers.end()) continue;
                 auto& connection = *it->second;
-                ::epoll_ctl(rdhup_set, EPOLL_CTL_DEL, connection.socket.native_handle(), nullptr);
                 if (connection.shut_here) continue;
                 connection.input_ended();
                 peer_left(connection, connection.key);
@@ -1250,7 +1251,7 @@ public:
         auto& connection = *it->second;
         connection.key = (id << 16) | shard;
         epoll_event event{};
-        event.events = EPOLLRDHUP;
+        event.events = EPOLLRDHUP | EPOLLONESHOT;
         event.data.u64 = id;
         ::epoll_ctl(rdhup_set, EPOLL_CTL_ADD, connection.socket.native_handle(), &event);
         ++counts.connections_open;
