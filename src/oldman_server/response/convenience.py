@@ -205,7 +205,6 @@ async def validate_file(
             "Cannot compare tz-aware and tz-naive datetimes. To avoid "
             "this conflict oldman-server is converting last_modified to UTC."
         )
-        last_modified.replace(tzinfo=timezone.utc)
     elif (
         last_modified.utcoffset() is not None
         and if_modified_since.utcoffset() is None
@@ -214,7 +213,10 @@ async def validate_file(
             "Cannot compare tz-aware and tz-naive datetimes. To avoid "
             "this conflict oldman-server is converting if_modified_since to UTC."
         )
-        if_modified_since.replace(tzinfo=timezone.utc)
+    # The header is in UTC, also when it does not say so. A last_modified
+    # without a zone is local time, as in file(): timestamp() takes it so.
+    if if_modified_since.utcoffset() is None:
+        if_modified_since = if_modified_since.replace(tzinfo=timezone.utc)
     if last_modified.timestamp() <= if_modified_since.timestamp():
         return HTTPResponse(status=304)
 

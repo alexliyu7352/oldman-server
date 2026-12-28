@@ -1,10 +1,12 @@
-from datetime import datetime, timezone
+import time
+
+from datetime import datetime, timedelta, timezone
 from logging import INFO
 
 import pytest
 
 from oldman_server.compat import Header
-from oldman_server.response import file_stream
+from oldman_server.response import file, file_stream
 from oldman_server.response.convenience import guess_content_type, validate_file
 
 
@@ -117,3 +119,32 @@ def test_a_file_stream_response_in_response_middleware(app, tmp_path):
     assert response.headers["x-seen"] == "1"
     assert seen["body"] is None
     assert seen["headers"][b"content-type"] == b"application/octet-stream"
+
+
+@pytest.mark.parametrize("zone", ("Asia/Taipei", "America/Los_Angeles"))
+@pytest.mark.parametrize("naive", ("header", "last modified", "both"))
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs tzset()")
+async def test_times_without_a_zone(zone, naive, monkeypatch, tmp_path):
+    """The header's is in UTC, the application's is local time, as file()
+    takes it, whose Last-Modified comes back in the header."""
+    path = tmp_path / "file.txt"
+    path.write_text("x")
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        sent = datetime(2023, 4, 1, 12, tzinfo=timezone.utc)
+        since = sent.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        if naive != "last modified":
+            since = since.removesuffix(" GMT")
+        request_headers = Header([["If-Modified-Since", since]])
+        for hours, status in ((-1, 304), (0, 304), (1, 200)):
+            modified = sent + timedelta(hours=hours)
+            if naive != "header":
+                modified = datetime.fromtimestamp(modified.timestamp())
+            response = await validate_file(request_headers, modified)
+            assert (response.status if response else 200) == status, hours
+            response = await file(path, last_modified=modified, request_headers=request_headers)
+            assert response.status == status, hours
+    finally:
+        monkeypatch.undo()
+        time.tzset()

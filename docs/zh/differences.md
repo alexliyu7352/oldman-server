@@ -90,6 +90,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - `file_stream()` 的响应在响应中间件里读 `body` 得到 None（内容在送出时才读出），读 `processed_headers` 得到它将要送出的响应头；原版两者都抛 `AttributeError`。
 - 响应辅助函数（`text()`、`html()`、`json()`、`raw()`、`redirect()`、`empty()`、`file()`、`file_stream()`）、`ResponseStream` 与 `request.respond()` 的 `headers` 接受任何 Mapping（包括只读的与 multidict，多值保留），并复制进响应自己的响应头，不改动调用方的对象。原版的 `redirect()` 把 `Location` 写进调用方传入的字典（传只读 Mapping 时抛 `TypeError`，重复使用同一个字典时 `Location` 留在里面），`file()`、`file_stream()` 同样往里写 `Last-Modified`、`Cache-Control` 等，`ResponseStream` 直接使用传入的 `Header` 对象。
 - `redirect()` 把网址里的空格写成 `%20`。原版写成 `+`，而 `+` 只在查询字符串里表示空格：`redirect("/meeting notes")` 会转到 `/meeting+notes`。
+- `validate_file()` 把没有 `GMT` 的 `If-Modified-Since` 当作 UTC，HTTP 里的时间都是 UTC。原版当作服务器的当地时间：时区与 UTC 差几小时，就有几小时里对改过的文件回 304，或把没改过的文件再发一次。（不带时区的 `last_modified` 是当地时间，与 `file()` 和原版相同。）
 - cookie 的 `expires` 带时区时换算成 UTC；原版写的是当地时间，却标成 GMT。不带时区的当作 UTC，与原版相同。
 - 同一进程里再次运行应用（再次 `app.run()`，或测试客户端的每次调用）时，debug 模式与自动重载按这一次的参数设定，不沿用上一次运行的；同一次运行里再加监听地址的 `prepare()` 仍只能把它们打开。原版在第一次以 debug 运行之后，之后的运行一直是 debug。
 - `app.add_task()` 收到的可等待对象只要不是 Task（包括 `asyncio.gather()` 返回的 future），都放进一个 Task，并返回这个 Task。原版把有名称的 future 原样登记，`app.stop()` 随后抛出 `AttributeError`，服务器停不下来。
