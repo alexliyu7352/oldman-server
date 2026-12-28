@@ -422,6 +422,7 @@ struct Waiter {
     // list: nothing allocated for the requests that never stream).
     std::list<Decision> chunks;
     Event more;
+    bool ended = false;  // the last of them has come: Python ended the stream
     // A tunnel's reading of the peer is paused by Python (backpressure).
     bool paused = false;
     Event resumed;
@@ -982,12 +983,15 @@ class Service {
                                                   use_tuple);
         if (ec) throw std::system_error(ec);
     }
-    // One write the peer must take within write_timeout_ms (see AppConnection).
+    // One write the peer must take within write_timeout_ms (see AppConnection);
+    // as the server stops, within a second (CANCELLED_WAIT in constants.py).
     // Every write after one that failed fails at once: Asio would wait for
     // the socket to become writable again, which it never does.
+    static constexpr uint32_t last_write_ms = 1000;
     asio::awaitable<void> timed_write(AppConnection& connection, std::string_view data) {
         if (connection.write_failed) throw std::system_error(EPIPE, std::system_category(), "write");
-        if (const auto timeout = shared.config.write_timeout_ms) wheel.arm(connection.write_timer, timeout);
+        const auto timeout = closing ? last_write_ms : shared.config.write_timeout_ms;
+        if (timeout) wheel.arm(connection.write_timer, timeout);
         std::exception_ptr failure;
         try {
             co_await write_all(connection, data);
@@ -2144,7 +2148,8 @@ public:
             }
             if (ended) break;
             while (waiter.chunks.empty() && !closing) co_await waiter.more.wait();
-            if (closing) { failed = true; break; }
+            // (One that Python has ended is written to its end: see stop.)
+            if (closing && !waiter.ended) { failed = true; break; }
             while (!waiter.chunks.empty() && !ended && !failed && !overrun) {
                 auto chunk = std::move(waiter.chunks.front());
                 waiter.chunks.pop_front();
@@ -2159,6 +2164,8 @@ public:
                 put(chunk.body);
                 ended = chunk.kind == DecisionKind::stream_end;
             }
+            // Written with the last piece, while the waiter is there for stop to see.
+            if (ended && send_body && framing == Framing::chunked) output.append("0\r\n\r\n");
             if (failed) break;
         }
         if (tunnel) {
@@ -2176,8 +2183,7 @@ public:
             retired = tunnel;  // told with "lost", which leaves its handler to the WebSocket
             co_return;
         }
-        if (send_body && framing == Framing::chunked) output.append("0\r\n\r\n");
-        if (send_body && framing == Framing::length && sent != start.content_length) close = true;
+        if (closing || (send_body && framing == Framing::length && sent != start.content_length)) close = true;
     }
     // A file a streamed response reads: opened and read by the file threads
     // (a read that is not in the page cache blocks), each result posted back.
@@ -2479,6 +2485,7 @@ public:
             // Continuation of a streamed response that respond_application writes.
             if (!waiter.replied) return;
             waiter.chunks.push_back(Decision{code, std::move(body), 0, retire, {}, kind});
+            if (kind == DecisionKind::stream_end) waiter.ended = true;
             // Several pieces may come in one batch: wake the writer once.
             waiter.more.set();
             return;
@@ -2550,12 +2557,17 @@ public:
         for (auto* connection : idle)
             if (!connection->input_pending()) connection->shut_input();
     }
+    // Cuts off every connection, but for a stream that Python has ended: what
+    // a handler cancelled by the stop sent last (in its `finally`) is queued
+    // just before this, and is written first.
     asio::awaitable<void> stop() {
         closing = true;
         stop_accepting();
         for (auto& [id, peer] : app_peers) {
             peer->shut_input();
-            peer->shut_output();
+            const auto stream = waiters.find(peer->handling);
+            if (stream == waiters.end() || !stream->second.ended) peer->shut_output();
+            else wheel.arm(peer->write_timer, last_write_ms);  // for the write that waits now, if one does
         }
         for (auto& [id, flow] : body_flows) flow->wake();
         if (!batch.empty()) {
@@ -2722,8 +2734,10 @@ void NetworkServer::resolve_batch(std::vector<RequestDecision> decisions) {
         if (groups[shard].empty()) continue;
         auto count = groups[shard].size();
         asio::post(*p->contexts[shard], [impl = p, shard, batch = std::move(groups[shard])]() mutable {
+            // Also while stop() waits for its turn: these were sent before it,
+            // and may be the end of a stream (see Service::stop).
             auto& service = impl->services[shard];
-            if (!impl->shared.running || !service) return;
+            if (!service) return;
             for (auto& decision : batch) {
                 service->resolve(decision.id, decision.code, std::move(decision.body), decision.retire,
                                  std::move(decision.headers), decision.kind, decision.content_length,

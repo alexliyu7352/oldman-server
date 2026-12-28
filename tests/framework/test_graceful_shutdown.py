@@ -169,6 +169,61 @@ def test_a_stream_cut_off_after_the_grace_period_can_still_end(app, port, addres
     assert received[0].endswith(b"3\r\nbye\r\n0\r\n\r\n")
 
 
+@pytest.mark.skipif(not native_server(Config()), reason="native host")
+@pytest.mark.parametrize("reads", (True, False), ids=["reads late", "never reads"])
+def test_an_ended_stream_is_written_before_the_connection_is_cut(app, port, reads):
+    """The end of the stream is queued behind data its client has not taken
+    yet: the shard writes both before it closes the connection, but it does
+    not wait for a client that takes nothing for longer than a second."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.2
+    body = b"x" * (16 << 20)  # far more than the socket buffers hold
+    ended, received = threading.Event(), []
+
+    @app.get("/")
+    async def handler(request):
+        response = await request.respond(content_type="text/plain")
+        sending = asyncio.ensure_future(response.send(body))
+        request.app.ctx.handling.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await response.eof()
+            await sending
+            ended.set()
+
+    def client():
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert ended.wait(10)
+            time.sleep(0.3 if reads else 4)
+            data = bytearray()
+            try:
+                while chunk := sock.recv(1 << 20):
+                    data += chunk
+            except ConnectionError:
+                pass
+            received.append(bytes(data))
+
+    @app.listener("after_server_start")
+    async def _request(app, loop):
+        app.ctx.handling = asyncio.Event()
+        app.ctx.client = threading.Thread(target=client)
+        app.ctx.client.start()
+        await app.ctx.handling.wait()
+        app.stop()
+
+    started = time.monotonic()
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    took = time.monotonic() - started
+    app.ctx.client.join(timeout=15)
+    if reads:
+        head, _, sent = received[0].partition(b"\r\n\r\n")
+        assert sent == b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+    else:
+        assert took < 3.5
+        assert len(received[0]) < len(body)
+
+
 @pytest.mark.skipif(native_server(Config()), reason="the asyncio server's transport")
 @pytest.mark.parametrize("new_loop", (asyncio.new_event_loop, asyncio.SelectorEventLoop), ids=["default", "asyncio"])
 def test_what_the_transport_holds_goes_out_before_the_connection_is_cut(app, port, monkeypatch, new_loop):
