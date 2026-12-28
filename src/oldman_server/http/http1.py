@@ -10,12 +10,14 @@ if TYPE_CHECKING:
 import re
 
 from asyncio import CancelledError, sleep
+from functools import partial
 from time import perf_counter
 
 from oldman_server.compat import Header
 from oldman_server.exceptions import (
     BadRequest,
     ExpectationFailed,
+    OldmanServerException,
     PayloadTooLarge,
     RequestCancelled,
     ServerError,
@@ -548,14 +550,18 @@ class Http(Stream, metaclass=TouchUpMeta):
         )
 
         # FIXME: Avoid this by refactoring error handling and response code
-        self.request = self.protocol.request_class(
-            url_bytes=url_bytes,
+        request = partial(
+            self.protocol.request_class,
             headers=Header({}),
             version="1.1",
             method="NONE",
             transport=self.protocol.transport,
             app=self.protocol.app,
         )
+        try:
+            self.request = request(url_bytes=url_bytes)
+        except OldmanServerException:  # the error to answer may be this one
+            self.request = request(url_bytes=b"*")
         self.request.stream = self
 
     def log_response(self) -> None:
