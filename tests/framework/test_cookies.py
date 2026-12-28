@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
 from unittest.mock import Mock
 
@@ -618,3 +618,23 @@ def test_get_cookies_of_a_request_class_that_returns_nothing(app):
 
     _, response = app.test_client.get("/")
     assert response.json == [{"mine": 1}, {"mine": 1}]
+
+
+@pytest.mark.parametrize(
+    "expires",
+    (
+        datetime(2030, 1, 1, 18, 30),
+        datetime(2030, 1, 1, 18, 30, tzinfo=timezone.utc),
+        datetime(2030, 1, 2, 2, 30, tzinfo=timezone(timedelta(hours=8))),
+        datetime(2030, 1, 1, 10, 30, tzinfo=timezone(timedelta(hours=-8))),
+    ),
+)
+def test_the_expiry_is_sent_in_utc(expires):
+    cookie = Cookie("a", "b", expires=expires)
+    assert "expires=Tue, 01-Jan-2030 18:30:00 GMT" in str(cookie)
+    assert cookie.expires is expires
+
+
+def test_an_expiry_that_utc_cannot_express_is_sent_as_it_stands():
+    never = datetime.max.replace(tzinfo=timezone(timedelta(hours=-8)))
+    assert "expires=Fri, 31-Dec-9999 23:59:59 GMT" in str(Cookie("a", "b", expires=never))
