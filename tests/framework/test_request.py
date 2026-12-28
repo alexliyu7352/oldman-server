@@ -315,3 +315,17 @@ def test_custom_ctx():
     _, resp = app.test_client.get("/")
 
     assert resp.json == [True, True, "foo"]
+
+
+@pytest.mark.parametrize("value", (0, ""))
+def test_an_id_that_is_false_is_kept(app: OldmanServer, value):
+    calls = []
+
+    class OwnRequest(Request):
+        def generate_id(self):
+            calls.append(value)
+            return value
+
+    request = OwnRequest(b"/", {}, "1.1", "GET", None, app)
+    assert [request.id, request.id] == [value, value]
+    assert len(calls) == 1
