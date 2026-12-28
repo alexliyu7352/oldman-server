@@ -20,6 +20,7 @@ from oldman_server.log import LOGGING_CONFIG_DEFAULTS
 from oldman_server.native import native_server
 from oldman_server.response import text
 from oldman_server.router import Route
+from oldman_server.server.socket import bind_socket
 
 from .conftest import get_port
 
@@ -629,3 +630,10 @@ def test_an_empty_context_object_is_kept():
     ctx = Context()
     app = OldmanServer("EmptyContext", ctx=ctx)
     assert app.ctx is ctx
+
+
+def test_an_address_in_use_is_refused():
+    # On Windows too, where SO_REUSEADDR allows a second listener.
+    with bind_socket("127.0.0.1", 0) as sock:
+        with pytest.raises(OSError):
+            bind_socket("127.0.0.1", sock.getsockname()[1])

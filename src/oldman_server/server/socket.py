@@ -8,6 +8,7 @@ from ipaddress import ip_address
 from pathlib import Path
 from typing import Any
 
+from oldman_server.compat import OS_IS_WINDOWS
 from oldman_server.constants import DEFAULT_BACKLOG
 
 
@@ -29,7 +30,10 @@ def bind_socket(host: str, port: int, *, backlog=DEFAULT_BACKLOG) -> socket.sock
         )
     except ValueError:  # Hostname, may become AF_INET or AF_INET6
         sock = socket.socket()
-    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    if not OS_IS_WINDOWS:
+        # An address whose connections have just closed. On Windows it is not
+        # in use then, and the option would allow one that another serves on.
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     sock.bind(location)
     sock.listen(backlog)
     sock.set_inheritable(True)

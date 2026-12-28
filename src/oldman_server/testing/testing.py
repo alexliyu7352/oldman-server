@@ -7,6 +7,7 @@ from socket import AF_INET, AF_INET6, SO_REUSEADDR, SOCK_STREAM, SOL_SOCKET, soc
 
 import httpx
 from oldman_server import OldmanServer  # type: ignore
+from oldman_server.compat import OS_IS_WINDOWS  # type: ignore
 from oldman_server.log import logger  # type: ignore
 from oldman_server.mixins.startup import RUN_CONFIG_KEYS  # type: ignore
 from oldman_server.request import Request  # type: ignore
@@ -53,11 +54,12 @@ def _blank(*_, **__):
 
 def bind_test_socket(host: str, port: typing.Optional[int] = None):
     """A socket bound to `host` and `port` (None: one the system picks), with
-    SO_REUSEADDR as the servers' own bind_socket: (socket, host for URLs,
-    port bound)."""
+    SO_REUSEADDR as the servers' own bind_socket (not on Windows): (socket,
+    host for URLs, port bound)."""
     ip = ip_address(host)
     sock = socket(AF_INET6 if isinstance(ip, IPv6Address) else AF_INET, SOCK_STREAM)
-    sock.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
+    if not OS_IS_WINDOWS:
+        sock.setsockopt(SOL_SOCKET, SO_REUSEADDR, 1)
     sock.bind((host, port or 0))
     bound = sock.getsockname()[1]
     return sock, (f"[{host}]" if isinstance(ip, IPv6Address) else host), bound
