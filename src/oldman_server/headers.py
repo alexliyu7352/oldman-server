@@ -5,7 +5,7 @@ import re
 from collections.abc import Iterable
 from functools import lru_cache
 from ipaddress import ip_address, ip_network
-from typing import Any
+from typing import Any, cast
 from urllib.parse import unquote
 
 from oldman_server.exceptions import InvalidHeader
@@ -272,6 +272,11 @@ class AcceptList(list):
         Accept headers typically include `*/*`, in particular if the header
         is missing, is not manually set, or if the client is a browser.
 
+        A type with q=0 is not accepted, whatever a wildcard says (RFC 9110,
+        s. 12.4.2). Other than that the order above decides, not the most
+        specific entry: `*/*, application/json;q=0.5` takes JSON like any
+        other type.
+
         Note: the returned object behaves as a string of the mime argument
         that matched, and is empty/falsy if no match was found. The matched
         header entry `MediaType` or `None` is available as the `m` attribute.
@@ -283,14 +288,28 @@ class AcceptList(list):
         Returns:
             Match: A match object with the mime string and the MediaType object.
         """  # noqa: E501
+        refuses = any(not acc.q for acc in self)
         a = sorted(
             (-acc.q, i, j, mime, acc)
             for j, acc in enumerate(self)
-            if accept_wildcards or not acc.has_wildcard
+            if acc.q and (accept_wildcards or not acc.has_wildcard)
             for i, mime in enumerate(mimes)
-            if acc.match(mime)
+            if acc.match(mime) and not (refuses and self._refused(mime))
         )
         return Matched(*(a[0][-2:] if a else ("", None)))
+
+    def _refused(self, mime: str) -> bool:
+        """Whether the most specific entry for a type that one matches has
+        q=0. (Of a type with a wildcard, another may be accepted.)"""
+        asked = cast(MediaType, MediaType._parse(mime))
+        if asked.has_wildcard:
+            return False
+        *_, q = max(
+            (acc.type != "*", acc.subtype != "*", -len(acc.params.keys() - {"q"}), acc.q)
+            for acc in self
+            if acc.match(asked)
+        )
+        return not q
 
     def __str__(self):
         """Format as Accept header value (parsed, not original)."""

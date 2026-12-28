@@ -467,3 +467,27 @@ def test_multiple_fields_accessor(app: OldmanServer):
         "/", headers=(("Example-Field", "Foo, Bar"), ("Example-Field", "Baz"))
     )
     assert response.json["field"] == "Foo, Bar,Baz"
+
+
+@pytest.mark.parametrize(
+    "accept,mimes,expected",
+    (
+        ("application/json;q=0", ("application/json",), ""),
+        ("*/*, application/json;q=0", ("application/json", "text/html"), "text/html"),
+        ("*/*, application/json;q=0", ("application/json",), ""),
+        ("text/*;q=0, */*", ("text/html", "application/json"), "application/json"),
+        # What is accepted by name is, whatever a wildcard refuses.
+        ("*/*;q=0, text/html", ("application/json", "text/html"), "text/html"),
+        ("text/*;q=0, text/html;q=0.1", ("text/plain", "text/html"), "text/html"),
+        ("text/html;level=1, text/html;q=0", ("text/html",), ""),
+        ("application/json;v=2;q=0, application/json", ("application/json",), "application/json"),
+        # Of any text, another is.
+        ("text/plain;q=0, text/*", ("text/*",), "text/*"),
+        ("text/*;q=0, text/html", ("text/*",), "text/*"),
+        ("text/plain;q=0", ("text/*",), ""),
+        # Without a zero, as before.
+        ("*/*, application/json;q=0.5", ("application/json", "text/html"), "application/json"),
+    ),
+)
+def test_a_type_with_quality_zero_is_not_accepted(accept, mimes, expected):
+    assert headers.parse_accept(accept).match(*mimes).mime == expected
