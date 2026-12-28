@@ -99,8 +99,8 @@ def serve(
             to `HttpProtocol`.
         backlog (int, optional): The maximum number of queued connections
             passed to socket.listen(). Defaults to `100`.
-        register_sys_signals (bool, optional): Register SIGINT and SIGTERM.
-            Defaults to `True`.
+        register_sys_signals (bool, optional): Handle SIGINT and SIGTERM. If
+            not, they are left as the program has them. Defaults to `True`.
         run_multiple (bool, optional): Run multiple workers. Defaults
             to `False`.
         run_async (bool, optional): Return an AsyncServer object.
@@ -179,6 +179,9 @@ class _Stop:
                  escalates: bool = True):
         self.app, self.loop = app, loop
         self.escalates = escalates
+        # Whether it handles the signals (register_sys_signals): if not, they
+        # are the program's while it starts, serves and stops.
+        self.registered = False
         # requested: a stop, from a signal or app.stop(); signalled: from a
         # signal, which cancels the startup.
         self.requested = self.serving = self.signalled = False
@@ -216,15 +219,17 @@ def _setup_system_signals(
 ) -> _Stop:  # no cov
     stop = _Stop(app, loop, escalates=not run_multiple)
     os.environ["OLDMAN_SERVER_WORKER_PROCESS"] = "true"
+    if not register_sys_signals:
+        return stop
+    stop.registered = True
     # Register signals for graceful termination
     if OS_IS_WINDOWS:
         # Its selector loop does not wake for a signal: frequent wakeups.
-        if register_sys_signals:
-            ctrlc_workaround_for_windows(app)
+        ctrlc_workaround_for_windows(app)
         return stop
     for _signal in [SIGINT, SIGTERM]:
-        signal_func(_signal, stop if register_sys_signals else SIG_IGN)
-    if register_sys_signals and run_multiple:
+        signal_func(_signal, stop)
+    if run_multiple:
         # As app.stop(): it would keep serving, and holding its socket, with
         # nothing managing it.
         signal_with_parent(SIGTERM)
@@ -402,8 +407,9 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
 
     if stop is not None:
         # The stop phases run once; further signals are ignored meanwhile.
-        for _signal in [SIGINT, SIGTERM]:
-            signal_func(_signal, SIG_IGN)
+        if stop.registered:
+            for _signal in [SIGINT, SIGTERM]:
+                signal_func(_signal, SIG_IGN)
         if stop.serving:
             # What fails from here is the stop of a server that ran, not a
             # failed start (worker_serve tells the manager accordingly).

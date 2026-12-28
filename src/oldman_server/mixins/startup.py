@@ -221,7 +221,7 @@ class StartupMixin(metaclass=AppMeta):
             protocol (Optional[Type[Protocol]]): Subclass of asyncio Protocol class.
             backlog (int): A number of unaccepted connections that the system will allow
                 before refusing new connections.
-            register_sys_signals (bool): Register SIG* events.
+            register_sys_signals (bool): Handle SIGINT and SIGTERM. `False` (single process only) leaves them as the program has them: without a handler of its own, Ctrl+C stops the server and raises `KeyboardInterrupt`, and SIGTERM ends the process at once.
             access_log (Optional[bool]): Enables writing access logs (slows server).
             unix (Optional[str]): Unix socket to listen on instead of TCP port.
             loop (Optional[AbstractEventLoop]): AsyncIO event loop.
@@ -1233,6 +1233,8 @@ class StartupMixin(metaclass=AppMeta):
             for app in apps:
                 app.shared_ctx.lock()
             worker_serve(monitor_publisher=None, **kwargs)
+        except KeyboardInterrupt:  # register_sys_signals=False: not a failure
+            raise
         except BaseException:
             error_logger.exception(
                 "Experienced exception while trying to serve"

@@ -264,3 +264,93 @@ def test_a_sigterm_after_a_run_ends_the_process(tmp_path, port, workers):
     assert "RUN ENDED" in completed.stdout, completed.stdout + completed.stderr
     assert "STILL RUNNING" not in completed.stdout
     assert completed.returncode == -signal.SIGTERM, completed.stdout + completed.stderr
+
+
+OWN_SIGNALS = """
+import asyncio
+import os
+import signal
+import sys
+
+from oldman_server import OldmanServer
+
+app = OldmanServer("OwnSignals")
+app.add_route(lambda request: None, "/", name="index")
+own = sys.argv[1] == "own"
+
+
+@app.after_server_start
+async def ready(app):
+    print("ready", signal.getsignal(signal.SIGTERM), flush=True)
+    asyncio.get_running_loop().call_later(0.1, os.kill, os.getpid(), getattr(signal, sys.argv[2]))
+    asyncio.get_running_loop().call_later(2, app.stop)  # the signal had no effect
+
+
+@app.before_server_stop
+async def stopping(app):
+    os.kill(os.getpid(), signal.SIGTERM) if own else None
+    print("stopping", flush=True)
+
+
+if __name__ == "__main__":
+    if own:
+        def handler(number, frame):
+            print("own handler", signal.Signals(number).name, flush=True)
+            app.stop()
+
+        signal.signal(signal.SIGINT, handler)
+        signal.signal(signal.SIGTERM, handler)
+    try:
+        app.run(port={port}, access_log=False, single_process=True, register_sys_signals=False)
+    except KeyboardInterrupt:
+        print("interrupted", flush=True)
+"""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX signals")
+@pytest.mark.parametrize("signal_name", ("SIGINT", "SIGTERM"))
+@pytest.mark.parametrize("handler", ("own", "none"))
+def test_without_register_sys_signals_the_program_has_its_signals(tmp_path, port, handler, signal_name):
+    import subprocess
+    import sys
+
+    script = tmp_path / "own_signals.py"
+    script.write_text(OWN_SIGNALS.replace("{port}", str(port)))
+    completed = subprocess.run(
+        [sys.executable, str(script), handler, signal_name],
+        cwd=tmp_path, capture_output=True, text=True, timeout=20,
+    )
+    output = completed.stdout + completed.stderr
+    if handler == "own":
+        # While it serves, and while it stops.
+        assert f"own handler {signal_name}" in output and output.count("own handler") == 2, output
+        assert "stopping" in output and completed.returncode == 0, output
+    elif signal_name == "SIGINT":
+        assert "stopping" in output and "interrupted" in output, output
+        assert "exception" not in output.lower(), output
+        assert completed.returncode == 0, output
+    else:
+        assert completed.returncode == -signal.SIGTERM, output
+
+
+def test_a_server_beside_the_main_thread(app, port):
+    """Only the main thread can set a signal handler: without
+    register_sys_signals the server needs none."""
+    from threading import Thread
+
+    ran = []
+
+    @app.after_server_start
+    async def end(app):
+        ran.append("started")
+        app.stop()
+
+    app.after_server_stop(lambda app: ran.append("stopped"))
+
+    def serve():
+        app.run(HOST, port, single_process=True, register_sys_signals=False)
+
+    thread = Thread(target=serve)
+    thread.start()
+    thread.join(20)
+    assert ran == ["started", "stopped"]
