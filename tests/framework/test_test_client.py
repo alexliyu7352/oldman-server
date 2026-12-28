@@ -3,7 +3,6 @@ the app it ran."""
 import subprocess
 import sys
 import warnings
-from socket import socket
 
 import pytest
 
@@ -191,16 +190,14 @@ def test_no_response_raises_instead_of_returning_none(app: OldmanServer):
     async def index(request):
         return text("ok")
 
-    # Bound and not listening: a connection is refused, and none of the servers
-    # that the clients start is given this port.
-    with socket() as closed:
-        closed.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{closed.getsockname()[1]}/"
-        with pytest.raises(ValueError, match="ConnectError"):
-            app.test_client.get(url)
-        with ReusableClient(app) as client:
-            with pytest.raises(httpx.ConnectError):
-                client.get(url)
+    # Nobody listens on port 1, and no system gives it to the clients' servers.
+    # (A port kept bound without listening does not refuse on macOS.)
+    url = "http://127.0.0.1:1/"
+    with pytest.raises(ValueError, match="ConnectError"):
+        app.test_client.get(url)
+    with ReusableClient(app) as client:
+        with pytest.raises(httpx.ConnectError):
+            client.get(url)
 
 
 def test_a_server_that_does_not_start_raises(app: OldmanServer):
