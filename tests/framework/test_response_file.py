@@ -162,3 +162,12 @@ async def test_a_file_of_the_epoch(tmp_path):
     response = await file(path, last_modified=None, request_headers=Header({"If-Modified-Since": epoch}))
     assert response.status == 200
     assert "Last-Modified" not in response.headers
+
+
+@pytest.mark.parametrize("name", ("a.txt", "a.html", "a.js", "a.csv", "a.png", "a.unknown", "a"))
+async def test_file_stream_has_the_content_type_of_file(name, tmp_path):
+    (tmp_path / name).write_bytes(b"x")
+
+    streamed = await file_stream(tmp_path / name)
+    assert streamed.content_type == (await file(tmp_path / name)).content_type
+    assert (await file_stream(tmp_path / name, mime_type="text/x")).content_type == "text/x"
