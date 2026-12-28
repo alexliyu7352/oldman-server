@@ -6,6 +6,7 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -1354,6 +1355,35 @@ def test_a_connection_that_a_forked_child_has_too(backend, same_thread):
     ''')
     assert lines["ANSWER"] == "200 forked"
     assert float(lines["CPU"]) < 0.3
+
+
+@pytest.mark.parametrize("same_thread", (True, False), ids=("same-thread", "shard-threads"))
+@pytest.mark.parametrize("backend", ["epoll", "io_uring"])
+def test_a_program_does_not_get_the_connections(tmp_path, backend, same_thread):
+    # os.system() closes no descriptor for the program that it starts.
+    if backend == "io_uring" and not io_uring_available():
+        pytest.skip("io_uring_setup is not permitted here")
+    port = free_port()
+    lines, _ = run(f'''
+        app.config.NATIVE_SERVER = True
+        app.config.NATIVE_SAME_THREAD = {same_thread}
+        app.config.NATIVE_REACTOR_BACKEND = "{backend}"
+
+        @app.get("/program")
+        async def program(request):
+            return text(str(os.system("ls -l /proc/self/fd > {tmp_path}/descriptors")))
+
+        @app.after_server_start
+        async def requests(app):
+            print("ANSWER", *await exchange({port}, b"GET /program HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n"), flush=True)
+            app.stop()
+
+        app.run(host="127.0.0.1", port={port}, single_process=True)
+    ''')
+    assert lines["ANSWER"] == "200 0"
+    listed = (tmp_path / "descriptors").read_text()
+    # (0 to 2 are those of the tests.)
+    assert not [line for line in listed.splitlines() if re.search(r" ([3-9]|\d\d+) -> socket:", line)], listed
 
 
 @pytest.mark.parametrize("backend", ["epoll", "io_uring"])

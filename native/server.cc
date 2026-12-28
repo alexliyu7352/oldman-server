@@ -1188,15 +1188,18 @@ class Service {
         failures = 0;
         if (!accepts()) co_return false;
         if (socket.native_handle() >= descriptor_ceiling) descriptors_low = true;
-        send_at_once(socket, remote);
+        set_up(socket, remote);
         if (counted && own_slot) count_connection(1);
         owner.hand_off(target, std::move(socket), remote, listener.unix_path, counted);
         co_return true;
     }
-    // As asyncio and uvloop: each piece of a streamed response goes out as it
-    // is written, not after the peer acknowledges the last (delayed
+    // As asyncio and uvloop: a program that the application starts does not get
+    // the connection (but for one that another thread starts between Asio's
+    // accept and this), and each piece of a streamed response goes out as it is
+    // written, not after the peer acknowledges the last (delayed
     // acknowledgements held them back some 40 ms).
-    static void send_at_once(Socket& socket, const Endpoint& remote) {
+    static void set_up(Socket& socket, const Endpoint& remote) {
+        ::fcntl(socket.native_handle(), F_SETFD, FD_CLOEXEC);
         if (remote.data()->sa_family == AF_UNIX) return;
         const int on = 1;
         ::setsockopt(socket.native_handle(), IPPROTO_TCP, TCP_NODELAY, &on, sizeof on);
@@ -1220,7 +1223,7 @@ class Service {
             if (ec == asio::error::connection_aborted || ec.value() == EPROTO) continue;  // that one ended
             if (ec) return;  // none left, or a failure: accepting ends with the drain anyway
             if (socket.native_handle() >= descriptor_ceiling) descriptors_low = true;
-            send_at_once(socket, remote);
+            set_up(socket, remote);
             ++counts.connections_assigned;  // as hand_off counts it
             adopt(std::move(socket), remote, *listener.unix_path, false);
         }
