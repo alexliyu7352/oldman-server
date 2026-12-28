@@ -839,3 +839,13 @@ async def test_autoregister_does_not_shadow_a_parameterized_signal(app):
     await app.dispatch("shop.order.paid")
     assert received == ["paid", "paid"]
     assert "shop.order.paid" not in app.signal_router.name_index
+
+
+async def test_finalizing_again_adds_no_signal(app):
+    app.signal_router.finalize()
+    before = len(app.signal_router.routes)
+
+    for _ in range(3):
+        app.signal_router.reset()
+        app.signal_router.finalize()
+    assert len(app.signal_router.routes) == before

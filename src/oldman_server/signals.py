@@ -398,7 +398,9 @@ class SignalRouter(BaseRouter):
         Raises:
             RuntimeError: If the router is finalized outside of an event loop
         """  # noqa: E501
-        self.add(_blank, "sanic.__signal__.__init__")
+        # Once: the router is finalized again after reset() (app.amend()).
+        if all(signal.handler is not _blank for signal in self.routes):
+            self.add(_blank, "sanic.__signal__.__init__")
 
         try:
             self.ctx.loop = asyncio.get_running_loop()
