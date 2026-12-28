@@ -1567,3 +1567,40 @@ def test_every_application_has_the_main_process_s_state_in_the_workers(tmp_path)
     assert text.count("first: PRODUCTION False False one") == 2, text
     assert text.count("second: DEBUG True True two") == 2, text
     assert process.returncode == 0, text
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("change", ("restart()", "restart(zero_downtime=True)", "scale(1)"))
+def test_a_worker_that_was_replaced_or_scaled_away_is_reaped(tmp_path, change):
+    # The main process starts nothing else afterwards, which would reap it
+    # by chance.
+    marker = tmp_path / "restarted"
+    process = start(
+        tmp_path,
+        f"""
+        @app.after_server_start
+        async def change_once(app):
+            if app.m.name.startswith("Oldman-Server-0") and not os.path.exists({str(marker)!r}):
+                open({str(marker)!r}, "w").close()
+                app.m.{change}
+
+        @app.after_server_stop
+        async def stopped(app):
+            print(f"worker {{os.getpid()}} stopped", flush=True)
+        """,
+    )
+    try:
+        output = read_until(process, b" stopped").decode()
+        ended = Path("/proc") / re.search(r"worker (\d+) stopped", output)[1]
+        deadline = time.monotonic() + 10
+        while ended.exists():  # until it is reaped, once it has ended
+            assert time.monotonic() < deadline, output
+            time.sleep(0.1)
+        assert process.poll() is None
+        os.kill(process.pid, signal.SIGTERM)
+        text = finish(process)
+        assert process.returncode == 0, text
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()

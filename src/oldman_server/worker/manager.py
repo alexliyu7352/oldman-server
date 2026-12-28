@@ -6,6 +6,7 @@ from collections.abc import Iterable, MutableMapping
 from contextlib import suppress
 from enum import IntEnum, auto
 from itertools import chain, count
+from multiprocessing import active_children
 from multiprocessing.connection import Connection
 from multiprocessing.context import BaseContext
 from random import choice
@@ -343,6 +344,9 @@ class WorkerManager:
                 self._sync_states()
                 self._check_health()
                 self._cleanup_non_tracked_workers()
+                # Reaps every child that has ended: also those a restart or a
+                # smaller scale left, which are in no worker any more.
+                active_children()
             except InterruptedError:
                 if not OS_IS_WINDOWS:
                     raise
