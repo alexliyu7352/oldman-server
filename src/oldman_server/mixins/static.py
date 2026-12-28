@@ -16,7 +16,7 @@ from oldman_server.base.meta import AppMeta
 from oldman_server.compat import clear_function_annotate, stat_async
 from oldman_server.exceptions import FileNotFound, Forbidden, HeaderNotFound, RangeNotSatisfiable
 from oldman_server.handlers import ContentRangeHandler
-from oldman_server.handlers.directory import DirectoryHandler
+from oldman_server.handlers.directory import DirectoryHandler, may_leave_root
 from oldman_server.log import error_logger
 from oldman_server.mixins.base import BaseMixin
 from oldman_server.models.futures import FutureStatic
@@ -149,7 +149,11 @@ class StaticMixin(BaseMixin, metaclass=AppMeta):
 
         if not directory_handler:
             directory_handler = DirectoryHandler(
-                uri=uri, directory=file_or_directory, index=index
+                uri=uri,
+                directory=file_or_directory,
+                index=index,
+                follow_external_symlink_files=follow_external_symlink_files,
+                follow_external_symlink_dirs=follow_external_symlink_dirs,
             )
 
         static = FutureStatic(
@@ -428,19 +432,13 @@ class StaticHandleMixin(metaclass=AppMeta):
 
         file_path = file_path_raw.resolve()
 
-        try:
-            file_path.relative_to(root_path)
-        except ValueError:
-            # Check if it's a symlink and determine its type
-            is_file_symlink = (
-                file_path_raw.is_symlink() and not file_path.is_dir()
-            )
-            if is_file_symlink:
-                allowed = follow_external_symlink_files
-            else:
-                allowed = follow_external_symlink_dirs
-            if not allowed:
-                reject()
+        if not file_path.is_relative_to(root_path) and not may_leave_root(
+            file_path_raw,
+            file_path,
+            follow_external_symlink_files,
+            follow_external_symlink_dirs,
+        ):
+            reject()
 
         return file_path, None
 

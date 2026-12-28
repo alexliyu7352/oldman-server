@@ -270,3 +270,44 @@ def test_a_path_leads_where_resolving_all_of_it_leads(tmp_path, monkeypatch):
                     found += 1
                     assert os.path.samestat(stats, os.stat(got)), (directory, uri)
     assert found or os.name != "posix"
+
+
+@pytest.fixture
+def linked_indexes(tmp_path):
+    """Directories whose index file is a link, or that are links."""
+    root, outside = tmp_path / "root", tmp_path / "outside"
+    for directory in (root / "to_file", root / "to_inside", root / "both", root / "real", outside):
+        directory.mkdir(parents=True)
+    (outside / "index.html").write_text("outside")
+    (root / "real" / "index.html").write_text("real")
+    (root / "to_file" / "index.html").symlink_to(outside / "index.html")
+    (root / "to_inside" / "index.html").symlink_to(root / "real" / "index.html")
+    (root / "both" / "index.html").symlink_to(outside / "index.html")
+    (root / "both" / "other.html").write_text("other")
+    (root / "to_dir").symlink_to(outside)
+    return root
+
+
+@pytest.mark.parametrize("follow_dirs", (False, True))
+@pytest.mark.parametrize("follow_files", (False, True))
+@pytest.mark.parametrize("own_handler", (False, True))
+def test_an_index_file_is_a_link_as_any_file(app, linked_indexes, own_handler, follow_files, follow_dirs):
+    follow = {"follow_external_symlink_files": follow_files, "follow_external_symlink_dirs": follow_dirs}
+    index = ["index.html", "other.html"]
+    if own_handler:
+        handler = DirectoryHandler("/static", linked_indexes, index=index, **follow)
+        app.static("/static", linked_indexes, directory_handler=handler, **follow)
+    else:
+        app.static("/static", linked_indexes, index=index, **follow)
+
+    def get(path):
+        _, response = app.test_client.get(f"/static/{path}")
+        return response.text if response.status == 200 else response.status
+
+    for name in ("real", "to_inside", "to_file", "to_dir"):
+        assert get(f"{name}/") == get(f"{name}/index.html"), name
+    assert get("real/") == get("to_inside/") == "real"
+    assert get("to_file/") == ("outside" if follow_files else 404)
+    assert get("to_dir/") == ("outside" if follow_dirs else 404)
+    # One that may not be served is as one that is not there.
+    assert get("both/") == ("outside" if follow_files else "other")

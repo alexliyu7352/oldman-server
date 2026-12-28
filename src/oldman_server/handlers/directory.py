@@ -9,6 +9,14 @@ from oldman_server.request import Request
 from oldman_server.response import file
 
 
+def may_leave_root(path: Path, target: Path, follow_files: bool, follow_dirs: bool) -> bool:
+    """Whether `path`, which leads to `target` outside the static root, may be
+    served: by follow_external_symlink_files when it is a link to a file
+    itself, by follow_external_symlink_dirs when it lies in a linked
+    directory."""
+    return follow_files if path.is_symlink() and not target.is_dir() else follow_dirs
+
+
 class DirectoryHandler:
     """Serve a directory's index file.
 
@@ -17,6 +25,12 @@ class DirectoryHandler:
         directory (Path): The directory to serve files from.
         index (str | Sequence[str] | None): The index file(s) to
             serve if the directory is requested. Defaults to None.
+        follow_external_symlink_files (bool): Whether an index file may be a
+            symlink to a file outside the directory. Defaults to False; an
+            index file that may not be served counts as missing.
+        follow_external_symlink_dirs (bool): Whether an index file may lie
+            outside the directory otherwise: in a directory that is a symlink,
+            or where a name with `..` leads. Defaults to False.
     """
 
     def __init__(
@@ -24,6 +38,8 @@ class DirectoryHandler:
         uri: str,
         directory: Path,
         index: str | Sequence[str] | None = None,
+        follow_external_symlink_files: bool = False,
+        follow_external_symlink_dirs: bool = False,
     ) -> None:
         if isinstance(index, str):
             index = [index]
@@ -32,6 +48,8 @@ class DirectoryHandler:
         self.base = uri.strip("/")
         self.directory = directory
         self.index = tuple(index)
+        self.follow_external_symlink_files = follow_external_symlink_files
+        self.follow_external_symlink_dirs = follow_external_symlink_dirs
 
     async def handle(self, request: Request, path: str):
         """Handle the request.
@@ -50,8 +68,18 @@ class DirectoryHandler:
         current = unquote(path).strip("/")[len(self.base) :].strip("/")  # noqa: E203
         for file_name in self.index:
             index_file = self.directory / current / file_name
-            if index_file.is_file():
+            if index_file.is_file() and self._may_serve(index_file):
                 return await file(index_file)
 
         # A directory is not a resource the static route serves.
         raise NotFound("File not found")
+
+    def _may_serve(self, index_file: Path) -> bool:
+        """The rule of the static route for a file asked for by its own URL."""
+        target = index_file.resolve()
+        return target.is_relative_to(self.directory.resolve()) or may_leave_root(
+            index_file,
+            target,
+            self.follow_external_symlink_files,
+            self.follow_external_symlink_dirs,
+        )
