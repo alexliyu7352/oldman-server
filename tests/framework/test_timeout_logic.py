@@ -91,9 +91,18 @@ def test_check_timeouts_write_timeout(protocol: HttpProtocol, mock_transport):
     # A write waiting for the client past KEEP_ALIVE_TIMEOUT +
     # GRACEFUL_TCP_CLOSE_TIMEOUT cuts the connection (connection_lost then
     # cancels the handler).
+    waiting = mock_transport.get_write_buffer_size
+    waiting.return_value = 3 << 20
     protocol._http.stage = Stage.RESPONSE
     protocol.pause_writing()
+    # It took a MiB meanwhile: the time starts again.
     protocol._write_paused_at = 0
+    waiting.return_value = 2 << 20
+    protocol.check_timeouts()
+    mock_transport.abort.assert_not_called()
+    # It took less.
+    protocol._write_paused_at = 0
+    waiting.return_value = (1 << 20) + 1
     protocol.check_timeouts()
     mock_transport.abort.assert_called_once()
     assert protocol._http.exception is None

@@ -32,6 +32,11 @@ from oldman_server.request import Request
 from oldman_server.server.protocols.base_protocol import ConnectionProtocol
 
 
+# How much of a response a client has to take within the write deadline, as the
+# native host has it for a complete body (write_large_body in native/server.cc).
+WRITE_PIECE = 1 << 20
+
+
 def _write_timeout(config) -> float | None:
     """How long a write may wait for the client to take it (KEEP_ALIVE_TIMEOUT
     + GRACEFUL_TCP_CLOSE_TIMEOUT), as the native host counts it: under 0.1 s
@@ -100,6 +105,7 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
         "keep_alive_timeout",
         "write_timeout",
         "_write_paused_at",
+        "_write_left",
         "request_max_size",
         "request_class",
         "error_handler",
@@ -141,6 +147,7 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
         self._exception = None
         self._callback_check_timeouts = None
         self._write_paused_at = None
+        self._write_left = 0
 
     async def connection_task(self):  # no cov
         """
@@ -233,7 +240,7 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
                 stage is Stage.RESPONSE
                 and self._write_paused_at is not None
                 and self.write_timeout is not None
-                and current_time() - self._write_paused_at > self.write_timeout
+                and self._write_overdue()
             ):
                 # The client stopped taking the response: the connection is
                 # cut, which cancels the handler as the client leaving does.
@@ -265,10 +272,14 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
     def close(self, timeout: float | None = None):
         """
         Requires to prevent checking timeouts for closed connections
+
+        What the client has not taken yet has the write deadline.
         """
 
         if self._callback_check_timeouts:
             self._callback_check_timeouts.cancel()
+        if timeout is None:
+            timeout = self.write_timeout or float("inf")
         return super().close(timeout=timeout)
 
     async def send(self, data):  # no cov
@@ -286,13 +297,26 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
         self.transport.write(data)
         self._time = current_time()
 
+    def _write_overdue(self) -> bool:
+        """Whether the client has taken less than WRITE_PIECE of what waits
+        for it within the write deadline: a client that reads slowly gets all
+        of a large response, one that stopped reading is cut off."""
+        now, left = current_time(), self.transport.get_write_buffer_size()
+        # (More than at the pause, if another task's write came after it.)
+        self._write_left = max(self._write_left, left)
+        if self._write_left - left >= WRITE_PIECE:
+            self._write_paused_at, self._write_left = now, left
+        return now - self._write_paused_at > self.write_timeout
+
     def pause_writing(self):
         super().pause_writing()
         self._write_paused_at = current_time()
+        self._write_left = self.transport.get_write_buffer_size()
 
     def resume_writing(self):
         super().resume_writing()
         self._write_paused_at = None
+        self._time = current_time()  # KEEP_ALIVE_TIMEOUT runs from here
 
     def close_if_idle(self) -> bool:
         """

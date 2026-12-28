@@ -147,6 +147,9 @@ class Http(Stream, metaclass=TouchUpMeta):
 
                 if self.stage is Stage.RESPONSE:
                     await self.response.send(end_stream=True)
+                    # (The handler may have stopped waiting for its last send.)
+                    await self._taken()
+                    self.stage = Stage.IDLE
             except CancelledError as exc:
                 # Write an appropriate response before exiting
                 if not self.protocol.transport:
@@ -438,7 +441,20 @@ class Http(Stream, metaclass=TouchUpMeta):
             self.log_response()
 
         await self._send(ret)
+        await self._taken()
         self.stage = Stage.IDLE if end_stream else Stage.RESPONSE
+
+    async def _taken(self) -> None:
+        """Wait until the client has taken what was written, but for what the
+        transport's buffer may keep: only then is a response finished. Within
+        the write deadline (HttpProtocol.check_timeouts).
+
+        A handler cancelled in the wait may still send: what is kept about the
+        response is set before."""
+        can_write = self.protocol._can_write
+        if not can_write.is_set():
+            self.stage = Stage.RESPONSE
+            await can_write.wait()
 
     def head_response_ignored(self, data: bytes, end_stream: bool) -> None:
         """HEAD response: body data silently ignored."""
@@ -459,9 +475,11 @@ class Http(Stream, metaclass=TouchUpMeta):
                 else b"0\r\n\r\n"
             )
             self.response_func = None
+            await self._taken()
             self.stage = Stage.IDLE
         elif size:
             await self._send(b"%x\r\n%b\r\n" % (size, data))
+            await self._taken()
 
     async def http1_response_normal(
         self, data: bytes, end_stream: bool
@@ -473,14 +491,17 @@ class Http(Stream, metaclass=TouchUpMeta):
                 raise ServerError("Response was bigger than content-length")
 
             await self._send(data)
+            self.response_bytes_left = bytes_left
             self.response_func = None
+            await self._taken()
             self.stage = Stage.IDLE
         else:
             if end_stream:
                 raise ServerError("Response was smaller than content-length")
 
             await self._send(data)
-        self.response_bytes_left = bytes_left
+            self.response_bytes_left = bytes_left
+            await self._taken()
 
     async def error_response(self, exception: Exception) -> None:
         """Handle response when exception encountered"""
