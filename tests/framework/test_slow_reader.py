@@ -8,6 +8,10 @@ import socket
 import threading
 import time
 
+import pytest
+
+from oldman_server.config import Config
+from oldman_server.native import native_server
 from oldman_server.response import text
 
 CHUNK = b"x" * 65536
@@ -95,3 +99,34 @@ def test_a_slow_stream_is_not_cut_by_the_response_timeout(app):
     # Before the response starts, RESPONSE_TIMEOUT applies as before.
     _, response = app.test_client.get("/late")
     assert response.status == 503
+
+
+@pytest.mark.skipif(native_server(Config()), reason="the asyncio server's connection task")
+def test_a_client_that_leaves_owes_no_request_body(app, port):
+    # It leaves in the middle of the response, with a part of its request not
+    # sent: the connection's task ends, instead of waiting for the rest.
+    ended = threading.Event()
+
+    @app.get("/")
+    async def handler(request):
+        response = await request.respond(content_type="text/plain")
+        for _ in range(TOTAL):
+            await response.send(CHUNK)
+
+    @app.signal("http.lifecycle.complete")
+    async def complete(conn_info):
+        ended.set()
+
+    def client():
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\n")
+            assert sock.recv(256)
+
+    @app.after_server_start
+    async def drive(app):
+        await asyncio.to_thread(client)
+        app.ctx.ended = await asyncio.to_thread(ended.wait, 5)
+        app.stop()
+
+    app.run(single_process=True, port=port)
+    assert app.ctx.ended

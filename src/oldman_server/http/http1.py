@@ -167,8 +167,9 @@ class Http(Stream, metaclass=TouchUpMeta):
                 # Write an error response
                 await self.error_response(e)
 
-            # Try to consume any remaining request body
-            if self.request_body:
+            # Try to consume any remaining request body (of a client that is
+            # there: from one that left, no more comes)
+            if self.request_body and not self.protocol.conn_info.lost:
                 if self.response and 200 <= self.response.status < 300:
                     error_logger.error(f"{self.request} body not consumed.")
                 # Limit the size because the handler may have set it infinite
