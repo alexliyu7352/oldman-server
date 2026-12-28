@@ -3,6 +3,7 @@
 #include "multipart.hh"
 #include <chrono>
 #include <climits>
+#include <cstring>
 #include <pybind11/pybind11.h>
 #include "routes.hh"
 #include <pybind11/stl.h>
@@ -457,7 +458,7 @@ struct SanicTypes {
     PyObject* json_dumps = nullptr;  // the default encoder
     // Whose response middleware runs: the route's, or else the application's.
     PyTypeObject *route = nullptr, *app = nullptr;
-    Py_ssize_t extra = 0, response_middleware = 0;
+    Py_ssize_t extra = 0, response_middleware = 0, known_credentials = 0;
     // What a Middleware needs to be called, and types.SimpleNamespace.
     PyTypeObject *middleware = nullptr, *plain_context = nullptr;
     Py_ssize_t needs_cookie = 0, needs_ctx = 0;
@@ -550,6 +551,7 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.app = reinterpret_cast<PyTypeObject*>(keep(app));
     sanic.extra = slot_offset(sanic.route, "extra");
     sanic.response_middleware = slot_offset(sanic.app, "response_middleware");
+    sanic.known_credentials = slot_offset(sanic.app, "known_credentials");
     sanic.middleware = reinterpret_cast<PyTypeObject*>(keep(middleware));
     sanic.needs_cookie = slot_offset(sanic.middleware, "needs_cookie");
     sanic.needs_ctx = slot_offset(sanic.middleware, "needs_ctx");
@@ -587,6 +589,16 @@ const ApplicationRequest* unchanged(PyObject* self) {
     PyObject* native = slot(self, lookups.native);
     if (slot(self, lookups.header) != Py_None || !native || !Py_IS_TYPE(native, request_type)) return nullptr;
     return &request_of(native);
+}
+
+// The native request that has the headers of a Request; null once they have been changed.
+const ApplicationRequest* headers_sent(PyObject* request) {
+    PyObject* headers = slot(request, sanic.r.headers);
+    if (headers == sanic.unset) {  // not read yet
+        PyObject* native = slot(request, sanic.r.native_request);
+        return native && Py_IS_TYPE(native, request_type) ? &request_of(native) : nullptr;
+    }
+    return headers && lookups.type && Py_IS_TYPE(headers, lookups.type) ? unchanged(headers) : nullptr;
 }
 
 // Whether the header `key` was looked for here, and its value.
@@ -1172,6 +1184,17 @@ bool calls_one(PyObject* collection, Py_ssize_t needs, const Finds& finds) {
     return count < 0;
 }
 
+// Whether a request's context has a name, or may have it: Middleware.finds_ctx(),
+// which takes 2000 instructions to ask.
+bool finds_ctx(PyObject* ctx, PyObject* name) {
+    if (ctx == Py_None) return false;
+    if (!ctx || !PyObject_TypeCheck(ctx, sanic.plain_context)) return true;
+    auto names = py::reinterpret_steal<py::object>(PyObject_GenericGetDict(ctx, nullptr));
+    const int found = names ? PyDict_Contains(names.ptr(), name) : -1;
+    if (found < 0) PyErr_Clear();
+    return found != 0;
+}
+
 // Whether response middleware may run for a request: (request.route and
 // request.route.extra.response_middleware) or app.response_middleware. Also when
 // it cannot be told here.
@@ -1180,14 +1203,8 @@ bool has_response_middleware(PyObject* request) {
     const auto app = py::reinterpret_borrow<py::object>(slot(request, sanic.r.app));
     auto* route = slot(request, sanic.r.route);
     if (!route || !app || !PyObject_TypeCheck(app.ptr(), sanic.app)) return true;
-    // Middleware.finds_ctx(), which takes 2000 instructions to ask.
     const auto ctx = py::reinterpret_borrow<py::object>(slot(request, sanic.r.ctx));
-    const auto finds = [&ctx](PyObject* needed) {
-        if (ctx.is_none()) return false;
-        if (!ctx || !PyObject_TypeCheck(ctx.ptr(), sanic.plain_context)) return true;
-        auto names = py::reinterpret_steal<py::object>(PyObject_GenericGetDict(ctx.ptr(), nullptr));
-        return !names || PyDict_Contains(names.ptr(), needed) != 0;
-    };
+    const auto finds = [&ctx](PyObject* needed) { return finds_ctx(ctx.ptr(), needed); };
     if (route != Py_None) {
         auto* extra = extra_of(route);
         auto own = py::reinterpret_steal<py::object>(extra && name ? PyObject_GetAttr(extra, name) : nullptr);
@@ -1196,6 +1213,233 @@ bool has_response_middleware(PyObject* request) {
         if (some) return some < 0 || calls_one(own.ptr(), sanic.needs_ctx, finds);
     }
     return calls_one(slot(app.ptr(), sanic.response_middleware), sanic.needs_ctx, finds);
+}
+
+// CredentialGuard(handler, check, table_of, refuse): the callable that credential_guard()
+// (oldman_server.credentials) returns, called as `handler` is. It calls handler(...) for a
+// request whose credentials are known, refuse(request) for one that has none, and check(...)
+// for every other, and whenever it cannot be told here.
+struct CredentialGuard {
+    PyObject_HEAD
+    PyObject *handler, *check, *table_of, *refuse, *dict;
+    // app.known_credentials when last asked, and table_of(it), checked: (((header, ((value,
+    // ((name, object), ...)), ...)), ...), names, complete), or None. The former is held, so
+    // that what replaces it cannot have its address.
+    PyObject *source, *table;
+    vectorcallfunc call;
+};
+
+std::string_view view_of(PyObject* bytes) {
+    return {PyBytes_AS_STRING(bytes), static_cast<size_t>(PyBytes_GET_SIZE(bytes))};
+}
+
+// A tuple of pairs whose items are what `first` and `second` say.
+template <typename First, typename Second>
+bool pairs(PyObject* value, const First& first, const Second& second) {
+    if (!PyTuple_CheckExact(value)) return false;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(value); ++i) {
+        PyObject* pair = PyTuple_GET_ITEM(value, i);
+        if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2 || !first(PyTuple_GET_ITEM(pair, 0))
+                || !second(PyTuple_GET_ITEM(pair, 1)))
+            return false;
+    }
+    return true;
+}
+
+// The table of app.known_credentials: the one kept, or table_of(source), kept from now on.
+// Python code that runs meanwhile may assign another; this request goes by `source`.
+py::object known_table(CredentialGuard* self, PyObject* source) {
+    if (source == self->source) return py::reinterpret_borrow<py::object>(self->table);
+    const auto held = py::reinterpret_borrow<py::object>(source);
+    auto table = py::reinterpret_steal<py::object>(PyObject_CallOneArg(self->table_of, source));
+    if (!table) throw py::error_already_set();
+    const auto any = [](PyObject*) { return true; };
+    const auto bytes = [](PyObject* value) { return PyBytes_CheckExact(value) != 0; };
+    const auto written = [&](PyObject* value) { return pairs(value, any, any); };
+    const auto known = [&](PyObject* value) { return pairs(value, bytes, written); };
+    if (!table.is_none() && (!PyTuple_CheckExact(table.ptr()) || PyTuple_GET_SIZE(table.ptr()) != 3
+            || !pairs(PyTuple_GET_ITEM(table.ptr(), 0), bytes, known)
+            || !PyTuple_CheckExact(PyTuple_GET_ITEM(table.ptr(), 1))))
+        throw py::type_error("CredentialGuard: not a table of credentials");
+    // Both, before what they were is released: that can run Python code too.
+    const auto source_before = py::reinterpret_steal<py::object>(std::exchange(self->source, Py_NewRef(source)));
+    const auto table_before = py::reinterpret_steal<py::object>(std::exchange(self->table, Py_NewRef(table.ptr())));
+    return table;
+}
+
+// In the same time wherever they differ, as hmac.compare_digest() (which takes 700
+// instructions): only the length can be told from it.
+bool same_secret(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    volatile uint64_t difference = 0;
+    size_t i = 0;
+    for (; i + 8 <= a.size(); i += 8) {
+        uint64_t x, y;
+        std::memcpy(&x, a.data() + i, 8);
+        std::memcpy(&y, b.data() + i, 8);
+        difference = difference | (x ^ y);
+    }
+    for (; i < a.size(); ++i) difference = difference | static_cast<unsigned char>(a[i] ^ b[i]);
+    return !difference;
+}
+
+// The caller of a request by a table: what to set on request.ctx, ((name, object), ...), when
+// the credentials are known; None when there are none; null when the check is to say.
+PyObject* caller_of(PyObject* request, PyObject* table) {
+    const auto ctx = py::reinterpret_borrow<py::object>(slot(request, sanic.r.ctx));
+    PyObject* names = PyTuple_GET_ITEM(table, 1);
+    if (!ctx || (!ctx.is_none() && !PyObject_TypeCheck(ctx.ptr(), sanic.plain_context))) return nullptr;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(names); ++i)
+        if (finds_ctx(ctx.ptr(), PyTuple_GET_ITEM(names, i))) return nullptr;
+    const auto* sent = headers_sent(request);
+    if (!sent) return nullptr;
+    PyObject* listed = PyTuple_GET_ITEM(table, 0);
+    PyObject* known = nullptr;
+    std::string_view value;
+    for (const auto& [name, content] : sent->headers)
+        for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(listed); ++i) {
+            PyObject* header = PyTuple_GET_ITEM(listed, i);
+            if (!probe::http1::iequals(name, view_of(PyTuple_GET_ITEM(header, 0)))) continue;
+            if (known) return nullptr;  // twice, or two of them
+            known = PyTuple_GET_ITEM(header, 1);
+            value = content;
+        }
+    if (!known) return PyTuple_GET_ITEM(table, 2) == Py_True ? Py_None : nullptr;
+    PyObject* caller = nullptr;
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(known); ++i) {
+        PyObject* one = PyTuple_GET_ITEM(known, i);
+        if (same_secret(value, view_of(PyTuple_GET_ITEM(one, 0)))) caller = PyTuple_GET_ITEM(one, 1);
+    }
+    return caller;
+}
+
+// Sets ((name, object), ...) on request.ctx.
+void write_context(PyObject* request, PyObject* values) {
+    py::object ctx;
+    if (slot(request, sanic.r.ctx) == Py_None && Py_IS_TYPE(request, sanic.request)) {
+        ctx = py::reinterpret_steal<py::object>(PyObject_CallNoArgs(reinterpret_cast<PyObject*>(sanic.plain_context)));
+        if (ctx) replace(request, sanic.r.ctx, ctx.ptr());
+    } else {  // a class of the application's may make another
+        static PyObject* const name = PyUnicode_InternFromString("ctx");
+        ctx = py::reinterpret_steal<py::object>(PyObject_GetAttr(request, name));
+    }
+    if (!ctx) throw py::error_already_set();
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(values); ++i) {
+        PyObject* one = PyTuple_GET_ITEM(values, i);
+        if (PyObject_SetAttr(ctx.ptr(), PyTuple_GET_ITEM(one, 0), PyTuple_GET_ITEM(one, 1)) < 0)
+            throw py::error_already_set();
+    }
+}
+
+PyObject* credential_guard_call(PyObject* object, PyObject* const* args, size_t count, PyObject* keywords) {
+    auto* self = reinterpret_cast<CredentialGuard*>(object);
+    return guarded([&] {
+        // A function's first argument, a method's second. (No type: no native host runs.)
+        PyObject* request = nullptr;
+        for (Py_ssize_t i = 0; sanic.request && !request && i < 2 && i < PyVectorcall_NARGS(count); ++i)
+            if (PyObject_TypeCheck(args[i], sanic.request)) request = args[i];
+        PyObject* app = request ? slot(request, sanic.r.app) : nullptr;
+        PyObject* source = app && PyObject_TypeCheck(app, sanic.app) ? slot(app, sanic.known_credentials) : nullptr;
+        PyObject* called = self->check;
+        if (source && source != Py_None) {
+            const auto table = known_table(self, source);
+            PyObject* caller = table.is_none() ? nullptr : caller_of(request, table.ptr());
+            if (caller == Py_None)
+                return py::reinterpret_steal<py::object>(PyObject_CallOneArg(self->refuse, request));
+            if (caller) {
+                write_context(request, caller);
+                called = self->handler;
+            }
+        }
+        return py::reinterpret_steal<py::object>(PyObject_Vectorcall(called, args, count, keywords));
+    });
+}
+
+PyObject* credential_guard_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
+    PyObject* given[4];
+    if (keywords || !PyArg_ParseTuple(args, "OOOO:CredentialGuard", &given[0], &given[1], &given[2], &given[3])) {
+        if (keywords) PyErr_SetString(PyExc_TypeError, "CredentialGuard() takes no keyword arguments");
+        return nullptr;
+    }
+    for (int i = 0; i < 4; ++i)
+        if (!PyCallable_Check(given[i]))
+            return PyErr_Format(PyExc_TypeError, "CredentialGuard() takes functions, not %R", given[i]);
+    auto* self = reinterpret_cast<CredentialGuard*>(type->tp_alloc(type, 0));
+    if (!self) return nullptr;
+    self->handler = Py_NewRef(given[0]);
+    self->check = Py_NewRef(given[1]);
+    self->table_of = Py_NewRef(given[2]);
+    self->refuse = Py_NewRef(given[3]);
+    self->call = credential_guard_call;
+    return reinterpret_cast<PyObject*>(self);
+}
+
+int credential_guard_traverse(PyObject* object, visitproc visit, void* arg) {
+    auto* self = reinterpret_cast<CredentialGuard*>(object);
+    Py_VISIT(Py_TYPE(object));
+    for (auto* held : {self->handler, self->check, self->table_of, self->refuse, self->dict, self->source, self->table})
+        Py_VISIT(held);
+    return 0;
+}
+
+int credential_guard_clear(PyObject* object) {
+    auto* self = reinterpret_cast<CredentialGuard*>(object);
+    for (auto** held : {&self->handler, &self->check, &self->table_of, &self->refuse, &self->dict, &self->source,
+                        &self->table})
+        Py_CLEAR(*held);
+    return 0;
+}
+
+void credential_guard_dealloc(PyObject* object) {
+    auto* type = Py_TYPE(object);
+    PyObject_GC_UnTrack(object);
+    credential_guard_clear(object);
+    type->tp_free(object);
+    Py_DECREF(type);
+}
+
+// The type, which does as a function does: bound as a method where a class has it, copied
+// as itself and pickled by its name.
+void add_credential_guard(py::module_& m) {
+    static std::string name = py::str(m.attr("__name__")).cast<std::string>() + ".CredentialGuard";
+    static PyMethodDef methods[] = {
+        {"__reduce__", [](PyObject* self, PyObject*) {
+             PyObject* name = PyObject_GetAttrString(self, "__qualname__");
+             if (name || !PyErr_ExceptionMatches(PyExc_AttributeError)) return name;
+             PyErr_Clear();  // the check has none: it can still be copied
+             return PyObject_Repr(self);
+         }, METH_NOARGS, nullptr},
+        {nullptr, nullptr, 0, nullptr},
+    };
+    static PyMemberDef members[] = {
+        {"__dictoffset__", Py_T_PYSSIZET, offsetof(CredentialGuard, dict), Py_READONLY, nullptr},
+        {"__vectorcalloffset__", Py_T_PYSSIZET, offsetof(CredentialGuard, call), Py_READONLY, nullptr},
+        {nullptr, 0, 0, 0, nullptr},
+    };
+    static PyGetSetDef attributes[] = {
+        {"__dict__", PyObject_GenericGetDict, nullptr, nullptr, nullptr},
+        {nullptr, nullptr, nullptr, nullptr, nullptr},
+    };
+    static constexpr descrgetfunc bind = [](PyObject* self, PyObject* instance, PyObject*) {
+        return instance && instance != Py_None ? PyMethod_New(self, instance) : Py_NewRef(self);
+    };
+    static PyType_Slot slots[] = {
+        {Py_tp_new, reinterpret_cast<void*>(credential_guard_new)},
+        {Py_tp_dealloc, reinterpret_cast<void*>(credential_guard_dealloc)},
+        {Py_tp_traverse, reinterpret_cast<void*>(credential_guard_traverse)},
+        {Py_tp_clear, reinterpret_cast<void*>(credential_guard_clear)},
+        {Py_tp_call, reinterpret_cast<void*>(PyVectorcall_Call)},
+        {Py_tp_descr_get, reinterpret_cast<void*>(bind)},
+        {Py_tp_methods, methods},
+        {Py_tp_members, members},
+        {Py_tp_getset, attributes},
+        {0, nullptr},
+    };
+    static PyType_Spec spec = {name.c_str(), static_cast<int>(sizeof(CredentialGuard)), 0,
+                               Py_TPFLAGS_DEFAULT | Py_TPFLAGS_HAVE_GC | Py_TPFLAGS_HAVE_VECTORCALL, slots};
+    auto type = py::reinterpret_steal<py::object>(PyType_FromSpec(&spec));
+    if (!type) throw py::error_already_set();
+    m.add_object("CredentialGuard", type);
 }
 
 // request.sanic_calls(request, middleware): whether one of these request middleware
@@ -1872,6 +2116,7 @@ int Batch::pump(probe::Runtime& runtime, py::handle engine, py::handle handler, 
 PYBIND11_MODULE(_native, m) {
     add_request_type(m);
     add_framework_types(m);
+    add_credential_guard(m);
     m.def("set_sanic_types", &set_sanic_types);
     m.def("set_header_lookups", &set_header_lookups);
     m.def("set_response_headers", &set_response_headers);

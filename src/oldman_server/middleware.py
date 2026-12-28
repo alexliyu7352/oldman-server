@@ -110,8 +110,8 @@ class Middleware:
 
         Asked of its `__dict__`: a context can make up values when they are
         read. Contexts of other types than the default's may keep them
-        elsewhere, so there it is always True. (has_response_middleware in
-        native/bridge.cc asks the same.)
+        elsewhere, so there it is always True. (finds_ctx in native/bridge.cc
+        asks the same.)
         """
         ctx = request._ctx
         return ctx is not None and (

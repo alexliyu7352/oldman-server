@@ -93,6 +93,7 @@ from oldman_server.worker.manager import WorkerManager
 
 
 if TYPE_CHECKING:
+    from oldman_server.credentials import KnownCredentials
     from oldman_server.testing.testing import AsyncTestClient, TestClient
 
 
@@ -189,6 +190,7 @@ class OldmanServer(
         "error_handler",
         "fixed_responses",
         "go_fast",
+        "known_credentials",
         "listeners",
         "multiplexer",
         "named_request_middleware",
@@ -335,6 +337,8 @@ class OldmanServer(
         self._fixed_cors: dict[str, Any] = {}
         self._cors_table: CorsTable | None = None
         self._cors_settings: dict[str, Any] | None = None  # those it was made of
+        # For the views of oldman_server.credentials.credential_guard().
+        self.known_credentials: KnownCredentials | None = None
         self.listeners: dict[str, list[ListenerType[Any]]] = defaultdict(list)
         self.named_request_middleware: dict[str, deque[Middleware]] = {}
         self.named_response_middleware: dict[str, deque[Middleware]] = {}

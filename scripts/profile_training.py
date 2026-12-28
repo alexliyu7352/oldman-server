@@ -30,6 +30,7 @@ CONNECTIONS = 64
 
 def serve(mode, port):
     from oldman_server import OldmanServer
+    from oldman_server.credentials import KnownCredentials, credential_guard
     from oldman_server.response import empty, html, json, raw, text
 
     app = OldmanServer("profile_training", configure_logging=False)
@@ -86,6 +87,20 @@ def serve(mode, port):
     async def delete(request, name):
         return empty()
 
+    async def caller(request):
+        return json({"caller": request.ctx.caller})
+
+    async def check(request):
+        return text("a key that is not known", 403)
+
+    async def refuse(request):
+        return text("no key", 401)
+
+    app.known_credentials = KnownCredentials(
+        {"x-api-key": {KEY: {"caller": "someone"}, KEY[::-1]: {"caller": "another"}}, "authorization": {}},
+        complete=True)
+    app.get("/caller")(credential_guard(caller, check, admits=lambda values: True, refuse=refuse))
+
     @app.get("/fallback")
     async def fallback(request):
         from oldman_server.native import host
@@ -103,6 +118,7 @@ BROWSER = "".join(f"{name}: {value}\r\n" for name, value in {
     "Referer": "https://www.example.com/articles/some-title", "Sec-Fetch-Mode": "navigate",
     "Upgrade-Insecure-Requests": "1", "X-Forwarded-For": "203.0.113.17", "X-Forwarded-Proto": "https",
     "X-Request-Id": "7f8a2c"}.items())
+KEY = "0123456789abcdef0123456789abcdef"
 JSON = '{"name": "item", "price": 12.5, "tags": ["new", "sale"]}'
 
 
@@ -119,6 +135,7 @@ REQUESTS = [(request("GET /"), 200), (request("GET /user/12"), 200), (request("G
             (request("POST /items", BROWSER, JSON), 201), (request("HEAD /page"), 200), (request("DELETE /items/a"), 204),
             (request("GET /stream"), 200), (request("GET /large"), 200), (request("GET /file", BROWSER), 200),
             (request("GET /docs/guide/7", BROWSER), 200), (request("GET /images/7.png", BROWSER), 200),
+            (request("GET /caller", BROWSER + f"X-API-Key: {KEY}\r\n"), 200), (request("GET /caller"), 401),
             (request("GET /missing"), 404)]
 
 
