@@ -46,6 +46,7 @@ def worker_serve(
     asyncio_server_kwargs=None,
     config: bytes | str | dict[str, Any] | Any | None = None,
     passthru: dict[str, Any] | None = None,
+    passthru_others: dict[str, dict[str, Any]] | None = None,
 ):
     app = None
     try:
@@ -84,6 +85,8 @@ def worker_serve(
                     if not server_info_objects:
                         continue  # only the main process has it
                     a = OldmanServer.get_app(name)
+                if passthru_others and name in passthru_others:
+                    a.refresh(passthru_others[name])
                 a.state.server_info[: len(server_info_objects)] = server_info_objects
                 for info in server_info_objects:
                     if not info.settings.get("app"):

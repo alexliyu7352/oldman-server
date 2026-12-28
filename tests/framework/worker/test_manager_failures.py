@@ -1522,3 +1522,48 @@ def test_a_worker_stopped_while_it_imports_exits_quietly(tmp_path):
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+
+
+def test_every_application_has_the_main_process_s_state_in_the_workers(tmp_path):
+    # A worker that is a new process imports the applications again: what
+    # prepare() set in the main process comes with the start, for each.
+    process = start(
+        tmp_path,
+        f"""
+        second = OldmanServer("Second")
+        second.add_route(index, "/")
+
+        def state(app):
+            return (app.state.mode.name, app.config.ACCESS_LOG, app.config.NOISY_EXCEPTIONS,
+                    getattr(app.shared_ctx, "name", None))
+
+        @app.main_process_start
+        async def share(app):
+            app.shared_ctx.name, second.shared_ctx.name = "one", "two"
+
+        @app.after_server_start
+        async def first_state(app):
+            print("first:", *state(app), flush=True)
+
+        @second.after_server_start
+        async def second_state(app):
+            print("second:", *state(app), flush=True)
+
+        OldmanServer.start_method = "spawn"
+        if __name__ == "__main__":
+            second.prepare(host="127.0.0.1", port={free_ports(1)[0]}, workers=2, debug=True,
+                           access_log=True, noisy_exceptions=True)
+        """,
+    )
+    try:
+        text = read_until(process, b"first:", count=2).decode()
+        while text.count("second:") < 2:
+            text += read_until(process, b"second:").decode()
+        os.kill(process.pid, signal.SIGTERM)
+        text += finish(process)
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert text.count("first: PRODUCTION False False one") == 2, text
+    assert text.count("second: DEBUG True True two") == 2, text
+    assert process.returncode == 0, text

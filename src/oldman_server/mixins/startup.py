@@ -794,6 +794,21 @@ class StartupMixin(metaclass=AppMeta):
         return {"native_accept_counts": accept_counts(cls._get_context())}
 
     @staticmethod
+    def _prepared(app) -> dict[str, Any]:
+        """What the main process set on `app` for its run, for the same
+        application in a worker process, which may have imported it anew
+        (app.refresh())."""
+        return {
+            "auto_reload": app.auto_reload,
+            "state": {"mode": app.state.mode},
+            "config": {
+                "ACCESS_LOG": app.config.ACCESS_LOG,
+                "NOISY_EXCEPTIONS": app.config.NOISY_EXCEPTIONS,
+            },
+            "shared_ctx": app.shared_ctx.__dict__,
+        }
+
+    @staticmethod
     def _native_worker_config(app) -> dict[str, Any]:
         """The settings that give the worker processes their CPUs."""
         if not native_server(app.config):
@@ -994,21 +1009,19 @@ class StartupMixin(metaclass=AppMeta):
                 if health_timeout
                 else None
             )
-            kwargs["passthru"] = {
-                "auto_reload": app.auto_reload,
-                "state": {
-                    "verbosity": app.state.verbosity,
-                    "mode": app.state.mode,
-                    "worker_health": health_slots,
-                    "worker_health_timeout": health_timeout,
-                    **cls._native_worker_state(app),
-                },
-                "config": {
-                    "ACCESS_LOG": app.config.ACCESS_LOG,
-                    "NOISY_EXCEPTIONS": app.config.NOISY_EXCEPTIONS,
-                    **cls._native_worker_config(app),
-                },
-                "shared_ctx": app.shared_ctx.__dict__,
+            passthru = kwargs["passthru"] = cls._prepared(app)
+            passthru["state"] |= {
+                # One value of the process, whose applications share it.
+                "verbosity": app.state.verbosity,
+                "worker_health": health_slots,
+                "worker_health_timeout": health_timeout,
+                **cls._native_worker_state(app),
+            }
+            passthru["config"] |= cls._native_worker_config(app)
+            kwargs["passthru_others"] = {
+                other.name: cls._prepared(other)
+                for other in apps
+                if other is not app and other.state.server_info
             }
             for app in apps:
                 kwargs["server_info"][app.name] = []
