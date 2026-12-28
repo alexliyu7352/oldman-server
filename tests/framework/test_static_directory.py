@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from oldman_server import OldmanServer
+from oldman_server import Blueprint, OldmanServer
 from oldman_server.handlers.directory import DirectoryHandler
 from oldman_server.mixins import static
 from oldman_server.mixins.static import StaticHandleMixin
@@ -311,3 +311,42 @@ def test_an_index_file_is_a_link_as_any_file(app, linked_indexes, own_handler, f
     assert get("to_dir/") == ("outside" if follow_dirs else 404)
     # One that may not be served is as one that is not there.
     assert get("both/") == ("outside" if follow_files else "other")
+
+
+def test_the_index_of_a_blueprint_with_a_prefix(app, linked_indexes):
+    single, grouped = Blueprint("single", url_prefix="/pre/fix"), Blueprint("grouped", url_prefix="/in")
+    for blueprint in (single, grouped):
+        blueprint.static("/static", linked_indexes, index="index.html", name="files")
+    app.blueprint(single)
+    app.blueprint(Blueprint.group(grouped, url_prefix="/group"))
+
+    for prefix in ("/pre/fix", "/group/in"):
+        _, response = app.test_client.get(f"{prefix}/static/real/")
+        assert (response.status, response.text) == (200, "real"), prefix
+        _, response = app.test_client.get(f"{prefix}/static/")
+        assert response.status == 404, prefix
+    (linked_indexes / "index.html").write_text("root")
+    for prefix in ("/pre/fix", "/group/in"):
+        _, response = app.test_client.get(f"{prefix}/static/")
+        assert (response.status, response.text) == (200, "root"), prefix
+
+
+def test_a_directory_handler_called_with_a_path_of_ones_own(app, linked_indexes):
+    # From a route of the application, and from a subclass that changes the
+    # path: below `uri`, as the path says.
+    handler = DirectoryHandler("/mine", linked_indexes, index="index.html")
+
+    @app.get("/mine/<rest:path>", unquote=True)
+    async def mine(request, rest):
+        return await handler.handle(request, request.path)
+
+    class Moved(DirectoryHandler):
+        async def handle(self, request, path):
+            return await super().handle(request, path.replace("old", "real"))
+
+    app.static("/moved", linked_indexes, directory_handler=Moved("/moved", linked_indexes, index="index.html"))
+    (linked_indexes / "old").mkdir()
+
+    for path in ("/mine/real/", "/moved/old/", "/moved/real/", "/moved//real/", "/moved/re%61l/"):
+        _, response = app.test_client.get(path)
+        assert (response.status, response.text) == (200, "real"), path

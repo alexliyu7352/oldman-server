@@ -65,7 +65,13 @@ class DirectoryHandler:
         Returns:
             Response: The response object.
         """  # noqa: E501
-        current = unquote(path).strip("/")[len(self.base) :].strip("/")  # noqa: E203
+        route = request.route
+        if path == request.path and route is not None and route.extra.static:
+            # As the route found it: before it the path has the prefix of a
+            # blueprint too, which `uri` does not tell.
+            current = unquote(request.match_info.get("__file_uri__", "")).strip("/")
+        else:
+            current = unquote(path).strip("/")[len(self.base) :].strip("/")  # noqa: E203
         for file_name in self.index:
             index_file = self.directory / current / file_name
             if index_file.is_file() and self._may_serve(index_file):
