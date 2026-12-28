@@ -913,16 +913,23 @@ inline PyObject* get(PyObject* self, PyObject* const* args, Py_ssize_t count) {
     if (!table) Py_RETURN_NONE;
     return find(*table, args[0], args[1], args[2], automatic != 0);
 }
-// Whether a request's body is received before the handler runs: it does not
-// stream it, and its route does not ignore the body. (No, for Python to see,
-// when one of them does not tell.)
-inline bool takes_body(PyObject* route, PyObject* handler) {
+// Whether a request's body is received before the handler runs: neither the
+// handler nor its route streams it (streams_body in router.py: a view's route
+// has the methods that do), and the route does not ignore the body. (No, for
+// Python to see, when one of them does not tell.)
+inline bool takes_body(PyObject* route, PyObject* handler, PyObject* method) {
     static PyObject* const names[] = {PyUnicode_InternFromString("extra"), PyUnicode_InternFromString("ignore_body"),
-                                      PyUnicode_InternFromString("is_stream")};
+                                      PyUnicode_InternFromString("is_stream"), PyUnicode_InternFromString("stream")};
     const Owned extra{PyObject_GetAttr(route, names[0])};
     const Owned ignored{extra.object ? PyObject_GetAttr(extra.object, names[1]) : nullptr};
-    if (!ignored.object) PyErr_Clear();
-    if (ignored.object != Py_False) return false;
+    const Owned stream{ignored.object == Py_False ? PyObject_GetAttr(extra.object, names[3]) : nullptr};
+    if (!ignored.object || !stream.object) PyErr_Clear();
+    if (stream.object != Py_False) {
+        if (!stream.object || !PyFrozenSet_CheckExact(stream.object)) return false;
+        const int listed = PySet_Contains(stream.object, method);
+        if (listed < 0) PyErr_Clear();
+        if (listed) return false;
+    }
 #if PY_VERSION_HEX >= 0x030D0000
     const int streams = PyObject_HasAttrWithError(handler, names[2]);
     if (streams < 0) PyErr_Clear();
@@ -937,7 +944,7 @@ inline void receive_body(PyObject* request, PyObject* route, PyObject* handler) 
     const Owned stream{Py_XNewRef(slot(request, requests.stream))};
     auto* exchange = stream.object;
     if (!exchange || Py_TYPE(exchange) != requests.exchange || slot(exchange, requests.x.request_body) != Py_True ||
-        !takes_body(route, handler) || slot(exchange, requests.x.more_body) != Py_False)
+        !takes_body(route, handler, slot(request, requests.method)) || slot(exchange, requests.x.more_body) != Py_False)
         return;
     auto*& body = slot(request, requests.body);
     auto*& arrived = slot(exchange, requests.x.body);

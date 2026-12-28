@@ -6,7 +6,7 @@ from oldman_server.blueprints import Blueprint
 from oldman_server.constants import HTTP_METHODS
 from oldman_server.request import Request
 from oldman_server.response import HTTPResponse, text
-from oldman_server.views import HTTPMethodView
+from oldman_server.views import HTTPMethodView, stream
 
 
 @pytest.mark.parametrize("method", HTTP_METHODS)
@@ -238,3 +238,40 @@ def test_head_without_get_is_not_supported():
     request = Mock(method="HEAD")
     with pytest.raises(NotImplementedError, match="HEAD is not supported"):
         view.dispatch_request(request)
+
+
+def test_only_the_methods_marked_stream_read_the_body_themselves(app):
+    class Mixed(HTTPMethodView):
+        async def post(self, request):
+            return text(f"received {request.body.decode()}")
+
+        @stream
+        async def put(self, request):
+            assert request.body == b""
+            return text(f"streamed {(await request.stream.read()).decode()}")
+
+        patch = post
+
+    @app.on_request
+    async def seen(request):
+        request.ctx.seen = request.body
+
+    @app.on_response
+    async def tell(request, response):
+        response.headers["seen"] = request.ctx.seen.decode()
+
+    app.config.REQUEST_MAX_SIZE = 1000
+    app.add_route(Mixed.as_view(), "/mixed")
+    app.add_route(Mixed.as_view(), "/streams", name="streams", stream=True)
+
+    for method, answer, seen in (("post", "received", "body"), ("patch", "received", "body"), ("put", "streamed", "")):
+        _, response = getattr(app.test_client, method)("/mixed", data="body")
+        assert (response.text, response.headers["seen"]) == (f"{answer} body", seen), method
+    # The size limit is lifted for those alone.
+    _, response = app.test_client.post("/mixed", data="x" * 1001)
+    assert response.status == 413
+    _, response = app.test_client.put("/mixed", data="x" * 1001)
+    assert response.text == "streamed " + "x" * 1001
+    # With stream=True on the route it is for every method.
+    _, response = app.test_client.post("/streams", data="body")
+    assert (response.text, response.headers["seen"]) == ("received ", "")

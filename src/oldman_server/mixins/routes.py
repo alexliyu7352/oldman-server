@@ -221,9 +221,6 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                     f"in the {handler_name}() route?"
                 )
 
-            if not websocket and stream:
-                handler.is_stream = stream
-
             if apply:
                 self._apply_route(route, overwrite=overwrite)
 
@@ -311,6 +308,7 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         # Handle HTTPMethodView differently
         if hasattr(handler, "view_class"):
             methods = set()
+            streams = set()
 
             for method in HTTP_METHODS:
                 view_class = getattr(handler, "view_class")
@@ -318,7 +316,12 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
                 if _handler:
                     methods.add(method)
                     if hasattr(_handler, "is_stream"):
-                        stream = True
+                        streams.add(method)
+            if "GET" in streams and "HEAD" not in methods:
+                streams.add("HEAD")  # which get() answers
+            # The view's methods share one handler: of a view with @stream on
+            # some of them, the route has those.
+            stream = stream or frozenset(streams) or False
 
         if strict_slashes is None:
             strict_slashes = self.strict_slashes

@@ -82,7 +82,7 @@ from oldman_server.models.handler_types import ListenerType, MiddlewareType
 from oldman_server.models.handler_types import AppVar
 from oldman_server.request import Request
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, ResponseStream
-from oldman_server.router import Router
+from oldman_server.router import Router, streams_body
 from oldman_server.server.websockets.impl import ConnectionClosed, ConnectionClosedOK
 from oldman_server.signals import Event, Signal, SignalRouter
 from oldman_server.tasks import TaskManager, cancel_once
@@ -1468,7 +1468,7 @@ class OldmanServer(
                 and request.stream.request_body
                 and not route.extra.ignore_body
             ):
-                if hasattr(handler, "is_stream"):
+                if streams_body(route, handler, request.method):
                     # Streaming handler: lift the size limit
                     request.stream.request_max_size = float("inf")
                 else:

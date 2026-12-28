@@ -27,6 +27,17 @@ class _NotKept(Exception):
     """Router._kept's way out with a result that is not to be kept."""
 
 
+def streams_body(route: Route, handler, method: str) -> bool:
+    """Whether the handler reads the request's body itself (request.stream),
+    instead of finding it received: its route says so (stream=True; of a view,
+    the methods with @stream), or it is marked with @stream itself. The native
+    route table goes by the same rule (takes_body in native/routes.hh)."""
+    stream = getattr(route.extra, "stream", False)
+    if isinstance(stream, frozenset):
+        stream = method in stream
+    return bool(stream) or hasattr(handler, "is_stream")
+
+
 class Router(BaseRouter):
     """The router implementation responsible for routing a `Request` object to the appropriate handler."""  # noqa: E501
 
@@ -203,7 +214,7 @@ class Router(BaseRouter):
         handler: RouteHandler,
         host: str | Iterable[str] | None = None,
         strict_slashes: bool = False,
-        stream: bool = False,
+        stream: bool | frozenset[str] = False,
         ignore_body: bool = False,
         version: str | float | int | None = None,
         name: str | None = None,
@@ -224,7 +235,8 @@ class Router(BaseRouter):
             handler (RouteHandler): The sync or async function to be executed.
             host (Optional[str], optional): Host that the route should be on. Defaults to None.
             strict_slashes (bool, optional): Whether to apply strict slashes. Defaults to False.
-            stream (bool, optional): Whether to stream the response. Defaults to False.
+            stream (bool | frozenset[str], optional): Whether the handler reads the
+                request's body itself, or for which methods. Defaults to False.
             ignore_body (bool, optional): Whether the incoming request body should be read.
                 Defaults to False.
             version (Union[str, float, int], optional): A version modifier for the uri. Defaults to None.

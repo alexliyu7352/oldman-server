@@ -18,7 +18,7 @@ class FutureRoute(NamedTuple):
     methods: Iterable[str] | None
     host: str | list[str]
     strict_slashes: bool
-    stream: bool
+    stream: bool | frozenset[str]
     version: int | None
     name: str
     ignore_body: bool

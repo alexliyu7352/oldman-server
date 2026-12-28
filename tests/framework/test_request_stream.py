@@ -520,3 +520,26 @@ def test_streaming_echo():
         assert res is None
 
     app.run(access_log=False, single_process=True)
+
+
+def test_a_handler_of_two_routes_streams_where_its_route_says_so(app):
+    async def upload(request):
+        received = request.body.decode()
+        rest = b"".join([part async for part in request.stream]).decode()
+        return text(f"received {received!r}, read {rest!r}")
+
+    app.post("/streams", name="streams", stream=True)(upload)
+    app.post("/receives", name="receives")(upload)
+
+    @stream_decorator
+    @app.post("/marked")
+    async def marked(request):  # after its registration
+        return await upload(request)
+
+    for path, answer in (
+        ("/streams", "received '', read 'body'"),
+        ("/receives", "received 'body', read ''"),
+        ("/marked", "received '', read 'body'"),
+    ):
+        _, response = app.test_client.post(path, data="body")
+        assert response.text == answer, path

@@ -35,7 +35,7 @@ from oldman_server.request.types import _NATIVE_UNSET
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, JSONResponse, ResponseStream
 from oldman_server.response import convenience as _convenience, types as _response_types
 from oldman_server.response.types import HEADER_TRANSLATION_TABLE
-from oldman_server.router import Router
+from oldman_server.router import Router, streams_body
 from oldman_server.signals import RESERVED_NAMESPACES
 from oldman_server.touchup.schemes.base import BaseScheme
 from oldman_server.touchup.schemes.ode import RemoveDispatch
@@ -1096,7 +1096,7 @@ class NativeApplication:
                         "kwargs": {**request._match_info}, "handler": handler})
                     extra = route.extra
                     if exchange.request_body and not extra.ignore_body:
-                        if hasattr(handler, "is_stream"):
+                        if streams_body(route, handler, request.method):
                             # The handler reads request.stream itself, without a size limit.
                             exchange.request_max_size = float("inf")
                         elif not request.body:
