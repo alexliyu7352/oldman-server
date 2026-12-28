@@ -134,3 +134,19 @@ def test_redirect_with_params(app, test_str):
     assert response.status == 200
 
     assert response.body == b"OK"
+
+
+@pytest.mark.parametrize(
+    "to,location",
+    (
+        ("/documents/meeting notes", "/documents/meeting%20notes"),
+        ("/documents/meeting%20notes", "/documents/meeting%20notes"),
+        ("/a+b", "/a+b"),
+        ("/find?q=a b+c#part two", "/find?q=a%20b+c#part%20two"),
+        ("https://example.com/é?x=1", "https://example.com/%C3%A9?x=1"),
+        ("/unsafe\r\nx: y", "/unsafe%0D%0Ax:%20y"),
+    ),
+)
+def test_redirect_encodes_a_space_as_percent_20(to, location):
+    # "+" is a space only in a query; in a path it is another resource.
+    assert redirect(to).headers["Location"] == location

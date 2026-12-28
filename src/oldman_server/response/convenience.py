@@ -8,7 +8,7 @@ from os import path, stat_result
 from pathlib import PurePath
 from time import time
 from typing import Any, AnyStr, Callable
-from urllib.parse import quote_plus
+from urllib.parse import quote
 
 from oldman_server.compat import (
     Header,
@@ -370,7 +370,7 @@ def redirect(
         HTTPResponse: A response object with the redirect.
     """  # noqa: E501
     # URL Quote the URL before redirecting
-    safe_to = quote_plus(to, safe=":/%#?&=@[]!$&'()*+,;")
+    safe_to = quote(to, safe=":/%#?&=@[]!$&'()*+,;")
 
     response = HTTPResponse(
         status=status, headers=headers, content_type=content_type
