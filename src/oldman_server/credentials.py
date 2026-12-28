@@ -148,7 +148,8 @@ def credential_guard(
             credentials: the one `check` would give, made anew every time.
 
     Returns:
-        A coroutine function with the name and the attributes of `check`.
+        A coroutine function with the name and the attributes of `check`;
+        `check` itself where the native host is not installed.
 
     Examples:
         ```python

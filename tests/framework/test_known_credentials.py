@@ -635,10 +635,14 @@ def test_it_does_as_a_function_does():
     assert callable(guarded) and hash(guarded) == hash(guarded)
     guarded.stream = True
     assert guarded.stream and "stream" in vars(guarded)
-    # Whatever the check is, it is to be awaited; and so is what is bound.
+
+
+def test_whatever_the_check_is_it_is_to_be_awaited():
+    pytest.importorskip("oldman_server.native._native")  # without it: the check
     for check in acheck, lambda request: acheck(request), partial(acheck):
         guarded = credential_guard(aview, check, admits=bool, refuse=acheck)
         assert inspect.iscoroutinefunction(guarded)
+        # So is what is bound.
         assert inspect.iscoroutinefunction(partial(guarded))
         # What is around it says for itself whether it is one.
         assert not inspect.iscoroutinefunction(wraps(guarded)(lambda request: None))
