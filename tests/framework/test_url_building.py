@@ -363,3 +363,48 @@ def test_versioning(app, path, version, expected):
 
     url = app.url_for("handler")
     assert url == expected
+
+
+@pytest.mark.parametrize(
+    "value,in_path",
+    (
+        ("C# guide", "C%23 guide"),
+        ("Why?", "Why%3F"),
+        (r"a\1b\n", r"a\1b\n"),
+        # As before: a value that is encoded already, and what does not end
+        # the path.
+        ("a%20b", "a%20b"),
+        ("é b", "é b"),
+    ),
+)
+def test_a_value_stays_in_its_path_segment(app, value, in_path):
+    @app.get("/catalog/<label:str>/end", unquote=True)
+    async def item(request, label):
+        return text(f"{label}|{request.args.get('page')}")
+
+    url = app.url_for("item", label=value, page=2, _anchor="details")
+    assert url == f"/catalog/{in_path}/end?page=2#details"
+
+
+def test_a_value_with_a_mark_arrives_whole(app):
+    @app.get("/catalog/<label:str>", unquote=True)
+    async def item(request, label):
+        return text(f"{label}|{request.args.get('page')}")
+
+    for value in ("C#guide", "Why?"):
+        _, response = app.test_client.get(app.url_for("item", label=value, page=2))
+        assert response.text == f"{value}|2"
+
+
+def test_a_parameter_whose_name_begins_another(app):
+    @app.get("/both/<x>/<xy:int>")
+    async def both(request, x, xy): ...
+
+    assert app.url_for("both", x="a", xy=1) == "/both/a/1"
+
+
+def test_a_file_name_stands_as_given(app, tmp_path):
+    app.static("/files", tmp_path, name="files")
+
+    for filename in ("app.css?v=3", "icons.svg#menu", "a%23b.txt"):
+        assert app.url_for("static", name="files", filename=filename) == f"/files/{filename}"
