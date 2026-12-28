@@ -4,8 +4,9 @@ from typing import TYPE_CHECKING
 
 from oldman_server.compat import OS_IS_WINDOWS, ctrlc_workaround_for_windows
 from oldman_server.config import Config
-from oldman_server.constants import DEFAULT_BACKLOG
+from oldman_server.constants import CANCELLED_WAIT, DEFAULT_BACKLOG
 from oldman_server.exceptions import ServerError
+from oldman_server.http.constants import Stage
 
 
 if TYPE_CHECKING:
@@ -589,12 +590,29 @@ def _serve_native(
     )
 
 
-def cut_connections(connections) -> None:
-    """Force the connections closed that are left when the time to stop is up."""
+async def cut_connections(connections) -> None:
+    """Force the connections closed that are left when the time to stop is up.
+    A handler whose response has begun is cancelled while its connection is
+    there, as by the native host (Engine._close): what it sends in a `finally`,
+    such as the end of the response, still arrives."""
+    responding = {}
     for conn in tuple(connections):
         if hasattr(conn, "websocket") and conn.websocket:
             conn.websocket.fail_connection(code=1001)
+        elif conn._task and getattr(conn, "http", None) and conn.http.stage is Stage.RESPONSE:
+            conn._task.cancel()
+            responding[conn._task] = conn
         else:
+            conn.abort()
+    if responding:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + CANCELLED_WAIT
+        await asyncio.wait(responding, timeout=CANCELLED_WAIT)
+        # Each closes its connection as it ends: what the transport still
+        # holds goes out first.
+        while not connections.isdisjoint(responding.values()) and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        for conn in connections.intersection(responding.values()):
             conn.abort()
 
 
@@ -736,7 +754,7 @@ def _serve_http_1(
 
         # Force close non-idle connection after waiting for
         # graceful_shutdown_timeout
-        cut_connections(connections)
+        _run_shutdown_coro(loop, partial(cut_connections, connections))
         # asyncio's own loop (Windows; USE_UVLOOP=False) waits here, since
         # Python 3.12, for every connection to close too, idle keep-alive ones
         # included (uvloop does not): so only once they are closed.

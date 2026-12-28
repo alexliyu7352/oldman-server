@@ -17,6 +17,7 @@ import inspect
 import itertools
 from types import CoroutineType
 
+from oldman_server.constants import CANCELLED_WAIT as _CANCELLED_WAIT
 from oldman_server.helpers import STATUS_CODES
 from oldman_server.log import error_logger
 
@@ -154,11 +155,6 @@ _forked_after_start = False
 # The ids of file operations, for all Engines of the process: the persistent
 # runtime still reports the operations that an earlier Engine left running.
 _file_ids = itertools.count(1)
-
-# How long aclose waits for cancelled handlers. One that ignores its
-# cancellation is left running, as the asyncio server leaves it when it closes the loop.
-_CANCELLED_WAIT = 1.0
-
 
 def _after_fork_in_child():
     global _persistent, _forked_after_start

@@ -1419,7 +1419,7 @@ class StartupMixin(metaclass=AppMeta):
                 for connection in tuple(server.connections):
                     connection.close_if_idle()
                 if loop.time() >= begin + timeout:
-                    cut_connections(server.connections)
+                    await cut_connections(server.connections)
                     break
                 await async_sleep(0.05)
             # asyncio's own server waits until they are closed; a transport

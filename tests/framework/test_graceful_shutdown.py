@@ -8,6 +8,7 @@ import pytest
 
 from pytest import LogCaptureFixture
 
+from oldman_server.config import Config
 from oldman_server.native import native_server
 from oldman_server.response import empty
 
@@ -113,3 +114,104 @@ def test_a_request_cut_off_after_the_grace_period_gets_no_answer(app, port, atte
     app.run(single_process=True, port=port)
     app.ctx.client.join(timeout=10)
     assert received == [b""]
+
+
+@pytest.mark.parametrize("address", ("the first", "a further"))
+def test_a_stream_cut_off_after_the_grace_period_can_still_end(app, port, address):
+    """The handler is cancelled while its connection is there: what it sends
+    in its `finally` arrives, on both servers (a further address of a native
+    server is the asyncio server's)."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.3
+    received, errors = [], []
+
+    @app.get("/")
+    async def handler(request):
+        response = await request.respond(content_type="text/plain")
+        try:
+            while True:
+                await response.send("x")
+                request.app.ctx.handling.set()
+                await asyncio.sleep(0.05)
+        finally:
+            try:
+                await response.send("bye")
+                await response.eof()
+            except Exception as error:
+                errors.append(repr(error))
+
+    def client():
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = b""
+            while chunk := sock.recv(4096):
+                data += chunk
+            received.append(data)
+
+    @app.listener("after_server_start")
+    async def _request(app, loop):
+        app.ctx.handling = asyncio.Event()
+        app.ctx.client = threading.Thread(target=client)
+        app.ctx.client.start()
+        await app.ctx.handling.wait()
+        app.stop()
+
+    if address == "a further":
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            first = probe.getsockname()[1]
+        app.prepare(host="127.0.0.1", port=first, single_process=True)
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    app.ctx.client.join(timeout=10)
+    assert errors == []
+    assert received[0].endswith(b"3\r\nbye\r\n0\r\n\r\n")
+
+
+@pytest.mark.skipif(native_server(Config()), reason="the asyncio server's transport")
+@pytest.mark.parametrize("new_loop", (asyncio.new_event_loop, asyncio.SelectorEventLoop), ids=["default", "asyncio"])
+def test_what_the_transport_holds_goes_out_before_the_connection_is_cut(app, port, monkeypatch, new_loop):
+    """The transport still holds a little of the stream, less than makes a
+    send wait, when the handler sends its end: both arrive."""
+    monkeypatch.setattr(asyncio, "new_event_loop", new_loop)
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.2
+    ended, received, sent = threading.Event(), [], []
+
+    @app.get("/")
+    async def handler(request):
+        response = await request.respond(content_type="text/plain")
+        while not request.transport.get_write_buffer_size():
+            await response.send("x" * 8000)
+            sent.append(8000)
+            await asyncio.sleep(0)
+        request.app.ctx.handling.set()
+        try:
+            await asyncio.sleep(60)
+        finally:
+            await response.send("bye")
+            await response.eof()
+            ended.set()
+
+    def client():
+        with socket.socket() as sock:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            sock.settimeout(10)
+            sock.connect(("127.0.0.1", port))
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            assert ended.wait(10)
+            time.sleep(0.2)
+            data = bytearray()
+            while chunk := sock.recv(1 << 20):
+                data += chunk
+            received.append(bytes(data))
+
+    @app.listener("after_server_start")
+    async def _request(app, loop):
+        app.ctx.handling = asyncio.Event()
+        app.ctx.client = threading.Thread(target=client)
+        app.ctx.client.start()
+        await app.ctx.handling.wait()
+        app.stop()
+
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    app.ctx.client.join(timeout=10)
+    assert received[0].count(b"x" * 8000) == len(sent)
+    assert received[0].endswith(b"3\r\nbye\r\n0\r\n\r\n")

@@ -31,3 +31,6 @@ DEFAULT_HTTP_CONTENT_TYPE = "application/octet-stream"
 # (connect() on a unix socket then fails; nginx answers 502); the kernel caps
 # it at net.core.somaxconn. Gunicorn and Uvicorn use 2048 too.
 DEFAULT_BACKLOG = 2048
+# How long a server that stops waits (in seconds) for the handlers it has
+# cancelled. One that ignores its cancellation is left running.
+CANCELLED_WAIT = 1.0
