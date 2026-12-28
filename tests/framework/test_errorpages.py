@@ -593,3 +593,16 @@ def test_context_the_encoder_does_not_know_keeps_the_error(app, fmt):
     _, response = app.test_client.get("/")
     assert response.status == 400
     assert "1.10" in response.text
+
+
+def test_the_format_of_a_handler_whose_source_cannot_be_parsed(app):
+    # A string with lines at the margin: what inspect finds is indented still.
+    class Pages:
+        async def page(self, request):
+            return html("""
+<p>at the margin</p>
+""")
+
+    app.add_route(Pages().page, "/page")
+    _, response = app.test_client.get("/page")
+    assert response.text == "\n<p>at the margin</p>\n"

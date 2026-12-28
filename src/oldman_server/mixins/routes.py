@@ -905,7 +905,9 @@ class RouteMixin(BaseMixin, metaclass=AppMeta):
         )(handler)
 
     def _determine_error_format(self, handler) -> str:
-        with suppress(OSError, TypeError):
+        # SyntaxError: a string with lines at the margin keeps dedent() from
+        # working on a method.
+        with suppress(OSError, TypeError, SyntaxError):
             src = dedent(getsource(handler))
             tree = parse(src)
             http_response_types = self._get_response_types(tree)
