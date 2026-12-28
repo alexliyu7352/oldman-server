@@ -711,6 +711,20 @@ class StartupMixin(metaclass=AppMeta):
             f"({self.state.mode} mode, {workers} worker{'s' if workers != 1 else ''})"
         )
 
+    @staticmethod
+    def _system_picks_port(server_settings: dict[str, Any]) -> bool:
+        """port=0: the address is known when the socket is bound."""
+        return (
+            server_settings["port"] == 0
+            and not server_settings["sock"]
+            and not server_settings["unix"]
+        )
+
+    def _log_picked_port(self, server_settings: dict[str, Any]) -> None:
+        logger.info(
+            f"{self.name} listens on {self.get_server_location(server_settings)}"
+        )
+
     @property
     def serve_location(self) -> str:
         """Retrieve the server location.
@@ -750,7 +764,7 @@ class StartupMixin(metaclass=AppMeta):
         elif server_settings.get("sock"):
             host, port, *_ = server_settings["sock"].getsockname()
 
-        if not serve_location and host and port:
+        if not serve_location and host and port is not None:
             # colon(:) is legal for a host only in an ipv6 address
             display_host = f"[{host}]" if ":" in host else host
             serve_location = f"{proto}://{display_host}:{port}"
@@ -766,13 +780,13 @@ class StartupMixin(metaclass=AppMeta):
 
         Args:
             host (Optional[str]): Host IP or FQDN for the service to use. Defaults to `"127.0.0.1"`.
-            port (Optional[int]): Port number. Defaults to `8000`.
+            port (Optional[int]): Port number; 0 is one that the system picks. Defaults to `8000`.
 
         Returns:
             Tuple[str, int]: Tuple containing the host and port
         """  # noqa: E501
         host = host or "127.0.0.1"
-        port = port or 8000
+        port = 8000 if port is None else port
         return host, port
 
     @classmethod
@@ -972,6 +986,12 @@ class StartupMixin(metaclass=AppMeta):
             loop = new_event_loop()
             trigger_events(main_start, loop, primary)
 
+            picked = [
+                (app, server_info.settings)
+                for app in apps
+                for server_info in app.state.server_info
+                if cls._system_picks_port(server_info.settings)
+            ]
             socks = [
                 sock
                 for sock in [
@@ -985,6 +1005,8 @@ class StartupMixin(metaclass=AppMeta):
                 ]
                 if sock
             ]
+            for each, settings in picked:
+                each._log_picked_port(settings)
             primary_server_info.settings["run_multiple"] = True
             monitor_sub, monitor_pub = Pipe(True)
             worker_state = sync_manager.dict()
@@ -1206,11 +1228,16 @@ class StartupMixin(metaclass=AppMeta):
                     main_loop,
                     primary,
                 )
+            picks_port = cls._system_picks_port(kwargs)
             sock = configure_socket(
                 kwargs,
                 shared=native_server(primary.config),
                 mode=unix_socket_mode(primary.config),
             )
+            if picks_port:
+                settings = primary_server_info.settings
+                settings["port"] = sock.getsockname()[1]
+                primary._log_picked_port(settings)
             if main_loop is not None:
                 trigger_events(
                     primary.listeners["main_process_ready"], main_loop, primary
@@ -1347,6 +1374,10 @@ class StartupMixin(metaclass=AppMeta):
                         message = "".join(message_parts)
                         error_logger.warning(message, exc_info=True)
                         continue
+                    if self._system_picks_port(server_info.settings):
+                        [sock, *_] = server_info.server.server.sockets
+                        server_info.settings["port"] = sock.getsockname()[1]
+                        app._log_picked_port(server_info.settings)
                     # All of one name, by which stop() finds them; each is
                     # registered, for the primary to wait for it as it stops.
                     primary._task_registry[f"RunServer {id(server_info)}"] = (

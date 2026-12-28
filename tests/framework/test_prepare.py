@@ -91,3 +91,103 @@ def test_a_run_s_mode_is_its_own(app: OldmanServer):
     app.prepare(port=9993)
     assert app.state.mode is Mode.PRODUCTION
     assert not app.state.auto_reload
+
+
+@pytest.mark.parametrize("workers", (1, 2))
+def test_port_0_is_one_the_system_picks(tmp_path, workers):
+    import re
+    import subprocess
+    import sys
+
+    script = tmp_path / "any_port.py"
+    script.write_text(f"""
+import urllib.request
+
+from oldman_server import OldmanServer
+from oldman_server.response import text
+
+app = OldmanServer("AnyPort")
+
+
+@app.get("/")
+async def index(request):
+    return text(f"port {{request.server_port}}")
+
+
+@app.after_server_start
+async def ask(app):
+    import asyncio
+    import re
+
+    def get():
+        port = re.search(r":([0-9]+)$", app.serve_location)[1]
+        with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/", timeout=5) as response:
+            return response.read().decode(), port
+
+    print("answer", *await asyncio.get_running_loop().run_in_executor(None, get), flush=True)
+    app.stop() if {workers} == 1 else app.m.terminate()
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=0, workers={workers}, access_log=False)
+""")
+    completed = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    output = completed.stdout + completed.stderr
+    answer = re.search(r"answer port (\d+) (\d+)", output)
+    assert answer, output
+    served, located = answer.groups()
+    assert served == located and int(served) not in (0, 8000), output
+    # Known when it is bound, after the line about the start.
+    assert "AnyPort on http://127.0.0.1:0 (" in output, output
+    assert output.count(f"AnyPort listens on http://127.0.0.1:{served}\n") == 1, output
+
+
+@pytest.mark.parametrize("workers", (1, 2))
+@pytest.mark.parametrize("first", ("any", "fixed"))
+def test_port_0_with_two_applications(tmp_path, port, first, workers):
+    # Each address is served by its own application, whichever of them has
+    # the port that the system picks.
+    import subprocess
+    import sys
+
+    script = tmp_path / "two_ports.py"
+    script.write_text(f"""
+import asyncio
+import re
+import urllib.request
+
+from oldman_server import OldmanServer
+from oldman_server.response import text
+
+first, second = OldmanServer("First"), OldmanServer("Second")
+for each in (first, second):
+    each.add_route(lambda request, name=each.name: text(name), "/", name="index")
+
+
+@first.after_server_start
+async def ask(app):
+    def get(app):
+        port = re.search(r":([0-9]+)$", app.serve_location)[1]
+        with urllib.request.urlopen(f"http://127.0.0.1:{{port}}/", timeout=5) as response:
+            return response.read().decode()
+
+    for _ in range(4):
+        print("answers", *[await asyncio.to_thread(get, each) for each in (first, second)], flush=True)
+    app.stop() if {workers} == 1 else app.m.terminate()
+
+
+if __name__ == "__main__":
+    first.prepare(host="127.0.0.1", port={port if first == "fixed" else 0}, workers={workers}, access_log=False)
+    second.prepare(host="127.0.0.1", port=0, workers={workers}, access_log=False)
+    OldmanServer.serve{"_single" if workers == 1 else ""}()
+""")
+    completed = subprocess.run(
+        [sys.executable, str(script)], cwd=tmp_path, capture_output=True, text=True, timeout=30,
+    )
+    output = completed.stdout + completed.stderr
+    answers = [line for line in output.splitlines() if line.startswith("answers")]
+    assert len(answers) >= 4 and set(answers) == {"answers First Second"}, output
+    assert output.count("Second listens on http://127.0.0.1:") == 1, output
+    assert output.count("First listens on http://127.0.0.1:") == (first == "any"), output

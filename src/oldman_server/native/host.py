@@ -1615,7 +1615,7 @@ class NativeServer:
     def __init__(self, app, engine, sockets=()):
         self._app = app
         self._engine = engine
-        self._sockets = sockets  # closed with the server, as asyncio's
+        self.sockets = sockets  # closed with the server, as asyncio's
         self._loop = engine._loop
         self._closing = None
         self._forever = None
@@ -1643,7 +1643,7 @@ class NativeServer:
         # has not run at all.
         if not self._engine.closed:
             self._engine.abandon()
-        for sock in self._sockets:
+        for sock in self.sockets:
             sock.close()
 
     async def wait_closed(self):

@@ -101,6 +101,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - `app.add_task()` 收到的可等待对象只要不是 Task（包括 `asyncio.gather()` 返回的 future），都放进一个 Task，并返回这个 Task。原版把有名称的 future 原样登记，`app.stop()` 随后抛出 `AttributeError`，服务器停不下来。
 - 监听器、`app.add_task()` 的可调用对象与主进程事件按签名决定传几个参数，不再先调用一次、遇到 `TypeError` 再换参数调用：函数体里抛出的 `TypeError` 照常传出，函数不会被执行两次（原版会再以 `(app, loop)` 调用一次，并记一条误导的“loop 参数已弃用”警告）。
 - 应用使用多个地址时（多次调用 `app.prepare()`），服务器停止前会处理完每个地址上正在进行的请求，最多等 `GRACEFUL_SHUTDOWN_TIMEOUT`。原版只处理第一个地址的，其他地址上的请求得不到响应。
+- `port=0` 使用由系统选的端口，与其他服务器相同；原版当成 8000。绑定之后日志会写出实际的地址（`MyApp listens on http://127.0.0.1:40123`），从 `before_server_start` 起 `app.serve_location` 也是它。
 - 停止的时限（`GRACEFUL_SHUTDOWN_TIMEOUT`）到时，正在发送流式响应的 handler 先被取消，之后才关闭它的连接，最多等它一秒：它在 `finally` 里发送的内容（例如响应的结尾）还能送到。原版先关闭连接，那里的 `send()` 抛出 `AttributeError`。两种服务器行为相同。
 - 一次 `app.run()` 带多个应用、又有 worker 进程时，每个应用在 worker 里都有主进程给它设的东西：调试模式、`access_log`、`noisy_exceptions` 与 `shared_ctx`。原版在 worker 重新导入程序时（启动方式为 `spawn` 或 `forkserver`）只有第一个应用有：其他的以生产模式运行，`shared_ctx` 是空的。
 - `app.add_task()` 的行为与应用的启动方式无关：用 `app.create_server()` 启动时，任务同样可以有名称，在请求 handler 里加的任务会运行，`app.loop` 也能取得事件循环。原版在这种情况下给名称会抛 `RuntimeError`；不带名称的任务留给下一次启动，而下一次启动不会来，也没有任何提示。
