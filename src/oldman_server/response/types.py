@@ -478,7 +478,7 @@ class JSONResponse(HTTPResponse):
         Args:
             body (Any): The body to set
             dumps (Optional[Callable[..., AnyStr]], optional): The function to use for json encoding. Defaults to `None`.
-            **dumps_kwargs (Any, optional): The kwargs to pass to the json encoding function. Defaults to `{}`.
+            **dumps_kwargs (Any, optional): The kwargs to pass to the json encoding function, this time. Without `dumps`, those of the response's creation count too. Defaults to `{}`.
 
         Examples:
             ```python
@@ -487,13 +487,13 @@ class JSONResponse(HTTPResponse):
             assert response.body == b'{"bar": "baz"}'
             ```
         """  # noqa: E501
-        self._body_manually_set = False
+        if not dumps:
+            dumps = self._use_dumps
+            dumps_kwargs = {**self._use_dumps_kwargs, **dumps_kwargs}
+
+        self._body = self._encode_body(dumps(body, **dumps_kwargs))
         self._raw_body = body
-
-        use_dumps = dumps or self._use_dumps
-        use_dumps_kwargs = dumps_kwargs if dumps else self._use_dumps_kwargs
-
-        self._body = self._encode_body(use_dumps(body, **use_dumps_kwargs))
+        self._body_manually_set = False
 
     def append(self, value: Any) -> None:
         """Appends a value to the response raw_body, ensuring that body is kept up to date.

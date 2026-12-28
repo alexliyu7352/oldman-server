@@ -268,3 +268,25 @@ def test_unknown_types_still_raise():
 
     with pytest.raises(TypeError):
         json_dumps({"value": object()})
+
+
+def test_set_body_takes_options_for_the_encoder_of_the_response():
+    response = JSONResponse({"b": 1, "a": 2}, dumps=json.dumps, separators=(",", ":"))
+
+    response.set_body({"b": 1, "a": {2}}, default=sorted, sort_keys=True)
+    assert response.body == b'{"a":[2],"b":1}'
+    # For this call only.
+    response.set_body({"b": 1, "a": 2})
+    assert response.body == b'{"b":1,"a":2}'
+    # Another encoder has only what is given with it.
+    response.set_body({"b": 1, "a": 2}, dumps=json.dumps)
+    assert response.body == b'{"b": 1, "a": 2}'
+
+
+def test_a_body_that_cannot_be_encoded_leaves_the_response_as_it_was():
+    response = JSONResponse({"a": 1}, dumps=json.dumps)
+
+    with pytest.raises(TypeError):
+        response.set_body({"a": {2}})
+    assert response.raw_body == {"a": 1}
+    assert response.body == b'{"a": 1}'
