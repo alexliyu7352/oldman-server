@@ -5,6 +5,7 @@ KEEP_ALIVE_TIMEOUT + GRACEFUL_TCP_CLOSE_TIMEOUT cuts the connection, which
 cancels the handler as the client leaving does."""
 import asyncio
 import socket
+import sys
 import threading
 import time
 
@@ -18,6 +19,10 @@ from oldman_server.response import raw, text
 
 CHUNK = b"x" * 65536
 TOTAL = 256  # chunks: 16 MiB, far more than the socket buffers hold
+# Windows takes a write of any size at once if its buffer has room, and tells
+# nothing of what the client has taken since: no deadline runs for the first
+# write of a response, and one for each of the others.
+WRITES_AT_ONCE = sys.platform == "win32"
 
 
 def test_a_client_that_stops_reading_is_cut_off_after_the_write_deadline(app, port):
@@ -154,10 +159,13 @@ def test_a_client_that_reads_slowly_gets_the_whole_response(app, port, connectio
 
     app.run(single_process=True, port=port)
     assert outcome["received"] == size
-    assert outcome.get("after", b"").endswith(b"the next one") is (connection == "keep-alive")
+    # (With the response written at once, the connection is idle after that,
+    # and closed after KEEP_ALIVE_TIMEOUT; the client gets the rest all the same.)
+    kept = connection == "keep-alive" and not WRITES_AT_ONCE
+    assert outcome.get("after", b"").endswith(b"the next one") is kept
 
 
-@pytest.mark.parametrize("pause, whole", ((1, True), (4, False)))
+@pytest.mark.parametrize("pause, whole", ((1, True), (4, WRITES_AT_ONCE)))
 def test_a_client_that_stops_reading_a_whole_response(app, port, pause, whole):
     # As with a stream: cut off after the write deadline, here two seconds.
     app.config.KEEP_ALIVE_TIMEOUT = 0.5
@@ -330,8 +338,8 @@ def test_a_handler_that_stops_waiting_for_its_last_send(app, port):
 @pytest.mark.skipif(native_server(Config()), reason="a part of a stream has one deadline on the native host")
 def test_two_tasks_that_send_large_parts_to_a_client_that_reads_slowly(app, port):
     # It takes more than a MiB within each write deadline, and gets all of it.
-    app.config.KEEP_ALIVE_TIMEOUT = 0.4
-    app.config.GRACEFUL_TCP_CLOSE_TIMEOUT = 0.4
+    app.config.KEEP_ALIVE_TIMEOUT = 2.5 if WRITES_AT_ONCE else 0.4
+    app.config.GRACEFUL_TCP_CLOSE_TIMEOUT = app.config.KEEP_ALIVE_TIMEOUT
     part, outcome = b"x" * (4 << 20), {}
 
     @app.get("/")

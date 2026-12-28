@@ -300,7 +300,11 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
     def _write_overdue(self) -> bool:
         """Whether the client has taken less than WRITE_PIECE of what waits
         for it within the write deadline: a client that reads slowly gets all
-        of a large response, one that stopped reading is cut off."""
+        of a large response, one that stopped reading is cut off.
+
+        (Windows takes each write as a whole and does not tell what the client
+        has read: the first write of a response does not wait, and each other
+        one has the deadline for the whole of it.)"""
         now, left = current_time(), self.transport.get_write_buffer_size()
         # (More than at the pause, if another task's write came after it.)
         self._write_left = max(self._write_left, left)

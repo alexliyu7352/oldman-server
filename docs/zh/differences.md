@@ -118,7 +118,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - worker manager 用 SIGTERM 停止服务进程（停止服务、重启、缩减），原版用 SIGINT：还在导入模块、尚未装好信号处理的 worker 因此安静结束，不再在导入的那一行抛 `KeyboardInterrupt`、打印回溯；装好之后两个信号的处理相同。`app.manager.manage()` 启动的进程仍收 SIGINT（`KeyboardInterrupt`）。
 - `app.m.restart()` 换下的、`app.m.scale()` 减掉的 worker 进程，结束后就被回收；原版会留下僵尸进程，直到主进程再启动别的进程。
 - `RESPONSE_TIMEOUT` 只计到响应开始（流式响应的第一次发送）为止，之后不再计时；原版在两次发送之间计时，慢慢发送的流式响应（如 SSE）会被切断。请求方不接收响应时，一次写出等待超过 `KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT` 就断开连接，handler 像请求方断开时一样被取消；原版的 asyncio 服务器没有这个期限。两种服务器相同。
-- asyncio 服务器上，读得慢的请求方也能收到完整的响应：请求方取走之后响应才算结束，每取走 1 MiB，写出的期限（`KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT`）就重新计算（原生主机上，完整的响应正文每 1 MiB 重新计算，流式响应的每一段各有一个期限）。原版写完就算响应结束：还在接收的请求方，连接会在 `KEEP_ALIVE_TIMEOUT` 之后被当作闲置切断；带 `Connection: close` 时，在最后一次写出的 5 秒后切断。
+- asyncio 服务器上，读得慢的请求方也能收到完整的响应：请求方取走之后响应才算结束，每取走 1 MiB，写出的期限（`KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT`）就重新计算（原生主机上，完整的响应正文每 1 MiB 重新计算，流式响应的每一段各有一个期限）。Windows 的系统把每次写出整块收下，不告知请求方读取了多少。因此期限只用于等待前一次写出的那些写出，一次写完的响应不会因期限被切断，`KEEP_ALIVE_TIMEOUT` 从系统收下响应时开始计算。原版写完就算响应结束：还在接收的请求方，连接会在 `KEEP_ALIVE_TIMEOUT` 之后被当作闲置切断；带 `Connection: close` 时，在最后一次写出的 5 秒后切断。
 - 静态文件（`app.static`）回答 HEAD 时送出与 GET 相同的响应头（`Content-Length`、`Cache-Control` 等），只是不带正文；原版另走一条分支，`Content-Length` 为 0（设了 `use_content_range` 时除外）、没有 `Cache-Control`。
 
 - 配置：`Config` 子类上大写的类属性是默认设置（与 `update_config(类)` 读类的规则相同），`get()`、迭代与原生主机都读得到，环境变量与之后的赋值覆盖它；原版里它只对属性读有效，赋值改不动、`get()` 读不到（原生主机的设置因此被忽略）。`Config(defaults=...)` 里带 setter 的设置（`FALLBACK_ERROR_FORMAT`）照常生效。传给 `OldmanServer(ctx=...)` 的上下文对象即使为空（如空的 dict 子类）也照用，不再被换成 `SimpleNamespace`。`PROXIES_COUNT` 在服务器启动时检查（None 或非负整数，否则 `ValueError`），不再在请求时用 assert 检查。
