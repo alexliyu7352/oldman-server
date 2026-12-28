@@ -15,8 +15,8 @@
 bash scripts/bootstrap.sh               # 第一次：锁定的工具链与原生依赖、扩展、压测客户端
 uv sync --locked                        # Python 依赖（官方 PyPI），本包以可编辑方式安装
 source scripts/env.sh                   # 原生库路径
-bash scripts/build.sh                   # 构建原生扩展 oldman_server.native._native（增量约 10 秒）
-# 其他 Python 版本：各自的环境与构建目录，只构建扩展
+bash scripts/build.sh                   # 构建原生扩展 oldman_server.native._native 与 oldman_server.segment（增量约 10 秒）
+# 其他 Python 版本：各自的环境与构建目录，只构建扩展（segment 随 _native 一起构建）
 UV_PROJECT_ENVIRONMENT=build/venv312 uv sync --locked --python 3.12
 PROBE_PYTHON=$PWD/build/venv312/bin/python PROBE_PROJECT_BUILD=$PWD/build/cmake312 bash scripts/build.sh _native
 # 与发布的 wheel 相同的扩展：按一次训练运行的数据优化（约一分钟）；要换回 scripts/build.sh 的，先删掉 .so 文件
@@ -46,7 +46,7 @@ python probes/wrk_comparison/run.py --out build/wrk-<新目录> --quiet         
 
 推送 tag `v<版本>`（与 `src/oldman_server/__version__.py` 一致，如 `v0.1.0`）后，`.github/workflows/release.yml`：
 
-1. 在 manylinux_2_28 容器里分别为 x86_64 与 aarch64 构建 wheel（`scripts/build_wheels.sh`；Docker 默认的 seccomp 配置禁止 io_uring，而训练运行需要它：加 `--security-opt seccomp=unconfined`）：按 `dependency-lock.json` 下载 liburing 与 Asio 的源码并校验 SHA-256（`scripts/fetch_sources.py`），构建 liburing，再为 CPython 3.12–3.14 各构建扩展与运行时的 io_uring 构建（liburing 静态链入），用该解释器上一次训练运行的数据优化两者（`scripts/build_profiled.sh`、`scripts/profile_training.py`，每请求 CPU 约少 5%），再打包（`hatch_build.py` 把两者放进 wheel 并标上解释器与平台；树里没有扩展时拒绝构建 wheel，`OLDMAN_SERVER_PURE_WHEEL=1` 才构建只能用 asyncio 服务器的纯 Python wheel），由 auditwheel 核对所链接的库并标为 manylinux_2_28。容器镜像（连同编译器）按标签与摘要固定（`wheels.yml`）。
+1. 在 manylinux_2_28 容器里分别为 x86_64 与 aarch64 构建 wheel（`scripts/build_wheels.sh`；Docker 默认的 seccomp 配置禁止 io_uring，而训练运行需要它：加 `--security-opt seccomp=unconfined`）：按 `dependency-lock.json` 下载 liburing 与 Asio 的源码并校验 SHA-256（`scripts/fetch_sources.py`），构建 liburing，再为 CPython 3.12–3.14 各构建扩展与运行时的 io_uring 构建（liburing 静态链入），用该解释器上一次训练运行的数据优化两者（`scripts/build_profiled.sh`、`scripts/profile_training.py`，每请求 CPU 约少 5%），再打包（`hatch_build.py` 把两者与 `oldman_server.segment` 放进 wheel，并标上解释器与平台；树里没有扩展时拒绝构建 wheel，`OLDMAN_SERVER_PURE_WHEEL=1` 才构建只能用 asyncio 服务器的纯 Python wheel），由 auditwheel 核对所链接的库并标为 manylinux_2_28。容器镜像（连同编译器）按标签与摘要固定（`wheels.yml`）。
 2. 核对每个 wheel 所带的库都附有许可证（`scripts/check_wheel_licenses.py`），再把每个 wheel 装进全新环境：只装声明的依赖时能导入，再装上测试依赖，跑经 asyncio 服务器与经原生主机（含同线程模式）的框架测试、原生主机的运行测试（`scripts/test_wheels.sh`）。auditwheel 只标 manylinux_2_28（`--only-plat`：测试只在 glibc 2.28 的镜像里做，不标更早的 glibc）。另在 `python:3.12/3.13/3.14-slim` 镜像里安装每个 wheel 并加载原生扩展：manylinux 允许 wheel 依赖少数系统库（libstdc++、libgcc_s、libz、libatomic）而不自带，精简镜像未必都有。
 3. 经 PyPI trusted publishing 发布（环境 `pypi`，只接受 `v*` tag 的部署），再用 runner 自带的 `gh` 建 GitHub release，附上 wheel 与 SHA256SUMS。工作流里的 action 都固定到提交。
 
@@ -58,7 +58,7 @@ python probes/wrk_comparison/run.py --out build/wrk-<新目录> --quiet         
 - `src/oldman_server/`：框架（源自 Sanic 25.12.1 的 fork）。
 - `src/oldman_server/native/host.py`：应用与原生主机之间的适配层，包括请求、响应、流、文件、协议错误和 WebSocket。
 - `src/oldman_server/native/engine.py`：原生运行时的 Python 端（事件取出、每请求 Task、回传批次、背压、文件操作）。
-- `native/`：原生主机（`server.cc`）与运行时（`runtime.cc`，另有 io_uring 构建 `liboldman_native_uring.so`），基于 Asio；HTTP/1.1 解析与写出（`http1.cc`）、multipart 解析（`multipart.hh`）、路由匹配（`routes.hh`，路由表由 `src/oldman_server/native/routes.py` 描述）及其中的正则表达式（`expression.hh`，结构由 `src/oldman_server/native/expressions.py` 读出）、Python 绑定（`bridge.cc`，构建为 `oldman_server.native._native`）。
+- `native/`：原生主机（`server.cc`）与运行时（`runtime.cc`，另有 io_uring 构建 `liboldman_native_uring.so`），基于 Asio；HTTP/1.1 解析与写出（`http1.cc`）、multipart 解析（`multipart.hh`）、路由匹配（`routes.hh`，路由表由 `src/oldman_server/native/routes.py` 描述）及其中的正则表达式（`expression.hh`，结构由 `src/oldman_server/native/expressions.py` 读出）、Python 绑定（`bridge.cc`，构建为 `oldman_server.native._native`）。`segment.cc` 是独立的扩展 `oldman_server.segment`，一次写出模板的一段；接口写在 `src/oldman_server/segment.pyi`，`tests/framework/test_segment.py` 拿它与 Jinja 对照。
 - `src/oldman_server/routing/`：路由器（源自 sanic-routing 23.12.0，许可见 `LICENSE.sanic-routing`），它的测试在 `tests/routing`。
 - `src/oldman_server/testing/`：测试客户端（源自 sanic-testing 24.6.0，许可见 `LICENSE.sanic-testing`）。
 - `upstream/`：所依据的上游版本（归档地址、提交）与各文件的 SHA-256。与原版 Sanic 的性能对照要先把 `upstream/sanic.json` 的归档解压到 `build/sanic-upstream/`（得到 `sanic-<提交>/`），对照前逐个文件核对。

@@ -3,9 +3,9 @@
 The working tree also holds private material that git excludes only through
 .git/info/exclude, which hatchling does not read: a source distribution built
 here must still contain only the public sources, an allowlist.
-A wheel is only built with the native extension; one built without it (from
-the source distribution, say) would install a package without its native
-host, so that is refused unless asked for.
+A wheel is only built with the native extensions; one built without the native
+host (from the source distribution, say) would install a package without it,
+so that is refused unless asked for, and one without any other part always is.
 """
 from fnmatch import fnmatch
 import os
@@ -13,7 +13,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tarfile
+import zipfile
 
 import pytest
 
@@ -68,6 +70,26 @@ def test_wheel_without_the_extension_is_refused(sdist, tmp_path):
                    env={"OLDMAN_SERVER_PURE_WHEEL": "1"})
     assert result.returncode == 0, result.stderr
     assert [path.name for path in (tmp_path / "dist").glob("*-py3-none-any.whl")]
+
+
+def test_wheel_has_every_extension(sdist, tmp_path):
+    with tarfile.open(sdist) as archive:
+        archive.extractall(tmp_path, filter="data")
+    (tree,) = [path for path in tmp_path.iterdir() if path.is_dir()]
+    suffix = sysconfig.get_config_var("EXT_SUFFIX")
+    parts = [f"native/_native{suffix}", "native/liboldman_native_uring.so", f"segment{suffix}"]
+    for n, part in enumerate(parts):
+        (tree / "src/oldman_server" / part).write_bytes(b"built")
+        result = build("--wheel", "--out-dir", str(tmp_path / "dist"), cwd=tree,
+                       env={"OLDMAN_SERVER_PURE_WHEEL": "1"})  # it asks for a wheel without the host only
+        if missing := parts[n + 1:]:
+            assert result.returncode != 0
+            assert f"{Path(missing[0]).name} has not been built" in result.stdout + result.stderr
+    assert result.returncode == 0, result.stderr
+    (wheel,) = (tmp_path / "dist").glob("*.whl")
+    assert not wheel.name.endswith("-none-any.whl")
+    names = zipfile.ZipFile(wheel).namelist()
+    assert {f"oldman_server/{part}" for part in parts} | {"oldman_server/segment.pyi"} <= set(names)
 
 
 def test_runtime_requirements_are_not_pinned():

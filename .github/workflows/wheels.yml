@@ -88,13 +88,13 @@ jobs:
         with:
           name: wheels-${{ matrix.arch }}
           path: dist
-      - name: Install and load the extension in python:3.x-slim
+      - name: Install and load the extensions in python:3.x-slim
         run: |
           failed=0
           for minor in 12 13 14; do
             docker run --rm -v "$PWD/dist:/dist:ro" "python:3.$minor-slim" sh -c "
               pip install --quiet --root-user-action=ignore /dist/*-cp3$minor-*.whl &&
-              python -c 'import oldman_server.native._native, oldman_server.native.engine; print(\"3.$minor ok\")'
+              python -c 'import oldman_server.native._native, oldman_server.native.engine, oldman_server.segment; print(\"3.$minor ok\")'
             " || failed=1
           done
           exit $failed

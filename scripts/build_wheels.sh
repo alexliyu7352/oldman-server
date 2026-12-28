@@ -5,9 +5,9 @@
 #   1. liburing and Asio from the source archives dependency-lock.json pins
 #      (scripts/fetch_sources.py checks their SHA-256); liburing is built into
 #      a prefix, for the runtime's io_uring build to link statically;
-#   2. for CPython 3.12, 3.13 and 3.14: the extension and that io_uring build,
+#   2. for CPython 3.12, 3.13 and 3.14: the extensions and that io_uring build,
 #      optimized with the profile of a training run on that interpreter
-#      (scripts/build_profiled.sh), the wheel (hatch_build.py adds both and the
+#      (scripts/build_profiled.sh), the wheel (hatch_build.py adds them and the
 #      tag), and auditwheel repair, which checks what they link and tags the
 #      wheel manylinux_2_28.
 #

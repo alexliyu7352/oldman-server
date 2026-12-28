@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# The extension and its io_uring runtime as released: optimized with the
+# The extensions and the io_uring runtime as released: optimized with the
 # profile of a training run (scripts/profile_training.py). Built twice in one
 # directory, where GCC finds an object's profile by its path: first with
 # counters, then with what the training run counted. Code the training never
-# reaches is optimized as in an ordinary build (-fprofile-partial-training).
+# reaches, and segment.cc, for which it makes no difference, is optimized as in
+# an ordinary build (-fprofile-partial-training).
 #
 #   scripts/build_profiled.sh BUILD PYTHON CMAKE_ARGUMENT...
 #

@@ -37,6 +37,14 @@ target_link_options(oldman_native_uring PRIVATE -Wl,--exclude-libs,ALL
                     -Wl,--version-script=${CMAKE_SOURCE_DIR}/native/uring_exports.map)
 set_property(TARGET oldman_native_uring APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/native/uring_exports.map)
 add_dependencies(_native oldman_native_uring)
+# oldman_server.segment, for templates: an extension of its own, so that a process
+# which renders without serving does not load the native host.
+Python_add_library(segment MODULE WITH_SOABI native/segment.cc)
+# (-O2: with -O3 a row of three values takes a tenth more cycles, a text of 1000
+# characters three times as many.)
+target_compile_options(segment PRIVATE -O2 -fno-exceptions -fno-rtti -fvisibility=hidden)
+set_target_properties(segment PROPERTIES LIBRARY_OUTPUT_DIRECTORY ${CMAKE_SOURCE_DIR}/src/oldman_server)
+add_dependencies(_native segment)
 # The comparisons' load generator.
 add_executable(http_load native/http_load.cc)
 target_include_directories(http_load SYSTEM PRIVATE ${ASIO_INCLUDE_DIR})
