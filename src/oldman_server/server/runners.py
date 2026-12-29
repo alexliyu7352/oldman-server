@@ -505,14 +505,19 @@ def _serve_native(
     # shard 0 hands the connections to the other shards.
     if sock is None:
         # create_server() without a socket: bound here by bind_socket
-        # (a host name resolves), then served like a socket passed in.
+        # (a host name resolves), then served like a socket passed in, but not
+        # inheritable (configure_socket).
         sock = bind_socket(host or "127.0.0.1", port or 0, backlog=backlog)
+        sock.set_inheritable(False)
     sockets = [sock]
     accept = None
     sock.listen(backlog)
     if run_multiple:
         # Worker processes share this socket: they take turns accepting,
-        # and none may shut it down for the others when it stops.
+        # and none may shut it down for the others when it stops. Here it is
+        # inheritable again: multiprocessing hands it over so, except to a
+        # forked process.
+        sock.set_inheritable(False)
         accept = {"listen_shared": True, **accept_turn(app.state.native_accept_counts)}
     # NATIVE_WORKER_LISTEN: this process's own address as well, so that a
     # proxy balances requests over the worker processes.

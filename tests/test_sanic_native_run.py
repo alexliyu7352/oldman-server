@@ -1386,6 +1386,55 @@ def test_a_program_does_not_get_the_connections(tmp_path, backend, same_thread):
     assert not [line for line in listed.splitlines() if re.search(r" ([3-9]|\d\d+) -> socket:", line)], listed
 
 
+LISTENS = """
+    import asyncio, os, sys
+    from oldman_server import OldmanServer
+    from oldman_server.response import text
+
+    OldmanServer.start_method = "spawn"
+    app = OldmanServer("listens", configure_logging=False)
+    app.config.NATIVE_SERVER = True
+    app.add_route(lambda request: text("ok"), "/")
+
+    def program():
+        os.system("ls -l /proc/self/fd > descriptors")
+        with open("/proc/net/tcp") as table:
+            fields = [line.split() for line in table][1:]
+        print("LISTENS", *(f[9] for f in fields if f[1].endswith(":%04X" % {port}) and f[3] == "0A"), flush=True)
+
+    @app.after_server_start
+    async def start(app):
+        if os.environ.get("OLDMAN_SERVER_WORKER_NAME", "").endswith("-0-0"):
+            program()
+            app.m.terminate()
+
+    async def create():
+        server = await app.create_server("127.0.0.1", {port})
+        await server.startup()
+        program()
+        server.close()
+        await server.wait_closed()
+
+    if __name__ == "__main__":
+        if sys.argv[1] == "worker":
+            app.run(host="127.0.0.1", port={port}, workers=2)
+        else:
+            asyncio.run(create())
+"""
+
+
+@pytest.mark.parametrize("how", ["worker", "create_server"])
+def test_a_program_does_not_get_the_listening_socket(tmp_path, how):
+    # It would keep the address after a server that is killed: clients would
+    # connect to nobody, and the server could not start again.
+    (tmp_path / "listens.py").write_text(textwrap.dedent(LISTENS.replace("{port}", str(free_port()))))
+    done = subprocess.run([sys.executable, "listens.py", how], capture_output=True, text=True, timeout=40, cwd=tmp_path)
+    [sockets] = re.findall(r"^LISTENS (\d+)$", done.stdout, re.M)
+    listed = (tmp_path / "descriptors").read_text()
+    assert "/descriptors" in listed
+    assert f"socket:[{sockets}]" not in listed
+
+
 @pytest.mark.parametrize("backend", ["epoll", "io_uring"])
 def test_the_same_thread_mode_serves_on_either_backend(backend):
     # One process in the same-thread mode: no shard thread, on the backend

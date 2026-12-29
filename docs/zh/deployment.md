@@ -79,4 +79,4 @@ server {
 - 上面的配置为了复用上游连接把 `Connection` 设为空，WebSocket 的升级请求因此到不了应用。要经 nginx 转发 WebSocket，在 `http` 块里加 `map $http_upgrade $connection_upgrade { default upgrade; '' ''; }`，并在 `location` 里设 `proxy_set_header Upgrade $http_upgrade;` 与 `proxy_set_header Connection $connection_upgrade;`：普通请求的 `Upgrade` 为空，`Connection` 仍为空，上游连接照样复用。
 - worker 数改变时，nginx 的 `upstream` 要同时增减。
 - 监听 socket 的 backlog 默认 2048：nginx 同时打开上百条上游连接时，unix socket 不会因队列满而让 nginx 回 502（原版 Sanic 的 100 会）。
-- 原生主机（`NATIVE_SERVER`）时，TCP 监听 socket 不可继承（原版 Sanic 设为可继承）：应用经 exec 启动的程序（`os.system` 等）不会在服务器退出后还占着这个端口的监听，让客户端连上却没人应答。worker 进程经 multiprocessing 收到这个 socket，不受影响；unix socket 在两边都不可继承。
+- 原生主机（`NATIVE_SERVER`）时，TCP 监听 socket 不可继承（原版 Sanic 设为可继承）：应用经 exec 启动的程序（`os.system` 等）不会在服务器退出后还占着这个端口的监听，让客户端连上却没人应答。在经 multiprocessing 收到这个 socket 的 worker 进程里、用 `app.create_server()` 时也是如此；unix socket 在两边都不可继承。
