@@ -545,6 +545,39 @@ def test_a_restarted_worker_that_does_not_start_is_logged_once(restarted, clock,
     assert stopped(processes) == [1]
 
 
+def test_a_replacement_that_does_not_start_is_killed_and_tried_again(restarted, clock, caplog):
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    for process in processes:
+        process.is_alive.return_value = process is not processes[0]
+        process.exitcode = -SIGKILL
+    manager.monitor_subscriber.poll.return_value = False
+
+    def look():
+        manager._sync_states()
+        manager._check_starts()
+        manager._replace_ended()
+        return worker.pid
+
+    def kill(pid, _):
+        processes[pid - 1].is_alive.return_value = False
+
+    with patch("oldman_server.worker.process.os.kill", side_effect=kill) as kills:
+        assert look() == 2  # at once
+        for clock.return_value, pid in (
+            (1030, 2), (1031, 2),      # killed after 30 s,
+            (1031.9, 2), (1032, 3),    # tried again after 1 s,
+            (1063, 3), (1063.1, 3),    # killed after 31 s,
+            (1065, 3), (1065.1, 4),    # tried again after 2 s.
+        ):
+            assert look() == pid, clock.return_value
+        assert [each.args[0] for each in kills.mock_calls] == [2, 3]
+        acknowledge()
+        clock.return_value = 2000
+        assert look() == 4 and kills.call_count == 2
+    assert "Oldman-Server-0-0 [3] has not started within 31s: killing it" in caplog.text
+
+
 @pytest.mark.parametrize("why", ["acknowledged", "raised", "stop", "managed"])
 def test_a_start_that_is_not_logged(restarted, clock, caplog, monkeypatch, why):
     manager, worker, processes, acknowledge = restarted

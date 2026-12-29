@@ -637,19 +637,33 @@ class WorkerManager:
                     process.replace_delay = delay
 
     def _check_starts(self) -> None:
-        """Log a server worker that has not acknowledged its start within
-        THRESHOLD, which is also the limit for the start of the service. It is
-        left alone: it may only be slow."""
+        """Look for server workers that have not acknowledged their start
+        within THRESHOLD, which is also the limit for the start of the service.
+        The replacement of a worker that ended is killed and tried again, as
+        one that fails: nobody watches it, and what it hangs on (a connection
+        to a database that does not answer, say) may work the next time. One
+        that somebody has asked for is logged and left alone: it may only be
+        slow."""
         if self._stop_requested:
             return
-        limit = self.THRESHOLD / 10
         for process in list(self.transient_processes):
+            # Longer with each try: under the load that ended the worker, the
+            # start may take longer than it does for the service.
+            limit = self.THRESHOLD / 10 + (process.replace_delay or 0)
             if (
                 process.slot is None
                 or process.state not in (ProcessState.STARTING, ProcessState.STARTED)
                 or process.started_at is None
                 or monotonic() - process.started_at <= limit
             ):
+                continue
+            if process.replace_delay is not None:
+                logger.warning(
+                    "%s [%s] has not started within %gs: killing it",
+                    process.name, process.pid, limit,
+                )
+                process.kill_now()
+                self._plan_replacement(process, False)
                 continue
             process.started_at = None  # logged once
             error_logger.error(

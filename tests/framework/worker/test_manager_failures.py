@@ -1870,6 +1870,35 @@ def assert_answering(port: int, workers: set[int]) -> None:
     assert found == workers
 
 
+@pytest.mark.parametrize("wait", ["await asyncio.sleep(3600)", "import time; time.sleep(3600)"],
+                         ids=["awaits", "blocks"])
+def test_a_replacement_that_hangs_is_tried_again(tmp_path, wait):
+    # It neither fails nor ends: nothing noticed it, and with one worker the
+    # service had stopped answering for good.
+    process = start(tmp_path, READY + HANGS.format(wait=wait))
+    away = tmp_path / "away"
+    try:
+        output = read_until(process, b"ready Oldman", count=2)
+        first = dict(ready_workers(output))["Oldman-Server-0-0 0"]
+        away.touch()
+        os.kill(first, signal.SIGKILL)
+        output += read_until(process, b"hangs", count=2)
+        away.unlink()
+        output += read_until(process, b"ready Oldman")
+        os.kill(process.pid, signal.SIGTERM)
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    text = output.decode()
+    hung = [int(pid) for pid in re.findall(r"hangs (\d+)", text)]
+    assert f"Oldman-Server-0-0 [{hung[0]}] has not started within 5s" in text, text
+    assert all(gone(pid, timeout=1) for pid in hung), text
+    # A slow machine may take one more.
+    assert re.findall(r"its replacement starts in (\S+)s", text)[:3] == ["0", "1", "2"], text
+    assert process.returncode == 0, text
+
+
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
 @pytest.mark.parametrize("again", ["", "zero_downtime=True"], ids=["restart", "zero-downtime"])
 def test_a_restart_ends_what_a_failed_zero_downtime_restart_left(tmp_path, again):
