@@ -99,6 +99,8 @@ def serve(mode, port):
     app.known_credentials = KnownCredentials(
         {"x-api-key": {KEY: {"caller": "someone"}, KEY[::-1]: {"caller": "another"}}, "authorization": {}},
         complete=True)
+    app.known_credentials.remember("authorization", f"Bearer {KEY * 8}", {"caller": "someone"}, float("inf"),
+                                   began=time.monotonic())
     app.get("/caller")(credential_guard(caller, check, admits=lambda values: True, refuse=refuse))
 
     @app.get("/fallback")
@@ -136,6 +138,7 @@ REQUESTS = [(request("GET /"), 200), (request("GET /user/12"), 200), (request("G
             (request("GET /stream"), 200), (request("GET /large"), 200), (request("GET /file", BROWSER), 200),
             (request("GET /docs/guide/7", BROWSER), 200), (request("GET /images/7.png", BROWSER), 200),
             (request("GET /caller", BROWSER + f"X-API-Key: {KEY}\r\n"), 200), (request("GET /caller"), 401),
+            (request("GET /caller", BROWSER + f"Authorization: Bearer {KEY * 8}\r\n"), 200),
             (request("GET /missing"), 404)]
 
 
