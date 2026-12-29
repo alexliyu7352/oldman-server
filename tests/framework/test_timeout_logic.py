@@ -25,11 +25,17 @@ def protocol(app, mock_transport):
     loop = asyncio.new_event_loop()
     protocol = HttpProtocol(loop=loop, app=app)
     protocol.connection_made(mock_transport)
+    task = protocol._task
     protocol._setup_connection()
     protocol._http.init_for_request()
     protocol._task = Mock(spec=asyncio.Task)
     protocol._task.cancel = Mock()
-    return protocol
+    yield protocol
+    # Left pending, asyncio reports it as an error once it is collected, in
+    # whichever test runs then.
+    task.cancel()
+    loop.run_until_complete(asyncio.wait([task]))
+    loop.close()
 
 
 def test_setup(protocol: HttpProtocol):
