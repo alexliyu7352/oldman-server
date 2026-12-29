@@ -617,36 +617,38 @@ def test_post_form_urlencoded(app):
     assert request.form.get("test") == "OK"  # For request.parsed_form
 
 
-def test_post_form_urlencoded_keep_blanks(app):
+@pytest.mark.parametrize("setting, argument, kept", [
+    (None, None, True),
+    (False, None, False),
+    (False, True, True),
+    (True, False, False),
+])
+def test_post_form_urlencoded_blanks(app, setting, argument, kept):
+    # A field that the user has emptied is not one that the form does not have.
+    if setting is not None:
+        app.config.FORM_KEEP_BLANK_VALUES = setting
+
     @app.route("/", methods=["POST"])
     async def handler(request):
-        request.get_form(keep_blank_values=True)
-        return text("OK")
+        if argument is not None:
+            request.get_form(keep_blank_values=argument)
+        # The query's are not the form's.
+        return json([request.form, request.args])
 
-    payload = "test="
-    headers = {"content-type": "application/x-www-form-urlencoded"}
-
-    request, response = app.test_client.post(
-        "/", data=payload, headers=headers
+    _, response = app.test_client.post(
+        "/?page=&q=1", data="name=&city=Oslo&tag=&tag=a",
+        headers={"content-type": "application/x-www-form-urlencoded"},
     )
 
-    assert request.form.get("test") == ""
-    assert request.form.get("test") == ""  # For request.parsed_form
+    blanks = {"name": [""], "city": ["Oslo"], "tag": ["", "a"]}
+    assert response.json == [blanks if kept else {"city": ["Oslo"], "tag": ["a"]}, {"q": ["1"]}]
 
 
-def test_post_form_urlencoded_drop_blanks(app):
-    @app.route("/", methods=["POST"])
-    async def handler(request):
-        return text("OK")
-
-    payload = "test="
+def test_the_form_of_a_request_without_an_application():
     headers = {"content-type": "application/x-www-form-urlencoded"}
-
-    request, response = app.test_client.post(
-        "/", data=payload, headers=headers
-    )
-
-    assert "test" not in request.form.keys()
+    request = Request(b"/", headers, None, "POST", None, None)
+    request.body = b"name=&city=Oslo"
+    assert request.form == {"name": [""], "city": ["Oslo"]}
 
 
 @pytest.mark.parametrize(

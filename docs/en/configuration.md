@@ -43,6 +43,14 @@ Every connection takes one file descriptor. The native host leaves a tenth of th
 
 The limit applies to each process. With multiple workers, a worker that is nearly out of descriptors takes no part in accepting for the time being, and the other workers accept the new connections. A service with many connections should raise the limit: `ulimit -n` in a shell, `LimitNOFILE=` in a systemd service.
 
+## Forms
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `FORM_KEEP_BLANK_VALUES` | `True` | Whether `request.form` has the empty fields of an urlencoded form: with `name=&city=Oslo`, `request.form.get("name")` is `""`. `False` leaves them out, and it is `None` |
+
+`request.get_form(keep_blank_values=...)` decides it for one request. The empty fields of a multipart form are always there. Query arguments are apart from this: `request.args` has no empty ones, `request.get_args(keep_blank_values=True)` has them.
+
 ## Automatic HEAD and OPTIONS
 
 | Setting | Default | Meaning |

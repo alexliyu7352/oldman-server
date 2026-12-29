@@ -841,12 +841,12 @@ class Request(Generic[sanic_type, ctx_type]):
         return self.parsed_credentials
 
     def get_form(
-        self, keep_blank_values: bool = False
+        self, keep_blank_values: bool | None = None
     ) -> RequestParameters:
         """Method to extract and parse the form data from a request.
 
         Args:
-            keep_blank_values (bool): Whether to discard blank values from the form data.
+            keep_blank_values (Optional[bool]): Whether the fields of an urlencoded form that are empty are there, as those of a multipart form always are. `None`: as `FORM_KEEP_BLANK_VALUES` says.
 
         Returns:
             RequestParameters: The parsed form data, empty when there is none.
@@ -859,6 +859,10 @@ class Request(Generic[sanic_type, ctx_type]):
         content_type, parameters = parse_content_header(content_type)
         try:
             if content_type == "application/x-www-form-urlencoded":
+                if keep_blank_values is None:  # a test's Request may have no app
+                    keep_blank_values = (
+                        self.app is None or self.app.config.FORM_KEEP_BLANK_VALUES
+                    )
                 self.parsed_form = RequestParameters(
                     parse_qs(
                         self.body.decode("utf-8"),

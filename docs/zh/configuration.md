@@ -43,6 +43,14 @@
 
 上限按进程计算。多 worker 时，描述符快用完的 worker 暂时不参与接受连接，新连接由其他 worker 接受。连接较多的服务应调高上限：在 shell 里用 `ulimit -n`，systemd 服务用 `LimitNOFILE=`。
 
+## 表单
+
+| 设置 | 默认 | 含义 |
+|---|---|---|
+| `FORM_KEEP_BLANK_VALUES` | `True` | `request.form` 是否包含 urlencoded 表单里的空字段：表单为 `name=&city=Oslo` 时，`request.form.get("name")` 是 `""`。设为 `False` 则不包含，得到 `None` |
+
+`request.get_form(keep_blank_values=...)` 只决定这一个请求。multipart 表单的空字段始终保留。网址参数不受这项设置影响：`request.args` 不包含空的参数，`request.get_args(keep_blank_values=True)` 包含。
+
 ## 自动 HEAD 与 OPTIONS
 
 | 设置 | 默认 | 含义 |

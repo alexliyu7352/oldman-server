@@ -41,6 +41,8 @@ DEFAULT_CONFIG = {
     "CORS_ORIGINS": None,  # "*", or origins: "https://a.example, https://*.b.example"
     "EVENT_AUTOREGISTER": False,
     "DEPRECATION_FILTER": "once",
+    # Whether request.form has the empty fields of an urlencoded form too.
+    "FORM_KEEP_BLANK_VALUES": True,
     "FORWARDED_FOR_HEADER": "X-Forwarded-For",
     "FORWARDED_SECRET": None,  # nosec B105
     "GRACEFUL_SHUTDOWN_TIMEOUT": 15.0,
@@ -198,6 +200,7 @@ class Config(dict, metaclass=DescriptorMeta):
     CORS_ORIGINS: str | Sequence[str] | None
     EVENT_AUTOREGISTER: bool
     DEPRECATION_FILTER: FilterWarningType
+    FORM_KEEP_BLANK_VALUES: bool
     FORWARDED_FOR_HEADER: str
     FORWARDED_SECRET: str | None
     GRACEFUL_SHUTDOWN_TIMEOUT: float
