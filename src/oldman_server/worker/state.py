@@ -288,7 +288,9 @@ class WorkerState(Mapping):
         raise NotImplementedError
 
     def full(self) -> dict[str, Any]:
-        return dict(self._state)
+        # One call to the shared dict; dict() makes one for each worker, and
+        # raises if the main process drops a worker's state in between.
+        return self._state.copy()
 
     def _write_error(self, keys: list[str]) -> None:
         raise LookupError(

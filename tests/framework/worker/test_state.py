@@ -1,3 +1,5 @@
+from multiprocessing.managers import DictProxy, SyncManager
+
 import pytest
 
 from oldman_server.worker.state import WorkerState
@@ -77,6 +79,24 @@ def test_state_pop():
 def test_state_full():
     state = gen_state(one=1)
     assert state.full() == {"foo": {"one": 1}}
+
+
+def test_state_full_while_a_worker_is_removed(monkeypatch):
+    # The main process drops the state of a worker that has ended at any time:
+    # here, between the two calls that dict() makes for the proxy.
+    plain = DictProxy.keys
+
+    def keys(self):
+        found = plain(self)
+        self.pop("gone", None)
+        return found
+
+    monkeypatch.setattr(DictProxy, "keys", keys)
+    with SyncManager() as manager:
+        shared = manager.dict({"foo": {"one": 1}, "gone": {"two": 2}})
+        full = WorkerState(shared, "foo").full()
+    assert type(full) is dict
+    assert full == {"foo": {"one": 1}, "gone": {"two": 2}}
 
 
 @pytest.mark.parametrize("key", WorkerState.RESTRICTED)
