@@ -295,6 +295,39 @@ def test_a_daemon_process_of_the_start_ends_when_all_get_the_signal(tmp_path, si
     stop(process, ("serving now", 1), ("own runs", 1), sig=sig, group=True)
 
 
+@reads_proc
+@pytest.mark.parametrize(
+    "launch, listener, then, markers, held",
+    [
+        pytest.param(single_process, "before_server_start", "", ["serving now"], 0.6, id="serving"),
+        # The signal interrupts the start.
+        *(
+            pytest.param(single_process, listener, "await asyncio.sleep(60)", [], 0.6, id=listener, marks=tells_senders)
+            for listener in ("before_server_start", "after_server_start")
+        ),
+        pytest.param(start, "main_process_ready", "", ["serving now"] * 2, 1, id="main_process", marks=tells_senders),
+    ],
+)
+def test_a_daemon_process_that_takes_the_signal_late_ends_with_the_server(
+    tmp_path, launch, listener, then, markers, held
+):
+    # It does not run until the server is about to exit, as on a busy machine.
+    process = run(launch, tmp_path, f"""
+        @app.{listener}
+        async def begin(app):
+            multiprocessing.get_context("fork").Process(target=own, daemon=True).start()
+            {then}
+        """)
+
+    def held_up(text):
+        pid = int(text.split("own runs")[1].split()[0])
+        os.kill(pid, signal.SIGSTOP)
+        threading.Timer(held, os.kill, (pid, signal.SIGCONT)).start()
+
+    markers = [(marker, len(markers)) for marker in set(markers)]
+    stop(process, ("own runs", 1), *markers, group=True, meanwhile=held_up)
+
+
 def test_ctrl_c_again_ends_a_fork_of_a_server_that_is_a_daemon(tmp_path):
     # os.fork() keeps the mark of a daemon process, but nobody ends the fork.
     process = run(single_process, tmp_path, """

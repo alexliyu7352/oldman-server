@@ -77,7 +77,7 @@ from oldman_server.worker.manager import WorkerManager
 from oldman_server.worker.multiplexer import WorkerMultiplexer
 from oldman_server.worker.reloader import Reloader
 from oldman_server.worker.serve import worker_serve
-from oldman_server.worker.state import start_shared_state
+from oldman_server.worker.state import signal_taken, start_shared_state
 
 
 if TYPE_CHECKING:
@@ -1110,6 +1110,7 @@ class StartupMixin(metaclass=AppMeta):
                 sock.close()
             socks = []
 
+            signal_taken()
             trigger_events(main_stop, loop, primary)
 
             loop.close()

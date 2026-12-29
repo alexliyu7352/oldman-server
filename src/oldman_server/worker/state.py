@@ -10,6 +10,7 @@ from functools import cache, partial
 from multiprocessing.managers import SyncManager
 from signal import SIG_DFL, SIG_IGN, SIGINT, SIGTERM, getsignal, signal
 from threading import Thread, local
+from time import monotonic, sleep
 from typing import Any, Callable
 
 from oldman_server.log import logger
@@ -148,6 +149,35 @@ def _watch_forks() -> Callable[[int], bool] | None:
         after_in_child=partial(after, True),
     )
     return sent_by_parent
+
+
+def signal_taken(limit: float = 1.0) -> None:
+    """Wait until the processes that the application has started have taken the
+    signal that stops this one, if it went to all of them (systemd, Ctrl+C). On
+    a busy machine one may not have run yet, and a second signal of the same
+    number is lost then: that of Process.terminate(), which multiprocessing
+    sends as this process exits, before it waits for them without a limit.
+
+    A process that blocks the signal holds the stop up for the whole `limit`.
+    Taken by the process is not yet seen by its Python, where two that come
+    together are one as well: only the native extension still tells then that
+    one was its parent's. Without it such a process can, rarely, keep a stop
+    waiting on a machine that is very busy."""
+    if not sys.platform.startswith("linux"):
+        return
+    deadline = monotonic() + limit
+    for process in multiprocessing.active_children():
+        while _signal_waits(process.pid) and monotonic() < deadline:
+            sleep(0.005)
+
+
+def _signal_waits(pid: int) -> bool:
+    try:
+        with open(f"/proc/{pid}/status") as status:
+            (waiting,) = (line.split()[1] for line in status if line.startswith("ShdPnd:"))
+    except (OSError, ValueError):  # it has ended
+        return False
+    return bool(int(waiting, 16) & (1 << SIGINT - 1 | 1 << SIGTERM - 1))
 
 
 def ended_by(pid: int) -> bool:

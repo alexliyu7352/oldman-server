@@ -27,7 +27,7 @@ from oldman_server.models.server_types import Signal
 from oldman_server.native import native_server
 from oldman_server.native.accept import turn as accept_turn
 from oldman_server.worker.health import Heartbeat
-from oldman_server.worker.state import ended_by, signal_here, signal_with_parent
+from oldman_server.worker.state import ended_by, signal_here, signal_taken, signal_with_parent
 from oldman_server.native.cpus import worker_group
 from oldman_server.native.listen import worker_address
 from oldman_server.server.async_server import AsyncioServer
@@ -329,6 +329,7 @@ def _startup_interrupted(stop) -> None:
     """A stop signal ended the start: a stop, not a failed start (a worker
     exits as a stopped one, which the main process does not count as a
     failure to start)."""
+    signal_taken()
     stop.app.state.is_stopping = True
     logger.info("Startup interrupted by a stop signal")
 
@@ -423,6 +424,8 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
             # What fails from here is the stop of a server that ran, not a
             # failed start (worker_serve tells the manager accordingly).
             stop.app.state.is_stopping = True
+        if stop.signalled:
+            signal_taken()
         # The other servers stop beside this one, not after it.
         stop.app._stop_servers(loop)
 
