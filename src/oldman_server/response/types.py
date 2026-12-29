@@ -216,6 +216,8 @@ class BaseHTTPResponse:
         *,
         path: str = "/",
         domain: str | None = None,
+        secure: bool = True,
+        samesite: SameSite | None = None,
         host_prefix: bool = False,
         secure_prefix: bool = False,
     ) -> None:
@@ -225,12 +227,20 @@ class BaseHTTPResponse:
         interpret it to mean: "delete the cookie".
 
         Since it is a browser/client implementation, your results may vary
-        depending upon which client is being used.
+        depending upon which client is being used. It ignores a deletion with
+        `Secure` over plain HTTP, and one without `SameSite=None` in the
+        response to a cross-site request other than a navigation: `secure` and
+        `samesite` are those that the cookie was set with. If this response
+        sets the cookie itself, they are taken from there. A `Partitioned`
+        cookie is deleted with `add_cookie()`, `max_age=0` and
+        `partitioned=True`.
 
         Args:
             key (str): The key to be deleted
             path (str, optional): Path of the cookie. Defaults to `"/"`.
             domain (Optional[str], optional): Domain of the cookie. Defaults to `None`.
+            secure (bool, optional): Whether the cookie is secure. Defaults to `True`.
+            samesite (Optional[SameSite], optional): SameSite policy of the cookie. Defaults to `None`, which sends none.
             host_prefix (bool, optional): Whether to add __Host- as a prefix to the key. This requires that path="/", domain=None, and secure=True. Defaults to `False`.
             secure_prefix (bool, optional): Whether to add __Secure- as a prefix to the key. This requires that secure=True. Defaults to `False`.
         """  # noqa: E501
@@ -238,6 +248,8 @@ class BaseHTTPResponse:
             key=key,
             path=path,
             domain=domain,
+            secure=secure,
+            samesite=samesite,
             host_prefix=host_prefix,
             secure_prefix=secure_prefix,
         )

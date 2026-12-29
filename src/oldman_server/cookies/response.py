@@ -236,6 +236,7 @@ class CookieJar:
         path: str = "/",
         domain: str | None = None,
         secure: bool = True,
+        samesite: SameSite | None = None,
         host_prefix: bool = False,
         secure_prefix: bool = False,
     ) -> None:
@@ -255,7 +256,11 @@ class CookieJar:
         :param domain: Domain of the cookie, defaults to None
         :type domain: Optional[str], optional
         :param secure: Whether to delete a secure cookie. Defaults to True.
-        :param secure: bool
+        :type secure: bool
+        :param samesite: SameSite policy of the cookie to delete, defaults to
+            None, which sends none. If this response sets the cookie itself,
+            secure and samesite are taken from there.
+        :type samesite: Optional[SameSite], optional
         :param host_prefix: Whether to add __Host- as a prefix to the key.
             This requires that path="/", domain=None, and secure=True,
             defaults to False
@@ -310,7 +315,7 @@ class CookieJar:
                 domain=domain,
                 secure=secure,
                 max_age=0,
-                samesite=None,
+                samesite=samesite,
                 host_prefix=host_prefix,
                 secure_prefix=secure_prefix,
             )

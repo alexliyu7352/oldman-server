@@ -365,6 +365,23 @@ def test_cookie_jar_delete_nonsecure_cookie():
     ]
 
 
+@pytest.mark.parametrize(
+    "arguments, attributes",
+    [
+        ({}, "; Secure"),
+        ({"secure": False}, ""),
+        ({"samesite": "None"}, "; SameSite=None; Secure"),
+        ({"secure": False, "samesite": "Lax"}, "; SameSite=Lax"),
+    ],
+)
+def test_delete_cookie_with_the_attributes_it_was_set_with(arguments, attributes):
+    response, jar = text(""), CookieJar(Header())
+    response.delete_cookie("foo", **arguments)
+    jar.delete_cookie("foo", **arguments)
+    for cookies in (response.cookies.cookies, jar.cookies):
+        assert [str(cookie) for cookie in cookies] == [f'foo=""; Path=/; Max-Age=0{attributes}']
+
+
 def test_cookie_jar_delete_existing_cookie():
     headers = Header()
     jar = CookieJar(headers)
