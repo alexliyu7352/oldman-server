@@ -98,17 +98,6 @@ void set_reason_phrases(const std::vector<std::pair<int, std::string>>& phrases)
         if (status >= 100 && status <= 999) reason_phrases[static_cast<size_t>(status)] = phrase;
 }
 
-bool iequals(std::string_view a, std::string_view b) {
-    if (a.size() != b.size()) return false;
-    for (size_t i = 0; i < a.size(); ++i) {
-        unsigned char x = a[i], y = b[i];
-        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
-        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
-        if (x != y) return false;
-    }
-    return true;
-}
-
 Parse parse_head(std::string_view data, size_t limit, size_t max_headers, Head& head) {
     auto fail = [&](Parse result, int status, std::string message) {
         head.error_status = status;

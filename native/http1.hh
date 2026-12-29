@@ -61,7 +61,17 @@ struct Head {
 // was split.
 Parse parse_head(std::string_view data, size_t limit, size_t max_headers, Head& head);
 
-bool iequals(std::string_view a, std::string_view b);
+// (Inline: most names it compares differ in length.)
+inline bool iequals(std::string_view a, std::string_view b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        unsigned char x = a[i], y = b[i];
+        if (x >= 'A' && x <= 'Z') x += 'a' - 'A';
+        if (y >= 'A' && y <= 'Z') y += 'a' - 'A';
+        if (x != y) return false;
+    }
+    return true;
+}
 
 // The reason phrases of the status lines append_* write, by status (100 to
 // 999): oldman_server.helpers.STATUS_CODES, given once before the server
