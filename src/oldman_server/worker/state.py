@@ -150,6 +150,19 @@ def _watch_forks() -> Callable[[int], bool] | None:
     return sent_by_parent
 
 
+def ended_by(pid: int) -> bool:
+    """Whether that process ends this one as it exits, even if this one leaves
+    alone every signal that its signal_here() handler gets: a daemon process of
+    multiprocessing's, where a signal of the parent's is told from others."""
+    parent = multiprocessing.parent_process()
+    return (
+        parent is not None
+        and parent.pid == pid
+        and multiprocessing.current_process().daemon
+        and _watch_forks() is not None
+    )
+
+
 def signal_with_parent(signum: int) -> None:
     """This process gets the signal when the main process that started it
     dies, even by SIGKILL. Linux only."""

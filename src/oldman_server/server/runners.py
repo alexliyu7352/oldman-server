@@ -27,7 +27,7 @@ from oldman_server.models.server_types import Signal
 from oldman_server.native import native_server
 from oldman_server.native.accept import turn as accept_turn
 from oldman_server.worker.health import Heartbeat
-from oldman_server.worker.state import signal_here, signal_with_parent
+from oldman_server.worker.state import ended_by, signal_here, signal_with_parent
 from oldman_server.native.cpus import worker_group
 from oldman_server.native.listen import worker_address
 from oldman_server.server.async_server import AsyncioServer
@@ -178,6 +178,7 @@ class _Stop:
     def __init__(self, app: OldmanServer, loop: asyncio.AbstractEventLoop,
                  escalates: bool = True):
         self.app, self.loop = app, loop
+        self.pid = os.getpid()
         self.escalates = escalates
         # Whether it handles the signals (register_sys_signals): if not, they
         # are the program's while it starts, serves and stops.
@@ -191,6 +192,10 @@ class _Stop:
         self.cancelled = self.forced = False
 
     def __call__(self, signum=None, frame=None) -> None:
+        if ended_by(self.pid):
+            # Of a pool, say, forked as the server started: the server has to
+            # have what it still works on.
+            return
         if self.signalled and not self.escalates:
             return
         first = not self.signalled

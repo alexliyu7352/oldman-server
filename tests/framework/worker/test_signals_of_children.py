@@ -250,8 +250,11 @@ def test_what_a_stop_listener_waits_for_works_on(tmp_path, consume, sig, group):
 
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
-def test_a_pool_of_the_first_request_s_takes_the_signal_twice(tmp_path, sig):
-    process = run(single_process, tmp_path, """
+@pytest.mark.parametrize("made", [pytest.param("as it starts", marks=tells_senders), "by the first request"])
+def test_a_pool_takes_the_signal_twice(tmp_path, made, sig):
+    # Forked as the server starts, its processes ended by the second signal,
+    # as the server does while it starts: the service never ended.
+    process = run(single_process, tmp_path, f"""
         def work():
             time.sleep(1.5)
             return "whole"
@@ -260,6 +263,11 @@ def test_a_pool_of_the_first_request_s_takes_the_signal_twice(tmp_path, sig):
             if not hasattr(app.ctx, "pool"):
                 app.ctx.pool = multiprocessing.get_context("fork").Pool(4)
             return app.ctx.pool
+
+        @app.before_server_start
+        async def begin(app):
+            if {made == "as it starts"}:
+                pool()
 
         @app.get("/work")
         async def answer(request):
@@ -272,10 +280,42 @@ def test_a_pool_of_the_first_request_s_takes_the_signal_twice(tmp_path, sig):
         os.killpg(process.pid, sig)
         time.sleep(0.3)
 
-    # Not in after_server_start: a second signal ends what still starts at
-    # once, and so a pool that is forked then.
-    stop(process, ("Worker ready", 1), sig=sig, group=True, meanwhile=twice)
+    stop(process, ("serving now", 1), sig=sig, group=True, meanwhile=twice)
     assert answers.all() == [(200, "whole")] * 4
+
+
+@pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
+def test_a_daemon_process_of_the_start_ends_when_all_get_the_signal(tmp_path, sig):
+    # Without the extension by the second signal, the server's as it exits.
+    process = run(single_process, tmp_path, """
+        @app.before_server_start
+        async def begin(app):
+            multiprocessing.get_context("fork").Process(target=own, daemon=True).start()
+        """)
+    stop(process, ("serving now", 1), ("own runs", 1), sig=sig, group=True)
+
+
+def test_ctrl_c_again_ends_a_fork_of_a_server_that_is_a_daemon(tmp_path):
+    # os.fork() keeps the mark of a daemon process, but nobody ends the fork.
+    process = run(single_process, tmp_path, """
+        @app.before_server_start
+        async def begin(app):
+            if not os.fork():
+                try:
+                    own()
+                finally:
+                    os._exit(0)
+
+        if __name__ == "__main__":
+            server = multiprocessing.get_context("fork").Process(
+                target=app.run, kwargs={"port": 0, "single_process": True}, daemon=True)
+            server.start()
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            server.join()
+            sys.exit()
+        """)
+    stop(process, ("serving now", 1), ("own runs", 1), sig=signal.SIGINT, group=True,
+         meanwhile=lambda _: (os.killpg(process.pid, signal.SIGINT), time.sleep(0.5)))
 
 
 def test_ctrl_c_again_ends_what_goes_on(tmp_path):
