@@ -201,7 +201,10 @@ struct ApplicationRequest {
         if (http_version.empty() || (client.first.empty() && !unix_socket) || server.first.empty())
             throw py::value_error("native request metadata is required");
         // Lazy Header creation must not postpone the adapter's ASCII-name
-        // rejection until a handler happens to read the headers.
+        // rejection until a handler happens to read the headers. Only a request
+        // that Python made (it has no id) can have such a name: the host's
+        // parser takes tokens alone.
+        if (id) return;
         for (const auto& [name, value] : headers) {
             for (unsigned char c : name) {
                 if (c < 128) continue;

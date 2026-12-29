@@ -267,6 +267,7 @@ def test_malformed_and_limited_requests_close_with_errors():
         (b"GET /small\r\n\r\n", 400, b"Bad Request"),
         (b"GET /small HTTP/2.0\r\n\r\n", 400, b"Bad Request"),
         (b"GET /small HTTP/1.1\r\nBad Header: x\r\n\r\n", 400, b"Bad Request"),
+        (b"GET /small HTTP/1.1\r\nCaf\xc3\xa9: x\r\n\r\n", 400, b"Bad Request"),
         (b"GET /small HTTP/1.1\r\n folded: x\r\n\r\n", 400, b"Bad Request"),
         (b"POST /echo HTTP/1.1\r\nContent-Length: 1\r\nContent-Length: 1\r\n\r\na", 400, b"Bad Request"),
         (b"POST /echo HTTP/1.1\r\nContent-Length: +1\r\n\r\na", 400, b"Bad content-length"),
