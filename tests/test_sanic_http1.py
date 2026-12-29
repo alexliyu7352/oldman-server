@@ -291,6 +291,47 @@ def test_malformed_and_limited_requests_close_with_errors():
         assert status == expected and message in body, (status, body)
 
 
+def test_every_byte_at_every_place_of_a_field_value():
+    # The parser looks at eight bytes at a time: a value of 17 has a byte in the
+    # first eight, the next and the last, one of 7 in none.
+    values = [bytes([byte if at == place else 97 for at in range(size)])
+              for size in (7, 17) for place in range(size) for byte in range(256)]
+    refused = {*range(32), 127} - {9}
+    good = [value for value in values if not refused.intersection(value)]
+    bad = [value for value in values if refused.intersection(value)]
+    assert (len(good), len(bad)) == (24 * 224, 24 * 32)
+
+    def factory(name):
+        app = make_app(name)
+
+        @app.get("/value")
+        async def value(request):
+            return raw(request.headers["x-a"].encode(errors="surrogateescape"))
+        return app
+
+    async def taken(reader, writer):
+        got = []
+        for start in range(0, len(good), 256):
+            some = good[start:start + 256]
+            writer.write(b"".join(b"GET /value HTTP/1.1\r\nHost: x\r\nX-A:%b\r\n\r\n" % value for value in some))
+            got += [(await read_response(reader))[0::2] for _ in some]
+        return got
+
+    def refusal(request):
+        async def check(reader, writer):
+            writer.write(request)
+            status, _, body = await read_response(reader)
+            return status, b"Bad Request" in body, await reader.read()
+        return check
+
+    target = [b"/" + b"a" * place + byte + b"a" * (16 - place) for place in range(17) for byte in (b"\0", b"\x1f", b"\x7f")]
+    replies, *refusals = run("http1_every_byte", taken,
+                             *(refusal(b"GET /value HTTP/1.1\r\nX-A:%b\r\n\r\n" % value) for value in bad),
+                             *(refusal(b"GET %b HTTP/1.1\r\n\r\n" % path) for path in target), app_factory=factory)
+    assert replies == [(200, value.strip(b" \t")) for value in good]
+    assert refusals == [(400, True, b"")] * (len(bad) + len(target))
+
+
 def test_a_malformed_head_request_is_refused_without_a_body():
     # As far as its method was read; the length is that of the error page.
     async def head(reader, writer):

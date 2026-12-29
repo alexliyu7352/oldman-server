@@ -4,6 +4,8 @@
 #include <array>
 #include <cstdio>
 #include <charconv>
+#include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace probe::http1 {
@@ -19,6 +21,33 @@ bool is_token(std::string_view value) {
     for (unsigned char c : value)
         if (!is_tchar(c)) return false;
     return true;
+}
+
+// Whether a byte of `text` is below `lowest` (128 at most) or is DEL. Eight at
+// a time, the last eight perhaps twice: this looks at every byte of a head.
+bool has_controls(std::string_view text, unsigned char lowest) {
+    if (text.size() < 8)
+        return std::ranges::any_of(text, [&](unsigned char c) { return c < lowest || c == 0x7f; });
+    // Subtracting sets the high bit of a byte below what is subtracted. (It may
+    // also set that of a byte after such a one.)
+    constexpr std::uint64_t ones = 0x0101010101010101u, high = 0x80 * ones;
+    std::uint64_t found = 0;
+    const auto look = [&](std::size_t at) {
+        std::uint64_t eight;
+        std::memcpy(&eight, text.data() + at, 8);
+        const auto del = eight ^ 0x7f * ones;
+        found |= ((eight - lowest * ones) & ~eight) | ((del - ones) & ~del);
+    };
+    for (std::size_t at = 0; at + 8 < text.size(); at += 8) look(at);
+    look(text.size() - 8);
+    return found & high;
+}
+
+// Whether a field value or a chunk extension may have these bytes: no control
+// characters but tabs.
+bool is_text(std::string_view text) {
+    return !has_controls(text, 0x20) ||
+           std::ranges::none_of(text, [](unsigned char c) { return (c < 0x20 && c != '\t') || c == 0x7f; });
 }
 
 std::string_view trim(std::string_view value) {
@@ -113,12 +142,7 @@ Parse parse_head(std::string_view data, size_t limit, size_t max_headers, Head& 
     head.method = line.substr(0, sp1);
     head.target = line.substr(sp1 + 1, sp2 - sp1 - 1);
     head.version = line.substr(sp2 + 1);
-    if (!is_token(head.method) || head.target.empty()) return bad();
-    bool ascii_target = true;
-    for (unsigned char c : head.target) {
-        if (c <= 0x20 || c == 0x7f) return bad();
-        if (c >= 0x80) ascii_target = false;
-    }
+    if (!is_token(head.method) || head.target.empty() || has_controls(head.target, 0x21)) return bad();
     bool http10 = false;
     if (head.version == "HTTP/1.1") {
         http10 = false;
@@ -141,8 +165,7 @@ Parse parse_head(std::string_view data, size_t limit, size_t max_headers, Head& 
         const auto name = field.substr(0, colon);
         if (!is_token(name)) return bad();  // also rejects space before ':'
         const auto value = trim(field.substr(colon + 1));
-        for (unsigned char c : value)
-            if ((c < 0x20 && c != '\t') || c == 0x7f) return bad();
+        if (!is_text(value)) return bad();
         if (head.headers.size() == max_headers) return too_large();
         head.headers.emplace_back(name, value);
 
@@ -184,7 +207,9 @@ Parse parse_head(std::string_view data, size_t limit, size_t max_headers, Head& 
     }
     head.keep_alive = !close && (!http10 || keep_alive);
     // In Http.http1_request_header's order: the URL, then (with a body) Expect and the length.
-    if (!ascii_target)
+    unsigned char target_bits = 0;
+    for (unsigned char c : head.target) target_bits |= c;
+    if (target_bits >= 0x80)
         return fail(Parse::bad_request, 400, "URL may only contain US-ASCII characters.");
     if (head.has_content_length || head.has_transfer_encoding) {
         if (!expect.empty() && !head.expect_continue)
@@ -224,8 +249,7 @@ Chunked ChunkedDecoder::feed(std::string_view data, size_t& pos, std::string& bo
             // control characters in an extension (a bare LF in one could end the
             // line for a proxy that forwards the body).
             if (line.size() > 64) return Chunked::bad_request;
-            for (unsigned char c : line)
-                if ((c < 0x20 && c != '\t') || c == 0x7f) return Chunked::bad_request;
+            if (!is_text(line)) return Chunked::bad_request;
             const auto digits = line.substr(0, line.find(';'));
             size_t size = 0;
             const auto [ptr, ec] = std::from_chars(digits.data(), digits.data() + digits.size(), size, 16);
