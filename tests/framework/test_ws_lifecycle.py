@@ -630,6 +630,44 @@ async def test_a_handler_that_starts_after_the_client_has_left():
     assert app.ctx.took > GRACE * 0.9
 
 
+class HandlesRequestsItself(OldmanServer):
+    """Not on the fast path of the native host."""
+
+    async def handle_request(self, request):
+        await super().handle_request(request)
+
+
+@pytest.mark.parametrize("app_class", [OldmanServer, HandlesRequestsItself])
+@pytest.mark.parametrize("cancels", [False, True], ids=["raises", "cancels_the_request"])
+async def test_a_cancellation_before_the_handler_closes_the_connection(app_class, cancels, caplog):
+    # As one does that the signal handler gets from a task it waits for.
+    app = app_class("WsCancelledBefore")
+    started = []
+
+    @app.websocket("/ws")
+    async def handler(request, ws):
+        started.append(ws)
+
+    @app.signal("websocket.handler.before")
+    async def before(request, websocket):
+        if cancels:
+            asyncio.current_task().cancel()
+            await asyncio.sleep(0)
+        raise asyncio.CancelledError
+
+    async with app.async_test_client as client:
+        async with connect(f"ws://127.0.0.1:{client.port}/ws") as ws:
+            with pytest.raises(ConnectionClosed) as closed:
+                await asyncio.wait_for(ws.recv(), 3)
+        assert await until(lambda: not websocket_tasks()), websocket_tasks()
+    if native_server(app.config):
+        assert closed.value.rcvd.code == 1001
+    assert not started
+    if not cancels:
+        errors = [r.exc_info[1] for r in caplog.records if r.name == "oldman_server.error" and r.exc_info]
+        assert [type(error) for error in errors] == [asyncio.CancelledError]
+
+
 @pytest.mark.parametrize("beside", [False, True], ids=["handler", "another_task"])
 async def test_a_message_that_is_not_utf8_ends_recv_with_connection_closed_error(beside):
     # The server closes the connection for it (1007), and the reader, which

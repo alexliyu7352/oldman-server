@@ -565,12 +565,14 @@ class _BufferedExchange:
         self.response_bytes_left = left
 
     def abort(self):
-        """End an open stream without completing it; the host closes the
-        connection (BaseHTTPResponse.abort(), and the chain exiting with the
-        stream open)."""
+        """End an open stream without completing it, or a WebSocket; the host
+        closes the connection (BaseHTTPResponse.abort(), and the chain exiting
+        with either open)."""
         if self.streaming == "open":
             self.streaming = "ended"
             _engine.stream_abort(self.native.request_id, self.native.shard)
+        elif self.streaming == "tunnel":
+            self._end_tunnel()
         elif self.streaming is None and self.result is None:
             raise ServerError(_http1.ABORT_NOT_STARTED)
 
@@ -758,13 +760,14 @@ class _BufferedExchange:
         through WebsocketImplProtocol (end_connection: the closing handshake,
         then its auto-closer closes the tunnel), so the WebSocket's own tasks
         end with it rather than waiting for a close that never comes."""
+        self.streaming = "ended"
         tunnel = _engine.tunnel(self.native.request_id) if _engine is not None else None
         if tunnel is not None and tunnel.websocket is not None:
             tunnel.websocket.end_connection(1001)
         elif tunnel is not None:
             tunnel.end()
         else:  # the tunnel was never registered or is gone: end the stream
-            self.streaming, self.stage = "ended", Stage.IDLE
+            self.stage = Stage.IDLE
             if _engine is not None:
                 _engine.stream_end(self.native.request_id, self.native.shard)
 
@@ -944,6 +947,7 @@ class NativeApplication:
         timeout, or a CancelledError the handler raised itself, is answered by
         the error handler; a cancellation from the host (the peer left, the
         server stops) ends the request."""
+        started = exchange.result is not None or exchange.streaming is not None
         if _engine is not None and _engine.timed_out(exchange.native.request_id):
             exception = ServiceUnavailable("Response Timeout")
         elif _engine is not None and _engine.lost(exchange.native.request_id):
@@ -952,7 +956,10 @@ class NativeApplication:
             raise error
         else:
             exception = error
-        if exchange.result is not None or exchange.streaming is not None:
+            # Of websocket.handler.before: reported as any other error there,
+            # then finish() closes the WebSocket.
+            started = started and exchange.streaming != "tunnel"
+        if started:
             raise error  # a response is already out: the framework can only end it
         app = self.app
         try:
