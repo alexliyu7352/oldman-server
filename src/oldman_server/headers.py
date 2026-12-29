@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 
 from collections.abc import Iterable
+from datetime import datetime, timezone
 from functools import lru_cache
 from ipaddress import ip_address, ip_network
 from typing import Any, cast
@@ -560,6 +561,14 @@ def fwd_normalize_address(addr: str) -> str:
     if _ipv6_re.fullmatch(addr):
         addr = f"[{addr}]"  # bracket IPv6
     return addr.lower()
+
+
+def http_timestamp(date: datetime) -> float:
+    """The timestamp of a date from a header, which is in UTC also when it
+    does not say so: parsedate_to_datetime() then gives it no zone."""
+    if date.utcoffset() is None:
+        date = date.replace(tzinfo=timezone.utc)
+    return date.timestamp()
 
 
 def parse_host(host: str) -> tuple[str | None, int | None]:

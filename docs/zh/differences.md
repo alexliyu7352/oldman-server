@@ -97,7 +97,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - `request.accept.match()` 不会返回请求方用 `q=0` 拒绝的类型：`Accept: */*, application/json;q=0` 时不会是 JSON，错误页也一样。原版只看 `*/*`。
 - `JSONResponse.set_body(body, **options)` 把选项传给编码函数，与建立响应时的选项合并，同名的以这次的为准；原版不同时给 `dumps` 就忽略它们。编码函数不认识的选项（例如默认的编码函数不认识 `indent`）会报错，与建立响应时相同。内容无法编码时，响应保持原样。
 - `file_stream()` 发送文本文件时，`Content-Type` 带 `; charset=utf-8`，与 `file()` 相同；原版在这里不写字符集，由浏览器猜测。
-- `validate_file()` 把没有 `GMT` 的 `If-Modified-Since` 当作 UTC，HTTP 里的时间都是 UTC。原版当作服务器的当地时间：时区与 UTC 差几小时，就有几小时里对改过的文件回 304，或把没改过的文件再发一次。（不带时区的 `last_modified` 是当地时间，与 `file()` 和原版相同。）
+- `validate_file()` 把没有 `GMT` 的 `If-Modified-Since` 当作 UTC，HTTP 里的时间都是 UTC；静态文件的 `If-Range` 相同。原版当作服务器的当地时间：时区与 UTC 差几小时，就有几小时里对改过的文件回 304，或把没改过的文件再发一次。（不带时区的 `last_modified` 是当地时间，与 `file()` 和原版相同。）
 - cookie 的 `expires` 带时区时换算成 UTC；原版写的是当地时间，却标成 GMT。不带时区的当作 UTC，与原版相同。
 - `response.delete_cookie()` 多了 `secure` 和 `samesite` 两个参数，`response.cookies.delete_cookie()` 多了 `samesite`。经 HTTP 发出的带 `Secure` 的删除，以及跨站请求（页面跳转除外）的响应里不带 `SameSite=None` 的删除，浏览器都不理会，所以删除时要用设置 cookie 时的值。带 `Partitioned` 的 cookie 要用 `add_cookie()` 加 `max_age=0` 和 `partitioned=True` 删除。默认值与原版相同：带 `Secure`，不带 `SameSite`。
 - 同一进程里再次运行应用（再次 `app.run()`，或测试客户端的每次调用）时，debug 模式与自动重载按这一次的参数设定，不沿用上一次运行的；同一次运行里再加监听地址的 `prepare()` 仍只能把它们打开。原版在第一次以 debug 运行之后，之后的运行一直是 debug。

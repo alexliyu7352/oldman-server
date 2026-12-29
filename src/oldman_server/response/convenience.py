@@ -18,6 +18,7 @@ from oldman_server.compat import (
     stat_async,
 )
 from oldman_server.constants import DEFAULT_HTTP_CONTENT_TYPE
+from oldman_server.headers import http_timestamp
 from oldman_server.helpers import (
     Default,
     OPT_NON_STR_KEYS,
@@ -213,11 +214,9 @@ async def validate_file(
             "Cannot compare tz-aware and tz-naive datetimes. To avoid "
             "this conflict oldman-server is converting if_modified_since to UTC."
         )
-    # The header is in UTC, also when it does not say so. A last_modified
-    # without a zone is local time, as in file(): timestamp() takes it so.
-    if if_modified_since.utcoffset() is None:
-        if_modified_since = if_modified_since.replace(tzinfo=timezone.utc)
-    if last_modified.timestamp() <= if_modified_since.timestamp():
+    # A last_modified without a zone is local time, as in file(): timestamp()
+    # takes it so.
+    if last_modified.timestamp() <= http_timestamp(if_modified_since):
         return HTTPResponse(status=304)
 
     return None

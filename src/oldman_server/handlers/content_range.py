@@ -7,6 +7,7 @@ from email.utils import parsedate_to_datetime
 from typing import TYPE_CHECKING
 
 from oldman_server.exceptions import HeaderNotFound, RangeNotSatisfiable
+from oldman_server.headers import http_timestamp
 from oldman_server.models.protocol_types import Range
 
 
@@ -90,7 +91,7 @@ class ContentRangeHandler(Range):
         if validator is None:
             return True
         try:
-            return int(parsedate_to_datetime(validator).timestamp()) == int(stats.st_mtime)
+            return int(http_timestamp(parsedate_to_datetime(validator))) == int(stats.st_mtime)
         except (TypeError, ValueError, IndexError, OverflowError):
             return False  # an entity tag, or not a date
 

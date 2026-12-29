@@ -1,6 +1,7 @@
 import logging
 import os
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 from time import gmtime, strftime
@@ -852,6 +853,27 @@ def test_static_if_range(app, tmp_path):
         )
         assert response.status == status, if_range
         assert response.body == (b"23" if status == 206 else b"0123456789")
+
+
+@pytest.mark.parametrize("zone", ("Asia/Taipei", "America/Los_Angeles"))
+@pytest.mark.skipif(not hasattr(time, "tzset"), reason="needs tzset()")
+def test_static_if_range_without_a_zone(app, tmp_path, monkeypatch, zone):
+    # The date is in UTC, also when it does not say so.
+    path = tmp_path / "data.bin"
+    path.write_bytes(b"0123456789")
+    app.static("/files", tmp_path, use_content_range=True)
+    date = strftime("%a, %d %b %Y %H:%M:%S", gmtime(path.stat().st_mtime))
+    monkeypatch.setenv("TZ", zone)
+    time.tzset()
+    try:
+        for if_range in (date, f"{date} -0000", f"{date} GMT"):
+            _, response = app.test_client.get(
+                "/files/data.bin", headers={"Range": "bytes=2-3", "If-Range": if_range}
+            )
+            assert (response.status, response.body) == (206, b"23"), if_range
+    finally:
+        monkeypatch.undo()
+        time.tzset()
 
 
 def test_static_range_on_an_empty_file(app, tmp_path):
