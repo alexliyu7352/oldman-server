@@ -265,12 +265,15 @@ class WorkerProcess:
         if restart_order is RestartOrder.SHUTDOWN_FIRST:
             self._terminate_now()
             # Kept until it ends: the shutdown waits for it and kills it if
-            # it does not stop (stopped(), kill()).
+            # it does not stop (stopped(), kill()). One that has ended is
+            # dropped. So is one of which that is not true (its fork server was
+            # killed, and multiprocessing asks that): its pipe closes with the
+            # object, by which it learns that nobody watches it, and stops.
+            if self._current_process.pid is not None:
+                self._stopped_previous.append(self._current_process)
             self._stopped_previous = [
                 process for process in self._stopped_previous if process.is_alive()
             ]
-            if self._current_process.pid is not None:
-                self._stopped_previous.append(self._current_process)
         else:
             previous = self._current_process
             self._previous.add(previous)

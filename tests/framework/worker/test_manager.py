@@ -546,6 +546,19 @@ def test_a_smaller_scale_takes_an_ended_worker_first():
         kill.assert_called_once()
 
 
+def test_a_restart_does_not_keep_an_ended_process():
+    # Kept, it held a pipe open: a worker that Python takes for ended, because
+    # its fork server was killed, served on beside the new one.
+    ended, new = Mock(pid=1), Mock(pid=2)
+    ended.is_alive.return_value = False
+    context = Mock()
+    context.Process.side_effect = [ended, new]
+    manager = WorkerManager(1, fake_serve, {}, context, (Mock(), Mock()), {})
+    (process,) = manager.processes
+    process.restart()
+    assert process._current_process is new and process._stopped_previous == []
+
+
 def test_manage_basic(manager: WorkerManager):
     assert len(manager.transient) == 1
     assert len(manager.durable) == 0
