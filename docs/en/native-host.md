@@ -107,6 +107,89 @@ For an ordinary application, the native host builds the request object in one st
 
 A subclass of `Request` keeps the fast path as long as it, and every other class it is made of, only adds names that `Request` does not have (attributes, methods, properties, `__slots__`), or overrides `make_context()` or `generate_id()`. Overriding anything else that `Request` has, special methods such as `__init__` or `__getattr__`, and a metaclass (`abc.ABC` has one) lead to the full path; the INFO record names the first of them. Classes are examined at startup: changing them later is not supported.
 
+## Authentication without Python
+
+`oldman_server.credentials` is for a framework or an application with an authentication decorator of its own. The decorator returns `credential_guard(handler, check, admits=..., refuse=...)` in place of its `check`, and `app.known_credentials` says which credentials are known. The native host then compares the header of a request in C++ and calls the view at once; only what it cannot tell goes to `check`. The answers are the same as with `check` alone, which the asyncio server always calls.
+
+Credentials become known in two ways:
+
+- API keys and other fixed values are listed when the `KnownCredentials` is made: `KnownCredentials({"x-api-key": {key: {"user": "monitor"}}}, ...)`.
+- A value that only the check can judge, such as a signed token (JWT), is remembered by the check once it has been found good: `remember(header, value, values, until, began=...)`. The same token is not verified again until then.
+
+An example with tokens only; `verify()` stands for the check of your own:
+
+```python
+import time
+from functools import wraps
+
+from oldman_server import OldmanServer
+from oldman_server.credentials import KnownCredentials, credential_guard
+from oldman_server.response import json
+
+app = OldmanServer("shop")
+app.known_credentials = KnownCredentials(
+    {"authorization": {}},  # tokens come in this header; none is known yet
+    decided=("user",),      # what the check sets on request.ctx
+    complete=True,          # without the header there are no credentials
+)
+
+
+async def verify(authorization):
+    """The user of a token and when it expires (time.time()), or None."""
+    if authorization == "Bearer signed-for-alice":
+        return "alice", time.time() + 900
+    return None
+
+
+async def refuse(request):
+    return json({"error": "sign in first"}, 401)
+
+
+def login_required(handler):
+    @wraps(handler)
+    async def check(request, *args, **kwargs):
+        began = time.monotonic()
+        authorization = request.headers.get("authorization")
+        found = await verify(authorization) if authorization else None
+        if found is None:
+            return await refuse(request)
+        user, expires = found
+        request.app.known_credentials.remember(
+            "authorization",
+            authorization,
+            {"user": user},
+            until=began + min(expires - time.time(), 60),
+            began=began,
+        )
+        request.ctx.user = user
+        return await handler(request, *args, **kwargs)
+
+    return credential_guard(handler, check, admits=lambda values: True, refuse=refuse)
+
+
+@app.get("/orders")
+@login_required
+async def orders(request):
+    return json({"user": request.ctx.user})
+
+
+async def revoke(token):
+    ...  # first write it where verify() looks
+    app.known_credentials.forget()
+```
+
+What is remembered:
+
+- Remember a value only if the check goes by that value alone: from then on it is good for any request that has it. Do not where the check also looks at the client's address, the host, the path or another header (a tenant). What differs only by view is for `admits`.
+- The value is the complete header (`Bearer` included), compared byte by byte: written in another way, the same token is another value. The rules for listed values apply to remembered ones too: `admits` decides for each view, and a request that has the header twice, or two of the headers, goes to `check`.
+- `values` is set on `request.ctx`, the same objects for every request: do not change them in a view. Their names must be in `decided` (or be set by a listed value), else `remember()` raises `ValueError`.
+- `until` is a time of `time.monotonic()`, not of `time.time()`, and is looked at for every request. It should not be later than the token expires, nor than the check is to look again whether it was revoked (a minute in the example).
+- Each worker remembers for itself, 1,024 values for each header. When there are more, the one remembered longest ago is dropped; a dropped value costs one more call of the check.
+
+`forget()` forgets all of them, for a token that was revoked or a user whose rights changed: from the next request on, every token is verified again. It counts for this worker only; in the others a token stays known until its `until`. A check that is under way may have looked before the token was revoked. That is what `began` is for, the time at which the check began (of `time.monotonic()` too; a later time than now raises `ValueError`), taken before it looks at anything: `remember()` keeps nothing if `forget()` was called since. Another `KnownCredentials` assigned to `app.known_credentials` remembers nothing either, nor does it take what a check found that `began` before it was made. To revoke something, call `forget()`: assigning a `KnownCredentials` that was made earlier, or used before, does not do the same.
+
+Call `remember()` and `forget()` in the thread of the event loop (from another one with `loop.call_soon_threadsafe()`).
+
 ## Protocol errors
 
 Protocol errors (such as a malformed request line, oversized headers, bad chunked encoding, an oversized body) report the same status codes and messages as the asyncio server and go to the application's error handler.

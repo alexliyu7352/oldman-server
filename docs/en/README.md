@@ -8,7 +8,7 @@ How to write an application (routing, requests and responses, middleware, WebSoc
 |---|---|
 | [Installation](installation.md) | Native wheels and the compatibility build, choosing the server, building from source |
 | [Configuration](configuration.md) | How the framework's settings behave on the native host, native host settings, the memory allocator |
-| [Native host](native-host.md) | File responses, listening sockets, multiple workers, the fast path, fixed responses and the native micro-cache |
+| [Native host](native-host.md) | File responses, listening sockets, multiple workers, the fast path, authentication without Python, fixed responses and the native micro-cache |
 | [Background tasks](background-tasks.md) | Tasks that run once or with the server, their restarts, and what happens to them at a stop |
 | [Deployment](deployment.md) | Behind nginx |
 | [Differences from Sanic](differences.md) | Interface differences, removed features, behavior fixes, differences under the native host |

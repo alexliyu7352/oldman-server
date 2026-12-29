@@ -107,6 +107,89 @@ TLS 由前端代理（如 nginx）终止，本包不提供 TLS 与 HTTP/3（见[
 
 `Request` 的子类保留快速路径，条件是它自己与组成它的其他类都只增加 `Request` 没有的名称（属性、方法、property、`__slots__`），或者覆写 `make_context()`、`generate_id()`。覆写 `Request` 已有的其他名称、定义 `__init__`、`__getattr__` 这类特殊方法、使用元类（`abc.ABC` 就有）时走一般路径，INFO 记录会写出第一个这样的名称。这些类在启动时检查，之后再修改它们不受支持。
 
+## 不经 Python 的认证
+
+`oldman_server.credentials` 供自带认证装饰器的框架或应用使用。装饰器不返回自己的 `check`，而是返回 `credential_guard(handler, check, admits=..., refuse=...)`，已知的凭据由 `app.known_credentials` 说明。原生主机在 C++ 里比对请求的标头，直接调用视图；它判断不了的才交给 `check`。回答与只用 `check` 时相同，asyncio 服务器则总是调用 `check`。
+
+凭据成为已知有两种方式：
+
+- API key 等固定的值，在建立 `KnownCredentials` 时列出：`KnownCredentials({"x-api-key": {key: {"user": "monitor"}}}, ...)`。
+- 只有检查才能判断的值，例如签名的令牌（JWT），由检查在验证通过后记住：`remember(header, value, values, until, began=...)`。在 `until` 之前，同一个令牌不再验证。
+
+只用令牌的例子，`verify()` 代表您自己的检查：
+
+```python
+import time
+from functools import wraps
+
+from oldman_server import OldmanServer
+from oldman_server.credentials import KnownCredentials, credential_guard
+from oldman_server.response import json
+
+app = OldmanServer("shop")
+app.known_credentials = KnownCredentials(
+    {"authorization": {}},  # 令牌在这个标头里，一开始都不知道
+    decided=("user",),      # 检查写到 request.ctx 上的名字
+    complete=True,          # 没有这个标头就是没有凭据
+)
+
+
+async def verify(authorization):
+    """令牌的用户与到期时间（time.time()），无效时为 None。"""
+    if authorization == "Bearer signed-for-alice":
+        return "alice", time.time() + 900
+    return None
+
+
+async def refuse(request):
+    return json({"error": "sign in first"}, 401)
+
+
+def login_required(handler):
+    @wraps(handler)
+    async def check(request, *args, **kwargs):
+        began = time.monotonic()
+        authorization = request.headers.get("authorization")
+        found = await verify(authorization) if authorization else None
+        if found is None:
+            return await refuse(request)
+        user, expires = found
+        request.app.known_credentials.remember(
+            "authorization",
+            authorization,
+            {"user": user},
+            until=began + min(expires - time.time(), 60),
+            began=began,
+        )
+        request.ctx.user = user
+        return await handler(request, *args, **kwargs)
+
+    return credential_guard(handler, check, admits=lambda values: True, refuse=refuse)
+
+
+@app.get("/orders")
+@login_required
+async def orders(request):
+    return json({"user": request.ctx.user})
+
+
+async def revoke(token):
+    ...  # 先写到 verify() 会查的地方
+    app.known_credentials.forget()
+```
+
+关于记住的值：
+
+- 只有检查的结论完全取决于这个值时才记住它：记住之后，带着它的任何请求都算通过。检查还要看客户端地址、主机名、路径或其他标头（例如租户）时不要记住。只因视图而异的，用 `admits` 判断。
+- 值是完整的标头（包括 `Bearer`），逐字节比对：同一个令牌换一种写法就是另一个值。已列出的值的规则同样适用：每个视图由 `admits` 决定；标头重复出现，或者同时带了两种凭据标头的请求，交给 `check`。
+- `values` 设置到 `request.ctx` 上，每个请求得到的是同一批对象，不要在视图里修改它们。其中的名字必须在 `decided` 里（或由某个已列出的值设置），否则 `remember()` 抛出 `ValueError`。
+- `until` 是 `time.monotonic()` 的时刻，不是 `time.time()` 的，每个请求都会检查。它不应晚于令牌的到期时间，也不应晚于检查需要重新查看令牌是否已撤销的时间（例子里是一分钟）。
+- 每个 worker 各记各的，每个标头 1,024 个。超出时丢掉最早记住的一个；被丢掉的值只是多调用一次检查。
+
+`forget()` 忘掉全部，用于撤销令牌或用户权限变化之后：从下一个请求起，每个令牌都重新验证。它只对当前 worker 有效，其他 worker 里的令牌到各自的 `until` 为止仍然有效。正在进行的检查可能是在撤销之前查看的，所以要用 `began` 传入检查开始的时刻（同样是 `time.monotonic()` 的，在查看任何内容之前取；晚于当前时刻时抛出 `ValueError`）：如果此后调用过 `forget()`，`remember()` 就什么也不记。给 `app.known_credentials` 指定另一个 `KnownCredentials` 时，新的没有记住任何值，也不接受 `began` 早于它建立时刻的检查结果。撤销要调用 `forget()`：换上早先建好的或以前用过的 `KnownCredentials` 起不到同样的作用。
+
+`remember()` 与 `forget()` 要在事件循环的线程里调用（在其他线程里用 `loop.call_soon_threadsafe()`）。
+
 ## 协议错误
 
 协议错误（如非法请求行、请求头过大、坏的 chunked 编码、请求体超限）与 asyncio 服务器报出相同的状态码和消息，并交给应用的错误处理器。
