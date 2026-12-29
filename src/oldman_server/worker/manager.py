@@ -220,7 +220,13 @@ class WorkerManager:
                     "Server shutdown failed because a server was not found."
                 )
                 return
-            worker = choice(servers)  # nosec B311
+            # First one that has ended and waits for its replacement.
+            ended = [
+                worker
+                for worker in servers
+                if not any(process.is_alive() for process in worker.processes)
+            ]
+            worker = choice(ended or servers)  # nosec B311
         else:
             worker = self.transient[name]
 
@@ -446,9 +452,11 @@ class WorkerManager:
         shutdown: only a worker that leads a group of its own has the group
         killed. The main process then stops as usual and exits with 1.
         """
+        # (The pid of one that has ended may be another process's by now.)
         processes = [
-            *self.processes,
-            *(process for process in self._leaving if process.is_alive()),
+            process
+            for process in chain(self.processes, self._leaving)
+            if process.is_alive()
         ]
         if OS_IS_WINDOWS:
             # No process groups there; os.kill terminates the process.

@@ -118,6 +118,25 @@ def test_kill_spares_the_main_process_group(os_mock: Mock):
     os_mock.killpg.assert_not_called()
 
 
+@posix_kill
+@patch("oldman_server.worker.process.os")
+@patch("oldman_server.worker.manager.os")
+def test_an_ended_worker_gets_no_signal(manager_os: Mock, process_os: Mock):
+    # It waits for its replacement, and its pid may be another process's by now.
+    living, ended = Mock(pid=1), Mock(pid=2)
+    ended.is_alive.return_value = False
+    context = Mock()
+    context.Process.side_effect = [living, ended]
+    manager = WorkerManager(2, fake_serve, {}, context, (Mock(), Mock()), {})
+    manager_os.getpgid.return_value = manager_os.getpgrp.return_value = 42
+    with pytest.raises(ServerKilled):
+        manager.kill()
+    manager_os.kill.assert_called_once_with(1, SIGKILL)
+    for process in manager.processes:
+        process.terminate()
+    process_os.kill.assert_called_once_with(1, SIGTERM)
+
+
 @patch("oldman_server.worker.manager.OS_IS_WINDOWS", True)
 @patch("oldman_server.worker.manager.os")
 def test_kill_on_windows(os_mock: Mock):
@@ -510,6 +529,21 @@ def test_scale(caplog):
 
     with pytest.raises(ValueError, match=r"Cannot scale to 0 workers\."):
         manager.scale(0)
+
+
+def test_a_smaller_scale_takes_an_ended_worker_first():
+    # The one that waits for its replacement: the others serve.
+    processes = [Mock(pid=pid) for pid in range(1, 9)]
+    processes[5].is_alive.return_value = False
+    context = Mock()
+    context.Process.side_effect = processes
+    manager = WorkerManager(8, fake_serve, {}, context, (Mock(), Mock()), {})
+    with patch("os.kill") as kill:
+        manager.scale(7)
+        assert [process.pid for process in manager.processes] == [1, 2, 3, 4, 5, 7, 8]
+        kill.assert_not_called()
+        manager.scale(6)
+        kill.assert_called_once()
 
 
 def test_manage_basic(manager: WorkerManager):

@@ -235,7 +235,7 @@ class WorkerProcess:
             try:
                 if self._current_process.stop_request is not None:
                     _stop(self._current_process)
-                else:
+                elif self.is_alive():  # or its pid may be another's by now
                     os.kill(self.pid, self._stop_signal)
             except (KeyError, AttributeError, ProcessLookupError):
                 ...

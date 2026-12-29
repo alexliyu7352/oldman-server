@@ -33,7 +33,7 @@ Oldman-Server-0-0 [4711] ended unexpectedly (SIGKILL): its replacement starts in
 ```
 
 - 第一次立即补。补上的进程又结束，或启动不了（如 `before_server_start` 要连接的数据库不可用、内存不够再开一个进程），下一次隔 1 秒，再下一次 2 秒、4 秒，直到 30 秒；补上的进程服务满一分钟后重新算起。其间其他 worker 照常服务，主进程也不会退出。
-- 不补的：`app.m.restart()`、`app.m.scale()`、自动重载、停止服务时结束的 worker；启动或重启时失败的 worker（如改动后的文件有语法错误）；`app.manager.manage()` 启动的进程。
+- 不补的：`app.m.restart()`、`app.m.scale()`、自动重载、停止服务时结束的 worker；启动或重启时失败的 worker（如改动后的文件有语法错误）；`app.manager.manage()` 启动的进程；`zero_downtime=True` 的重启中新 worker 没能启动时，继续服务的旧 worker。遇到最后一种情况，排除错误后再调用一次 `app.m.restart()`。
 - 要永久减少一个 worker，用 `app.m.scale()`。`app.stop(terminate=False)` 只停止调用它的那个 worker，它会被补上。
 - 单进程运行（`single_process=True`，或原生主机只有一个 worker）没有主进程来补，由 systemd 重启（`Restart=on-failure`）。
 
