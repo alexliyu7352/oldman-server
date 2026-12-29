@@ -130,7 +130,15 @@ class WorkerProcess:
             self.name,
         )
         self.set_state(ProcessState.STARTING)
-        self._current_process.start()
+        try:
+            self._current_process.start()
+        except BrokenPipeError:
+            # Ended before it had read what it is to run, by a stop signal to
+            # every process of the service, say. Raised, it would end the main
+            # process ahead of the others; the stop ends this other one.
+            self.state = ProcessState.IDLE
+            self.spawn()
+            self._current_process.start()
         self.set_state(ProcessState.STARTED)
         if not self.worker_state[self.name].get("starts"):
             self.worker_state[self.name] = {

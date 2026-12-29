@@ -1702,3 +1702,32 @@ def test_a_replacement_that_ends_is_tried_again_later(tmp_path, listener, failur
     text = output.decode()
     assert re.findall(r"its replacement starts in (\S+)s", text) == ["0", "1", "2"], text
     assert process.returncode == 0, text
+
+
+def test_a_process_that_is_ended_as_it_is_started(tmp_path):
+    # A stop signal to every process of the service, while the main process
+    # starts one: Python 3.14 raises BrokenPipeError for it, which ended the
+    # main process with exit code 1, after it had waited for the others.
+    process = start(
+        tmp_path,
+        """
+        from multiprocessing import util
+
+        spawn, spawned = util.spawnv_passfds, []
+
+        def ended_at_once(path, args, passfds):
+            pid = spawn(path, args, passfds)
+            if "--multiprocessing-fork" in map(os.fsdecode, args):
+                spawned.append(pid)
+                if len(spawned) == 2:  # the first has the shared state
+                    os.kill(pid, 15)
+                    os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                    os.kill(os.getpid(), 15)
+            return pid
+
+        util.spawnv_passfds = ended_at_once
+        """,
+    )
+    text = finish(process)
+    assert "Traceback" not in text and "main process stopped" in text, text
+    assert process.returncode == 0, text
