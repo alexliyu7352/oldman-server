@@ -11,6 +11,7 @@ from oldman_server import OldmanServer
 from oldman_server.compat import use_context
 from oldman_server.native import native_server
 from oldman_server.worker.multiplexer import WorkerMultiplexer
+from oldman_server.worker.process import has_acknowledged
 from oldman_server.worker.state import WorkerState
 
 
@@ -83,6 +84,31 @@ def test_ack(worker_state: dict[str, Any], m: WorkerMultiplexer):
     worker_state["Test"] = {"foo": "bar"}
     m.ack()
     assert worker_state["Test"] == {"foo": "bar", "state": "ACKED"}
+
+
+def test_ack_tells_the_main_process(m: WorkerMultiplexer, monkeypatch):
+    process = Mock(acknowledged=Mock(value=0))
+    monkeypatch.setattr("oldman_server.worker.process.current_process", lambda: process)
+    assert not has_acknowledged()
+    m.ack()
+    assert process.acknowledged.value == 1 and has_acknowledged()
+
+
+def test_a_replaced_worker_leaves_the_new_one_serving(
+    worker_state: dict[str, Any], m: WorkerMultiplexer
+):
+    # A zero-downtime restart: the old one stops after the new one serves.
+    m.ack()
+    m.set_serving(True)
+    worker_state["Test"]["pid"] = getpid()
+    m.set_serving(False)
+    assert worker_state["Test"]["serving"] is False
+    new = worker_state["Test"] = {"serving": True, "pid": getpid() + 1}
+    m.set_serving(False)
+    assert worker_state["Test"] == new == {"serving": True, "pid": getpid() + 1}
+    # It still serves for a while: what it sets, it reads.
+    m.state["mine"] = 1
+    assert m.state["mine"] == 1
 
 
 def test_restart_self(monitor_publisher: Mock, m: WorkerMultiplexer):

@@ -9,6 +9,7 @@ from functools import partial
 from inspect import signature
 from multiprocessing import Semaphore, current_process
 from multiprocessing.context import BaseContext
+from multiprocessing.sharedctypes import RawValue
 from signal import SIGINT, SIGTERM, raise_signal
 from threading import Thread
 from time import monotonic, sleep
@@ -47,6 +48,18 @@ def _stop(process) -> None:
 def _stop_when(requested) -> None:
     requested.acquire()
     raise_signal(SIGTERM)
+
+
+def acknowledge() -> None:
+    """Tell the main process that this process, one of its workers, has
+    started."""
+    if (acknowledged := getattr(current_process(), "acknowledged", None)) is not None:
+        acknowledged.value = 1
+
+
+def has_acknowledged() -> bool:
+    acknowledged = getattr(current_process(), "acknowledged", None)
+    return acknowledged is not None and bool(acknowledged.value)
 
 
 def _run(environment, worker_state, target, /, **kwargs):
@@ -119,6 +132,7 @@ class WorkerProcess:
         self.worker_state[self.name] = {
             **self.worker_state[self.name],
             "state": self.state.name,
+            "pid": self.pid,
         }
 
     def start(self):
@@ -146,7 +160,6 @@ class WorkerProcess:
         if not self.worker_state[self.name].get("starts"):
             self.worker_state[self.name] = {
                 **self.worker_state[self.name],
-                "pid": self.pid,
                 "start_at": get_now(),
                 "starts": 1,
             }
@@ -292,7 +305,6 @@ class WorkerProcess:
 
         self.worker_state[self.name] = {
             **self.worker_state[self.name],
-            "pid": self.pid,
             "starts": self.worker_state[self.name]["starts"] + 1,
             "restart_at": get_now(),
         }
@@ -313,11 +325,19 @@ class WorkerProcess:
             kwargs=self.kwargs,
             daemon=True,
         )
+        # Its own, not a part of the shared state: the process that it replaces
+        # has the same name there, and each writes that state back as a whole.
+        self._current_process.acknowledged = RawValue("b", 0)
         # For _stop(). Not an Event: its set() waits for the process to wake,
         # for ever if that has died.
         self._current_process.stop_request = (
             Semaphore(0) if OS_IS_WINDOWS and self._stop_signal == SIGTERM else None
         )
+
+    @property
+    def acknowledged(self) -> bool:
+        """Whether the current process has started (acknowledge())."""
+        return bool(self._current_process.acknowledged.value)
 
     @property
     def pid(self):

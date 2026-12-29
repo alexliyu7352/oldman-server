@@ -18,9 +18,12 @@ from oldman_server.models.server_types import Signal
 from oldman_server.server.protocols.http_protocol import HttpProtocol
 from oldman_server.server.runners import _serve_http_1
 from oldman_server.worker.loader import AppLoader
-from oldman_server.worker.constants import ProcessState
 from oldman_server.worker.multiplexer import WorkerMultiplexer
-from oldman_server.worker.process import Worker, WorkerProcess
+from oldman_server.worker.process import (
+    Worker,
+    WorkerProcess,
+    has_acknowledged,
+)
 
 
 def worker_serve(
@@ -153,9 +156,7 @@ def worker_serve(
                 # the shutdown): logged, it ends no other worker.
                 return
             multiplexer = WorkerMultiplexer(monitor_publisher, {})
-            name = os.environ.get("OLDMAN_SERVER_WORKER_NAME", "")
-            state = (worker_state or {}).get(name, {}).get("state")
-            if state == ProcessState.ACKED.name:
+            if has_acknowledged():
                 multiplexer.startup_failed()
             else:
                 multiplexer.terminate(True)

@@ -119,7 +119,8 @@ def session_processes(session: int) -> list[int]:
         if not entry.name.isdigit():
             continue
         try:
-            stat = (entry / "stat").read_text()
+            # The name of another's process may be cut in the middle of a character.
+            stat = (entry / "stat").read_text(errors="replace")
         except OSError:
             continue
         # pid (comm) state ppid pgrp session ...; comm may hold spaces.
@@ -1601,11 +1602,15 @@ WRITES_BACK = """
 """
 
 
+def port_of(directory: Path) -> int:
+    return int(re.search(r"port=(\d+)", (directory / "app.py").read_text())[1])
+
+
 def scale_away(directory: Path, then: str) -> tuple[subprocess.Popen, str, str]:
     """A service of which one worker has begun to stop: with its port and
     that worker's name."""
     process = start(directory, LEAVES.replace("{then}", then))
-    port = re.search(r"port=(\d+)", (directory / "app.py").read_text())[1]
+    port = port_of(directory)
     try:
         # Not while one still starts: its stop listeners would not run.
         read_until(process, b"Worker ready", count=2)
@@ -1808,6 +1813,34 @@ def test_a_replacement_that_ends_is_tried_again_later(tmp_path, listener, failur
     text = output.decode()
     assert re.findall(r"its replacement starts in (\S+)s", text) == ["0", "1", "2"], text
     assert process.returncode == 0, text
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_value_of_the_old_worker_does_not_undo_the_start_of_the_new_one(tmp_path):
+    # app.m.state is read and written back as a whole: a value that the old
+    # worker of a zero-downtime restart sets as the new one starts. Both served
+    # from then on.
+    process = start(tmp_path, READY + """
+        @app.get("/restart")
+        async def restart(request):
+            states = app.m.state._state
+            app.m.restart(zero_downtime=True)
+            while (new := states[app.m.name])["state"] != "ACKED" or new["pid"] == os.getpid():
+                read = new
+            states[app.m.name] = {**read, "mine": 1}
+            return text(str(os.getpid()))
+    """)
+    try:
+        output = read_until(process, b"ready Oldman", count=2)
+        old = int(get(port_of(tmp_path), "/restart"))
+        output += read_until(process, b"ready Oldman")
+        assert gone(old), output.decode()
+        os.kill(process.pid, signal.SIGTERM)
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert process.returncode == 0, output.decode()
 
 
 @pytest.mark.parametrize("then", ["starts", "stops"])

@@ -542,31 +542,29 @@ class WorkerManager:
     def _all_workers_ack(self):
         # A worker a stop signal reached while it started exits cleanly
         # without acknowledging: stopped, not failed, and not waited for.
-        stopped = {
-            process.name
-            for process in self.processes
-            if not process.is_alive() and process.exitcode == 0
-        }
-        acked = [
-            worker_state.get("state") == ProcessState.ACKED.name
-            or name in stopped
-            for name, worker_state in self.worker_state.items()
-            if worker_state.get("server")
-        ]
-        return all(acked) and len(acked) == self.num_server
+        workers = [process for process in self.processes if process.slot is not None]
+        return len(workers) == self.num_server and all(
+            process.acknowledged
+            or (not process.is_alive() and process.exitcode == 0)
+            for process in workers
+        )
 
     def _sync_states(self):
+        """Note which processes have started or ended. Their shared state is
+        for app.m.workers: a worker that sets a value of its own at the same
+        time writes an older state (and pid) back, which is put right here."""
         for process in self.processes:
             try:
-                state = self.worker_state[process.name].get("state")
+                shown = self.worker_state[process.name]
             except KeyError:
                 process.set_state(ProcessState.TERMINATED, True)
                 continue
             # Skip state sync if process is restarting to avoid race condition
             if process.state == ProcessState.RESTARTING:
                 continue
+            state = process.state
             if not process.is_alive():
-                acked = state == ProcessState.ACKED.name
+                acked = process.acknowledged
                 if process.slot is not None and (
                     acked or process.replace_delay is not None
                 ):
@@ -576,9 +574,15 @@ class WorkerManager:
                     if not self._stop_requested and not self.monitor_subscriber.poll():
                         self._plan_replacement(process, acked)
                     continue
-                state = "FAILED" if process.exitcode else "COMPLETED"
-            if state and process.state.name != state:
-                process.set_state(ProcessState[state], True)
+                state = (
+                    ProcessState.FAILED if process.exitcode else ProcessState.COMPLETED
+                )
+            elif process.acknowledged and state < ProcessState.ACKED:
+                state = ProcessState.ACKED
+            if process.state is not state or (
+                shown.get("state"), shown.get("pid")
+            ) != (state.name, process.pid):
+                process.set_state(state, True)
 
     def _plan_replacement(self, process: WorkerProcess, acked: bool = True) -> None:
         """Have _replace_ended() start a server worker again, which ended or

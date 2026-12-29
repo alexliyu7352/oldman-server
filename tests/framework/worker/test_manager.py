@@ -750,7 +750,7 @@ def ended_workers(monkeypatch, managed=()):
 
 
 def acknowledge(manager, process):
-    manager.worker_state[process.name] = {**manager.worker_state[process.name], "state": "ACKED"}
+    process._current_process.acknowledged.value = 1
     manager._sync_states()
 
 
@@ -789,6 +789,34 @@ def test_the_delay_of_a_replacement_grows_until_one_lasts(monkeypatch):
     end(process)
     assert replaced_after() == 0
     assert (process.name, process.slot) == ("Oldman-Server-0-0", 0)
+
+
+def test_an_acknowledgement_is_that_of_one_process(monkeypatch):
+    # The worker that is replaced has the same name. It may acknowledge late,
+    # or write an older state back over what the new one has written.
+    manager, _ = ended_workers(monkeypatch)
+    (process,) = manager.processes
+    process.restart()
+    late = process._current_process
+    process.restart()
+    late.acknowledged.value = 1
+    manager.worker_state[process.name] = {**manager.worker_state[process.name], "state": "ACKED"}
+    manager._sync_states()
+    assert process.state.name == manager.worker_state[process.name]["state"] == "STARTED"
+    assert not manager._all_workers_ack()
+    acknowledge(manager, process)
+    for older in {"state": "STARTED"}, {"pid": late.pid}:
+        manager.worker_state[process.name] = {**manager.worker_state[process.name], **older}
+        manager._sync_states()
+        entry = manager.worker_state[process.name]
+        assert process.state.name == entry["state"] == "ACKED" and process.pid == entry["pid"] == 3
+    # The same as it ends: it is one that has started, and is replaced.
+    manager.worker_state[process.name] = {**manager.worker_state[process.name], "state": "STARTED"}
+    assert manager._all_workers_ack()
+    end(process)
+    manager._sync_states()
+    manager._replace_ended()
+    assert process.pid == 4
 
 
 def test_only_a_server_worker_that_served_is_replaced(monkeypatch):

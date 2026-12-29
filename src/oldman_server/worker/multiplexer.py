@@ -5,7 +5,7 @@ from os import environ, getpid
 from typing import Any, Callable
 
 from oldman_server.log import Colors, logger
-from oldman_server.worker.process import ProcessState
+from oldman_server.worker.process import ProcessState, acknowledge
 from oldman_server.worker.state import WorkerState
 
 
@@ -36,6 +36,8 @@ class WorkerMultiplexer:
             self.name,
             self.pid,
         )
+        acknowledge()
+        # For app.m.workers.
         self._state._state[self.name] = {
             **self._state._state[self.name],
             "state": ProcessState.ACKED.name,
@@ -89,10 +91,10 @@ class WorkerMultiplexer:
         Args:
             serving (bool): Whether the worker is serving.
         """
-        self._state._state[self.name] = {
-            **self._state._state[self.name],
-            "serving": serving,
-        }
+        state = self._state._state[self.name]
+        if not serving and state.get("pid", self.pid) != self.pid:
+            return  # replaced: the state is that of the new worker
+        self._state._state[self.name] = {**state, "serving": serving}
 
     def exit(self):
         """Run cleanup at worker exit."""
