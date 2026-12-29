@@ -372,7 +372,7 @@ def test_sanic_timeouts_map_to_the_host():
     from oldman_server.native.host import native_config
     app = OldmanServer("timeout_mapping", configure_logging=False)
     app.config.KEEP_ALIVE_TIMEOUT, app.config.REQUEST_TIMEOUT = 0, 0.05
-    app.config.RESPONSE_TIMEOUT, app.config.GRACEFUL_TCP_CLOSE_TIMEOUT = 0, 0
+    app.config.RESPONSE_TIMEOUT, app.config.GRACEFUL_TCP_CLOSE_TIMEOUT = 0.05, 0
     server = native_config(app).server
     assert (server.keep_alive_timeout_ms, server.request_timeout_ms, server.decision_timeout_ms,
             server.write_timeout_ms) == (100, 100, 100, 100)
@@ -381,6 +381,10 @@ def test_sanic_timeouts_map_to_the_host():
     server = native_config(app).server
     assert (server.keep_alive_timeout_ms, server.request_timeout_ms, server.decision_timeout_ms,
             server.write_timeout_ms) == (0, 86_400_000, 86_400_000, 0)
+    # RESPONSE_TIMEOUT alone has a value for no limit besides infinity.
+    for none in (0, None):
+        app.config.RESPONSE_TIMEOUT = none
+        assert native_config(app).server.decision_timeout_ms == 86_400_000
 
 
 def test_keep_alive_disabled_closes_after_each_response():

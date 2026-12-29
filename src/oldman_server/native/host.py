@@ -36,6 +36,7 @@ from oldman_server.response import BaseHTTPResponse, HTTPResponse, JSONResponse,
 from oldman_server.response import convenience as _convenience, types as _response_types
 from oldman_server.response.types import HEADER_TRANSLATION_TABLE
 from oldman_server.router import Router, streams_body
+from oldman_server.server.protocols.http_protocol import response_timeout
 from oldman_server.signals import RESERVED_NAMESPACES
 from oldman_server.touchup.schemes.base import BaseScheme
 from oldman_server.touchup.schemes.ode import RemoveDispatch
@@ -1340,7 +1341,8 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
     `worker_unix` (or its name) as the server address over AF_UNIX.
 
     REQUEST_MAX_SIZE, REQUEST_MAX_HEADER_SIZE (with the framework's buffer limits),
-    RESPONSE_TIMEOUT (until the response starts; at most 24 h), REQUEST_TIMEOUT,
+    RESPONSE_TIMEOUT (until the response starts; at most 24 h, which
+    is also what no limit comes to), REQUEST_TIMEOUT,
     KEEP_ALIVE and KEEP_ALIVE_TIMEOUT map to the native host.
     Native-only settings: NATIVE_SHARDS / NATIVE_SHARD_CPUS, NATIVE_MAX_REQUESTS
     (in flight; no limit by default), NATIVE_MAX_RESPONSE_SIZE (default and
@@ -1374,7 +1376,7 @@ def native_config(app, host="127.0.0.1", port=8000, *, listen_sock=None, unix=No
         # The asyncio server pauses reading at REQUEST_BUFFER_SIZE.
         body_window_bytes=max(1, min(int(config.REQUEST_BUFFER_SIZE), 1 << 30)),
         max_response_bytes=int(config.get("NATIVE_MAX_RESPONSE_SIZE") or 128 * 1024 * 1024),
-        decision_timeout_ms=_timeout_ms(config.RESPONSE_TIMEOUT) or 86_400_000,
+        decision_timeout_ms=_timeout_ms(response_timeout(config)) or 86_400_000,
         # The framework writes no Date header.
         generate_date_header=False, coalesce_notifications=True, probe_headers="none",
         # Http.set_header_max_size (Config._configure_header_size).

@@ -84,6 +84,27 @@ def test_response_handler_cancelled(response_handler_cancelled_app):
     assert response_handler_cancelled_app.ctx.flag is False
 
 
+@pytest.mark.parametrize("value", (0, None, "environment"))
+def test_no_response_timeout(monkeypatch, caplog, value):
+    if value == "environment":
+        monkeypatch.setenv("OLDMAN_SERVER_RESPONSE_TIMEOUT", "0")
+    app = OldmanServer("test_no_response_timeout")
+    if value != "environment":
+        app.config.RESPONSE_TIMEOUT = value
+    # The asyncio server looks at its timeouts at half the shortest of them.
+    app.config.REQUEST_TIMEOUT = 0.2
+
+    @app.route("/1")
+    async def handler(request):
+        await asyncio.sleep(0.5)
+        return text("OK")
+
+    request, response = app.test_client.get("/1")
+    assert response.status == 200
+    assert response.text == "OK"
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+
 def test_response_timeout_not_applied(caplog):
     modified_config = copy.deepcopy(LOGGING_CONFIG_DEFAULTS)
     modified_config["loggers"]["oldman_server.websockets"]["level"] = "DEBUG"

@@ -82,7 +82,7 @@ DEFAULT_CONFIG = {
     "REQUEST_ID_HEADER": "X-Request-ID",
     "REQUEST_MAX_SIZE": 100_000_000,
     "REQUEST_TIMEOUT": 60,
-    "RESPONSE_TIMEOUT": 60,
+    "RESPONSE_TIMEOUT": 60,  # None or 0: no limit
     "TOUCHUP": _default,
     # Permission bits of the unix sockets the server binds (unix=,
     # NATIVE_WORKER_LISTEN): who may connect. 0o666 lets every local
@@ -232,7 +232,7 @@ class Config(dict, metaclass=DescriptorMeta):
     REQUEST_ID_HEADER: str
     REQUEST_MAX_SIZE: int
     REQUEST_TIMEOUT: int
-    RESPONSE_TIMEOUT: int
+    RESPONSE_TIMEOUT: int | float | None
     SERVER_NAME: str
     TOUCHUP: Default | bool
     USE_UVLOOP: Default | bool

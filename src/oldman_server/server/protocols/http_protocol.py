@@ -37,6 +37,12 @@ from oldman_server.server.protocols.base_protocol import ConnectionProtocol
 WRITE_PIECE = 1 << 20
 
 
+def response_timeout(config) -> float:
+    """RESPONSE_TIMEOUT for either server: 0 and None are no limit (infinity)."""
+    seconds = config.RESPONSE_TIMEOUT
+    return float("inf") if seconds in (0, None) else seconds
+
+
 def _write_timeout(config) -> float | None:
     """How long a write may wait for the client to take it (KEEP_ALIVE_TIMEOUT
     + GRACEFUL_TCP_CLOSE_TIMEOUT), as the native host counts it: under 0.1 s
@@ -65,7 +71,7 @@ class HttpProtocolMixin:
         self.request_handler = self.app.handle_request
         self.error_handler = self.app.error_handler
         self.request_timeout = self.app.config.REQUEST_TIMEOUT
-        self.response_timeout = self.app.config.RESPONSE_TIMEOUT
+        self.response_timeout = response_timeout(self.app.config)
         self.keep_alive_timeout = self.app.config.KEEP_ALIVE_TIMEOUT
         self.write_timeout = _write_timeout(self.app.config)
         self.request_max_size = self.app.config.REQUEST_MAX_SIZE
