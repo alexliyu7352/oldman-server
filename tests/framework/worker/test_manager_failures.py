@@ -47,7 +47,7 @@ APP = textwrap.dedent(
 )
 
 
-def start(directory: Path, body: str) -> subprocess.Popen:
+def start(directory: Path, body: str, options: str = "") -> subprocess.Popen:
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -59,7 +59,7 @@ def start(directory: Path, body: str) -> subprocess.Popen:
             f"""
             if __name__ == "__main__":
                 app.run(host="127.0.0.1", port={port}, workers=2,
-                        access_log=False)
+                        access_log=False{options})
             """
         )
     )
@@ -1363,8 +1363,7 @@ def test_a_worker_knows_which_one_it_is(tmp_path, method):
     for number in range(2):
         assert f"second in Oldman-Server-{number}-0" in text, text
         assert f"first in Oldman-Server-{number}-0 {number} True" in text, text
-        if method != "fork":  # it has the formatter of the main process
-            assert re.search(rf"^Srv {number} .* logged$", text, re.M), text
+        assert re.search(rf"^Srv {number} .* logged$", text, re.M), text
     assert process.returncode == 0, text
 
 

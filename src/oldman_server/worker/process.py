@@ -17,6 +17,8 @@ from oldman_server.compat import OS_IS_WINDOWS
 from oldman_server.log import Colors, logger
 from oldman_server.logging.formatter import AutoFormatter
 from oldman_server.worker.constants import ProcessState, RestartOrder
+from oldman_server.worker.reloader import Reloader
+from oldman_server.worker.state import signals_before
 
 
 SIGKILL: int
@@ -31,12 +33,19 @@ def get_now():
     return now
 
 
-def _run(environment, target, /, **kwargs):
+def _run(environment, worker_state, target, /, **kwargs):
     """A process of the start method "forkserver" has the environment that
-    multiprocessing's server started with, so its name comes with it."""
+    multiprocessing's server started with, so its name comes with it. One of
+    "fork" has the main process's handlers, which the others do not."""
+    signals_before()
     os.environ.update(environment)
     # Read when the module was imported, which it has been by now
     AutoFormatter.IDENT = environment["OLDMAN_SERVER_WORKER_IDENTIFIER"]
+    # Stopped while it started: Python loses a KeyboardInterrupt that is raised
+    # in a callback of the garbage collector's or of a fork's.
+    state = worker_state[environment["OLDMAN_SERVER_WORKER_NAME"]].get("state")
+    if state == ProcessState.TERMINATED.name:
+        return
     target(**kwargs)
 
 
@@ -204,8 +213,10 @@ class WorkerProcess:
         it still imports its modules, SIGTERM's default action ends it
         quietly, where SIGINT would raise KeyboardInterrupt at whatever line
         it was importing and print a traceback. Other processes (those
-        manage() starts, the reloader) stop on SIGINT, their contract."""
-        return SIGTERM if self.SERVER_LABEL in self.name else SIGINT
+        manage() starts) stop on SIGINT, their contract; the reloader, which
+        imports the program too, handles both."""
+        both = self.SERVER_LABEL in self.name or isinstance(self.target, Reloader)
+        return SIGTERM if both else SIGINT
 
     def restart(self, restart_order=RestartOrder.SHUTDOWN_FIRST, **kwargs):
         logger.debug(
@@ -256,12 +267,10 @@ class WorkerProcess:
     def spawn(self):
         if self.state not in (ProcessState.IDLE, ProcessState.RESTARTING):
             raise Exception("Cannot spawn a worker process until it is idle.")
-        target = {"target": self.target}
-        if getattr(self.factory, "_start_method", None) == "forkserver":
-            target = {"target": _run, "args": (self._environment(), self.target)}
         self._current_process = self.factory(
             name=self.name,
-            **target,
+            target=_run,
+            args=(self._environment(), self.worker_state, self.target),
             kwargs=self.kwargs,
             daemon=True,
         )

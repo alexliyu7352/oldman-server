@@ -6,10 +6,11 @@ import sys
 
 from collections.abc import ItemsView, Iterator, KeysView, Mapping, ValuesView
 from collections.abc import Mapping as MappingType
+from functools import cache, partial
 from multiprocessing.managers import SyncManager
-from signal import SIG_IGN, SIGINT, SIGTERM, signal
-from threading import Thread
-from typing import Any
+from signal import SIG_DFL, SIG_IGN, SIGINT, SIGTERM, getsignal, signal
+from threading import Thread, local
+from typing import Any, Callable
 
 from oldman_server.log import logger
 
@@ -68,6 +69,85 @@ def _shared_state_process() -> None:
         from signal import SIGKILL
 
         signal_with_parent(SIGKILL)
+
+
+# signal: what signal_here() set, and what was there before
+_here: dict[int, tuple[Any, Any]] = {}
+_forking = local()
+
+
+def signal_here(handler: Callable[[int, Any], Any], *signums: int) -> None:
+    """signal.signal(), but for one thing: in a process forked from this one (by
+    the application: multiprocessing's start method "fork", os.fork) a signal
+    from this one has the effect that it has without the server.
+
+    The handler, which is the forked process's too, only stood in the way:
+    Process.terminate() did not end the process, and the service did not end
+    either, since multiprocessing waits for it. Any other signal still goes to
+    the handler: Ctrl+C and a systemd stop reach every process, and what a pool
+    or a consumer has to do for the requests in progress is done. Only the
+    native extension tells the two apart; without it all go to the handler."""
+    former, handle = {}, handler
+    sent_by_parent = _watch_forks()
+    if sent_by_parent is not None:
+
+        def handle(signum, frame):
+            if not sent_by_parent(signum):
+                return handler(signum, frame)
+            signal(signum, former[signum])
+            os.kill(os.getpid(), signum)
+
+    for signum in signums:
+        former[signum] = getsignal(signum) or SIG_DFL
+        if signum in _here and former[signum] is _here[signum][0]:
+            former[signum] = _here[signum][1]
+        signal(signum, handle)
+        _here[signum] = handle, former[signum]
+
+
+def signals_before() -> None:
+    """Undo signal_here(), in a process forked from the one that called it."""
+    for signum, (handle, former) in _here.items():
+        if getsignal(signum) is handle:
+            signal(signum, former)
+
+
+@cache
+def _watch_forks() -> Callable[[int], bool] | None:
+    """Have the processes forked from here on note who sends them a signal: the
+    function that tells whether it was this one."""
+    try:
+        from signal import SIG_BLOCK, SIG_SETMASK, pthread_sigmask
+    except ImportError:  # Windows
+        return None
+    # The extension would make an ImportError of a KeyboardInterrupt, or lose it
+    mask = pthread_sigmask(SIG_BLOCK, (SIGINT, SIGTERM))
+    try:
+        from oldman_server.native._native import note_parent, sent_by_parent
+    except ImportError:  # not on Linux, or installed without the extension
+        return None
+    finally:
+        pthread_sigmask(SIG_SETMASK, mask)
+
+    # As in forkserver.py, whose processes take every signal as any other: it
+    # is not the one that ends them.
+    def before() -> None:
+        # Python forgets a signal that comes before the new process runs
+        _forking.mask = pthread_sigmask(SIG_BLOCK, _here)
+
+    def after(child: bool) -> None:
+        if child:
+            for signum, (handle, former) in _here.items():
+                if callable(now := getsignal(signum)):  # the application's, perhaps
+                    note_parent(signum, now is handle and former is SIG_DFL)
+        pthread_sigmask(SIG_SETMASK, _forking.mask)
+
+    os.register_at_fork(
+        before=before,
+        after_in_parent=partial(after, False),
+        after_in_child=partial(after, True),
+    )
+    return sent_by_parent
 
 
 def signal_with_parent(signum: int) -> None:

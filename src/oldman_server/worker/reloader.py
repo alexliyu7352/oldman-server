@@ -8,11 +8,11 @@ from itertools import chain
 from multiprocessing.connection import Connection
 from pathlib import Path
 from signal import SIGINT, SIGTERM
-from signal import signal as signal_func
 from time import sleep
 
 from oldman_server.server.events import trigger_events
 from oldman_server.worker.loader import AppLoader
+from oldman_server.worker.state import signal_here
 
 
 class Reloader:
@@ -33,8 +33,7 @@ class Reloader:
 
     def __call__(self) -> None:
         app = self.app_loader.load()
-        signal_func(SIGINT, self.stop)
-        signal_func(SIGTERM, self.stop)
+        signal_here(self.stop, SIGINT, SIGTERM)
         mtimes: dict[str, float] = {}
 
         reloader_start = app.listeners.get("reload_process_start")

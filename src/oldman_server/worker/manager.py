@@ -11,7 +11,6 @@ from multiprocessing.connection import Connection
 from multiprocessing.context import BaseContext
 from random import choice
 from signal import SIGINT, SIGTERM, Signals
-from signal import signal as signal_func
 from time import monotonic, sleep
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -21,6 +20,7 @@ from oldman_server.log import error_logger, logger
 from oldman_server.worker.constants import RestartOrder
 from oldman_server.worker.process import ProcessState, Worker, WorkerProcess
 from oldman_server.worker.restarter import Restarter
+from oldman_server.worker.state import signal_here
 
 if TYPE_CHECKING:
     from oldman_server.worker.health import Watch
@@ -104,8 +104,7 @@ class WorkerManager:
         for _ in range(number):
             self.create_server()
 
-        signal_func(SIGINT, self.shutdown_signal)
-        signal_func(SIGTERM, self.shutdown_signal)
+        signal_here(self.shutdown_signal, SIGINT, SIGTERM)
 
     def manage(
         self,

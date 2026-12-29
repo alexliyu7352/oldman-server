@@ -27,7 +27,7 @@ from oldman_server.models.server_types import Signal
 from oldman_server.native import native_server
 from oldman_server.native.accept import turn as accept_turn
 from oldman_server.worker.health import Heartbeat
-from oldman_server.worker.state import signal_with_parent
+from oldman_server.worker.state import signal_here, signal_with_parent
 from oldman_server.native.cpus import worker_group
 from oldman_server.native.listen import worker_address
 from oldman_server.server.async_server import AsyncioServer
@@ -227,8 +227,7 @@ def _setup_system_signals(
         # Its selector loop does not wake for a signal: frequent wakeups.
         ctrlc_workaround_for_windows(app)
         return stop
-    for _signal in [SIGINT, SIGTERM]:
-        signal_func(_signal, stop)
+    signal_here(stop, SIGINT, SIGTERM)
     if run_multiple:
         # As app.stop(): it would keep serving, and holding its socket, with
         # nothing managing it.
@@ -408,8 +407,8 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
     if stop is not None:
         # The stop phases run once; further signals are ignored meanwhile.
         if stop.registered:
-            for _signal in [SIGINT, SIGTERM]:
-                signal_func(_signal, SIG_IGN)
+            # Not SIG_IGN, which a program that a listener starts would keep.
+            signal_here(lambda *_: None, SIGINT, SIGTERM)
         if stop.serving:
             # What fails from here is the stop of a server that ran, not a
             # failed start (worker_serve tells the manager accordingly).
@@ -435,6 +434,11 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
         heartbeat.stop()
     remove_unix_socket(unix)
     loop.close()
+    if stop is not None and stop.registered and not stop.escalates:
+        # A worker's stop signal comes twice, the second perhaps as Python
+        # exits, when a function no longer takes it.
+        for _signal in [SIGINT, SIGTERM]:
+            signal_func(_signal, SIG_IGN)
     server_logger.info("Worker complete [%s]", pid)
     if errors:
         raise errors[0]

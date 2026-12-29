@@ -31,7 +31,8 @@ def _before() -> None:
 
 def _after(child: bool) -> None:
     """A process that it starts takes the signal as any other; those which
-    that one forks have what it has."""
+    that one forks have what it has. (Not state.signal_here(), by which only
+    this process could end it: it is the main process that does.)"""
     global _restore
     if _restore is None:
         return

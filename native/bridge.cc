@@ -1,8 +1,10 @@
 #include "http1.hh"
 #include "runtime.hh"
 #include "multipart.hh"
+#include <cerrno>
 #include <chrono>
 #include <climits>
+#include <csignal>
 #include <cstring>
 #include <pybind11/pybind11.h>
 #include "routes.hh"
@@ -11,6 +13,7 @@
 #include <mutex>
 #include <string_view>
 #include <variant>
+#include <unistd.h>
 namespace py = pybind11;
 
 namespace {
@@ -2111,9 +2114,49 @@ int Batch::pump(probe::Runtime& runtime, py::handle engine, py::handle handler, 
     }
 }
 
+// The handling of signals in a process that is forked from one that serves
+// (state.signal_here): Python's handlers are not told who sent a signal, and
+// wait for C code to return. `python` is Python's own handler, which a signal
+// goes to; one from the process's parent at once has the default action if
+// that is what it had without the server (`ends`).
+struct ForkedSignal {
+    struct sigaction python;
+    bool ends;
+    volatile std::sig_atomic_t by_parent;
+} forked_signals[NSIG];
+pid_t forked_by = 0;  // gone, if the signal is the one for its death (PR_SET_PDEATHSIG)
+void on_forked_signal(int number, siginfo_t* info, void*) {
+    auto& signal = forked_signals[number];
+    const pid_t sender = info->si_pid;  // 0: the terminal, or outside this pid namespace
+    if (sender && (sender == forked_by || sender == ::getppid())) {
+        signal.by_parent = 1;
+        if (signal.ends) {
+            const int error = errno;
+            ::signal(number, SIG_DFL);
+            ::raise(number);  // taken when this handler returns
+            errno = error;
+            return;
+        }
+    }
+    signal.python.sa_handler(number);
+}
+void note_parent(int number, bool ends) {
+    forked_by = ::getppid();
+    struct sigaction action {};
+    ::sigaction(number, nullptr, &action);
+    if (action.sa_flags & SA_SIGINFO) return;  // forked again: it is there
+    forked_signals[number] = {action, ends, 0};
+    action.sa_sigaction = on_forked_signal;
+    action.sa_flags |= SA_SIGINFO;
+    ::sigaction(number, &action, nullptr);
+}
+bool sent_by_parent(int number) { return forked_signals[number].by_parent; }
+
 } // namespace
 
 PYBIND11_MODULE(_native, m) {
+    m.def("note_parent", &note_parent);
+    m.def("sent_by_parent", &sent_by_parent);
     add_request_type(m);
     add_framework_types(m);
     add_credential_guard(m);

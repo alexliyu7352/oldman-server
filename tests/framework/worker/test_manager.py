@@ -15,7 +15,8 @@ from oldman_server.compat import OS_IS_WINDOWS
 from oldman_server.exceptions import ServerKilled
 from oldman_server.worker.constants import RestartOrder
 from oldman_server.worker.manager import WorkerManager
-from oldman_server.worker.process import Worker
+from oldman_server.worker.process import Worker, _run
+from oldman_server.worker.reloader import Reloader
 
 
 if not OS_IS_WINDOWS:
@@ -158,29 +159,41 @@ def test_restart_all():
     manager.restart()
     p1.terminate.assert_called_once()
     p2.terminate.assert_called_once()
+    first, second = (
+        {
+            "OLDMAN_SERVER_WORKER_NAME": f"Oldman-Server-{number}-0",
+            "OLDMAN_SERVER_WORKER_IDENTIFIER": f"Srv {number}",
+            "OLDMAN_SERVER_WORKER_SLOT": str(number),
+        }
+        for number in range(2)
+    )
     context.Process.assert_has_calls(
         [
             call(
                 name="Oldman-Server-0-0",
-                target=fake_serve,
+                target=_run,
+                args=(first, manager.worker_state, fake_serve),
                 kwargs={},
                 daemon=True,
             ),
             call(
                 name="Oldman-Server-1-0",
-                target=fake_serve,
+                target=_run,
+                args=(second, manager.worker_state, fake_serve),
                 kwargs={},
                 daemon=True,
             ),
             call(
                 name="Oldman-Server-0-0",
-                target=fake_serve,
+                target=_run,
+                args=(first, manager.worker_state, fake_serve),
                 kwargs={},
                 daemon=True,
             ),
             call(
                 name="Oldman-Server-1-0",
-                target=fake_serve,
+                target=_run,
+                args=(second, manager.worker_state, fake_serve),
                 kwargs={},
                 daemon=True,
             ),
@@ -651,12 +664,15 @@ def test_a_new_server_worker_takes_the_lowest_free_number(monkeypatch):
 def test_server_workers_stop_on_sigterm_and_managed_processes_on_sigint(os_mock: Mock):
     # A server worker handles both alike once set up; before that SIGTERM's
     # default action ends it quietly (SIGINT would print a KeyboardInterrupt
-    # traceback from whatever it was importing). manage() processes keep
-    # their SIGINT (KeyboardInterrupt) contract.
-    server, custom = Mock(pid=1234), Mock(pid=5678)
+    # traceback from whatever it was importing). So does the reloader. manage()
+    # processes keep their SIGINT (KeyboardInterrupt) contract.
+    server, custom, reloader = Mock(pid=1234), Mock(pid=5678), Mock(pid=9012)
     context = Mock()
-    context.Process.side_effect = [server, custom]
+    context.Process.side_effect = [server, custom, reloader]
     manager = WorkerManager(1, fake_serve, {}, context, (Mock(), Mock()), {})
     manager.manage("TEST", fake_serve, kwargs={"foo": "bar"})
+    manager.manage("Reloader", Reloader(Mock(), 0, set(), Mock()), {})
     manager.terminate()
-    assert sorted(os_mock.kill.call_args_list) == [call(1234, SIGTERM), call(5678, SIGINT)]
+    assert sorted(os_mock.kill.call_args_list) == [
+        call(1234, SIGTERM), call(5678, SIGINT), call(9012, SIGTERM),
+    ]
