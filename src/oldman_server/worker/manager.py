@@ -594,9 +594,22 @@ class WorkerManager:
                 process.state is ProcessState.RESTARTING
                 and monotonic() >= process.replace_at
             ):
-                delay = process.replace_delay
-                self.restart(process_names=[process.name])
-                process.replace_delay = delay
+                delay, ended = process.replace_delay, process._current_process
+                try:
+                    self.restart(process_names=[process.name])
+                except InterruptedError:  # the stop, on Windows
+                    raise
+                except Exception:
+                    # Too little memory or too many processes, say, which may
+                    # be what ended the worker. Raised, it would end the others.
+                    error_logger.exception(
+                        "The replacement of %s could not be started", process.name
+                    )
+                    process._current_process = ended
+                    process.replace_delay = delay
+                    self._plan_replacement(process, False)
+                else:
+                    process.replace_delay = delay
 
     def _check_health(self) -> None:
         """Kill every acknowledged server worker whose event loop has been

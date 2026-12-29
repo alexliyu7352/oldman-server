@@ -1704,6 +1704,49 @@ def test_a_replacement_that_ends_is_tried_again_later(tmp_path, listener, failur
     assert process.returncode == 0, text
 
 
+@pytest.mark.parametrize("then", ["starts", "stops"])
+def test_a_replacement_that_the_system_does_not_start(tmp_path, then):
+    # No memory for another process, say, which may be what ended the worker:
+    # the main process and the other worker go on.
+    ended, back = tmp_path / "ended", tmp_path / "back"
+    process = start(
+        tmp_path,
+        READY + f"""
+        from multiprocessing import util
+
+        spawn = util.spawnv_passfds
+
+        def fail(path, args, passfds):
+            if os.path.exists({str(ended)!r}) and not os.path.exists({str(back)!r}):
+                raise BlockingIOError(11, "expected failure")
+            return spawn(path, args, passfds)
+
+        util.spawnv_passfds = fail
+
+        @app.after_server_start
+        async def end_once(app):
+            if app.m.name == "Oldman-Server-0-0" and not os.path.exists({str(ended)!r}):
+                open({str(ended)!r}, "w").close()
+                asyncio.get_running_loop().call_later(0.5, os._exit, 1)
+        """,
+    )
+    try:
+        output = read_until(process, b"its replacement starts in 2s")
+        if then == "starts":
+            back.touch()
+            output += read_until(process, b"ready Oldman")
+        os.kill(process.pid, signal.SIGTERM)
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    text = output.decode()
+    assert text.count("The replacement of Oldman-Server-0-0 could not be started") == 2, text
+    assert len(ready_workers(output)) == (3 if then == "starts" else 2), text
+    assert "main process stopped" in text and process.returncode == 0, text
+
+
+@pytest.mark.skipif(not hasattr(os, "waitid"), reason="macOS has os.waitid from Python 3.13 on")
 def test_a_process_that_is_ended_as_it_is_started(tmp_path):
     # A stop signal to every process of the service, while the main process
     # starts one: Python 3.14 raises BrokenPipeError for it, which ended the

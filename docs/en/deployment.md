@@ -32,9 +32,9 @@ The main process starts a replacement for a server worker that ends without havi
 Oldman-Server-0-0 [4711] ended unexpectedly (SIGKILL): its replacement starts in 0s
 ```
 
-- The first replacement starts at once. If that one ends too, or does not start (the database that `before_server_start` connects to is down, say), the next starts after 1 second, then 2, 4 and so on up to 30 seconds. Once a replacement has served for a minute, the count starts again. The other workers go on serving meanwhile, and the main process does not end.
+- The first replacement starts at once. If that one ends too, or does not start (the database that `before_server_start` connects to is down, or there is no memory for another process, say), the next starts after 1 second, then 2, 4 and so on up to 30 seconds. Once a replacement has served for a minute, the count starts again. The other workers go on serving meanwhile, and the main process does not end.
 - Not replaced: workers that `app.m.restart()`, `app.m.scale()`, auto-reload or the stop of the service end; workers that fail as they start or restart (a syntax error in a changed file, say); processes of `app.manager.manage()`.
-- To end one worker for good, use `app.m.scale()`.
+- To end one worker for good, use `app.m.scale()`. `app.stop(terminate=False)`, which stops only the worker that calls it, has it replaced.
 - A run in a single process (`single_process=True`, or one worker on the native host) has no main process that could do this. Have systemd restart it (`Restart=on-failure`).
 
 To have a worker whose event loop is blocked and no longer answering replaced as well, set `WORKER_HEALTH_TIMEOUT` (see [Configuration](configuration.md#worker-health)).

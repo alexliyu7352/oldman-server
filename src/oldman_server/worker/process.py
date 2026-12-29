@@ -139,6 +139,9 @@ class WorkerProcess:
             self.state = ProcessState.IDLE
             self.spawn()
             self._current_process.start()
+        finally:
+            for name in environment:
+                del os.environ[name]
         self.set_state(ProcessState.STARTED)
         if not self.worker_state[self.name].get("starts"):
             self.worker_state[self.name] = {
@@ -147,8 +150,6 @@ class WorkerProcess:
                 "start_at": get_now(),
                 "starts": 1,
             }
-        for name in environment:
-            del os.environ[name]
 
     def _environment(self) -> dict[str, str]:
         """How the process knows which one it is."""
