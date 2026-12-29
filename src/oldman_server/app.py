@@ -83,7 +83,7 @@ from oldman_server.models.handler_types import AppVar
 from oldman_server.request import Request
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, ResponseStream
 from oldman_server.router import Router, streams_body
-from oldman_server.server.websockets.impl import ConnectionClosed, ConnectionClosedOK
+from oldman_server.server.websockets.impl import OPEN, ConnectionClosed, ConnectionClosedOK
 from oldman_server.signals import Event, Signal, SignalRouter
 from oldman_server.tasks import TaskManager, cancel_once
 from oldman_server.touchup import TouchUp, TouchUpMeta
@@ -1608,21 +1608,26 @@ class OldmanServer(
                 reverse=True,
                 fail_not_found=False,
             )
-        except (CancelledError, ConnectionClosed, WebsocketClosed):  # type: ignore
-            # Cancelled (the server stops, the connection was lost), or the
-            # peer left: a recv() after an abnormal closure, a send() after
-            # any closure.
+        except CancelledError:  # the server stops, the connection was lost
             cancelled = True
         except Exception as e:
-            code = 1011  # internal error
-            self.error_handler.log(request, e)
-            await self.dispatch(
-                "websocket.handler.exception",
-                inline=True,
-                context={"request": request, "websocket": ws, "exception": e},
-                reverse=True,
-                fail_not_found=False,
+            # The peer left: a recv() after an abnormal closure, a send() after
+            # any closure. With this connection open it is another one's, such
+            # as that of a proxy to its upstream: an error like any other.
+            cancelled = (
+                isinstance(e, (ConnectionClosed, WebsocketClosed))
+                and ws.ws_proto.state is not OPEN
             )
+            if not cancelled:
+                code = 1011  # internal error
+                self.error_handler.log(request, e)
+                await self.dispatch(
+                    "websocket.handler.exception",
+                    inline=True,
+                    context={"request": request, "websocket": ws, "exception": e},
+                    reverse=True,
+                    fail_not_found=False,
+                )
         finally:
             self.websocket_tasks.remove(fut)
             if cancelled:

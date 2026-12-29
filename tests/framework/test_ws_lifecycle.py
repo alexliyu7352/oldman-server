@@ -21,7 +21,7 @@ from websockets.protocol import State
 from websockets.server import ServerProtocol
 
 from oldman_server import OldmanServer, Websocket
-from oldman_server.exceptions import NotFound
+from oldman_server.exceptions import NotFound, WebsocketClosed
 from oldman_server.native import native_server
 from oldman_server.response import text
 
@@ -903,6 +903,14 @@ async def sends_after_it_has_closed(request, ws):
     await ws.send("late")
 
 
+async def loses_a_connection_of_its_own(request, ws):
+    raise ConnectionClosedError(Close(1011, ""), None)  # to an upstream
+
+
+async def sends_on_a_closed_connection_of_its_own(request, ws):
+    raise WebsocketClosed("to an upstream")
+
+
 async def fails_after_the_client_has_left(request, ws):
     with contextlib.suppress(ConnectionClosedOK):
         await ws.recv()
@@ -928,6 +936,8 @@ async def close_seen(handler, **signals):
     [
         (fails, 1011, ""),  # without the text of the exception
         (fails_quietly, 1011, ""),
+        (loses_a_connection_of_its_own, 1011, ""),
+        (sends_on_a_closed_connection_of_its_own, 1011, ""),
         (fails_after_it_has_closed, 4000, "enough"),
         (is_cancelled, 1000, ""),
         (sends_after_it_has_closed, 4000, "enough"),
@@ -937,7 +947,14 @@ async def close_seen(handler, **signals):
     ids=lambda value: getattr(value, "__name__", None),
 )
 async def test_the_close_code_tells_that_the_handler_has_failed(handler, code, reason):
-    assert await close_seen(handler) == (code, reason)
+    reported = []
+
+    async def report(exception, **_):
+        reported.append(exception)
+
+    assert await close_seen(handler, exception=report) == (code, reason)
+    if handler is not fails_after_the_client_has_left:  # (which does not wait for it)
+        assert len(reported) == (code == 1011 or handler is fails_after_it_has_closed)
 
 
 async def test_the_close_code_and_the_signals_of_the_handler():
