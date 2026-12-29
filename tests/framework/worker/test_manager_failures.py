@@ -202,10 +202,11 @@ def test_a_shutdown_signal_while_workers_start_ends_the_service(tmp_path, listen
         read_until(process, b"worker starting", count=2)
         began = time.monotonic()
         os.kill(process.pid, signal.SIGTERM)
-        process.wait(timeout=15)
-        elapsed = time.monotonic() - began
     finally:
+        # Reads as it waits: on macOS a worker's write to the pipe that both
+        # share may otherwise last until somebody reads, however little is in it.
         text = finish(process)
+    elapsed = time.monotonic() - began
     assert elapsed < 5, text
     assert text.count("Startup interrupted by a stop signal") == 2, text
     assert text.count("worker stopped") == 2, text
