@@ -1595,6 +1595,7 @@ class OldmanServer(
         # The WebSocket ends it when the client leaves.
         ws.handler_started(fut, self.config.WEBSOCKET_HANDLER_GRACE)
         cancelled = False
+        code = 1000
         try:
             try:
                 await fut
@@ -1613,6 +1614,7 @@ class OldmanServer(
             # any closure.
             cancelled = True
         except Exception as e:
+            code = 1011  # internal error
             self.error_handler.log(request, e)
             await self.dispatch(
                 "websocket.handler.exception",
@@ -1626,7 +1628,7 @@ class OldmanServer(
             if cancelled:
                 ws.end_connection(1000)
             else:
-                await ws.close()
+                await ws.close(code)
 
     # -------------------------------------------------------------------- #
     # Testing

@@ -21,6 +21,7 @@ from websockets.protocol import State
 from websockets.server import ServerProtocol
 
 from oldman_server import OldmanServer, Websocket
+from oldman_server.exceptions import NotFound
 from oldman_server.native import native_server
 from oldman_server.response import text
 
@@ -847,8 +848,8 @@ async def greets(request, ws):
     "handler, fails_in, expected",
     [
         (greets, "before", closing(1001)),
-        (fails, "exception", closing(1000)),
-        (responds, None, closing(1000)),
+        (fails, "exception", closing(1011)),
+        (responds, None, closing(1011)),
         (streams_a_response, None, frame(Opcode.TEXT, b"goes on") + closing(1000)),
         (greets, "middleware", frame(Opcode.TEXT, b"hi") + closing(1000)),
     ],
@@ -882,6 +883,73 @@ async def test_no_http_response_enters_a_websocket(handler, fails_in, expected):
         assert await bytes_after_the_101(client.port) == expected
         assert await until(lambda: not connection_tasks()), connection_tasks()
     assert app.ctx.handled == []
+
+
+async def fails_quietly(request, ws):
+    raise NotFound("the handler")  # not logged
+
+
+async def fails_after_it_has_closed(request, ws):
+    await ws.close(4000, "enough")
+    raise ValueError("the handler")
+
+
+async def is_cancelled(request, ws):
+    raise asyncio.CancelledError
+
+
+async def sends_after_it_has_closed(request, ws):
+    await ws.close(4000, "enough")
+    await ws.send("late")
+
+
+async def fails_after_the_client_has_left(request, ws):
+    with contextlib.suppress(ConnectionClosedOK):
+        await ws.recv()
+    raise ValueError("the cleanup")
+
+
+async def close_seen(handler, **signals):
+    """The code and the reason that the client gets when the connection ends."""
+    app = OldmanServer("WsCloseCode")
+    app.websocket("/ws")(handler)
+    for name, receiver in signals.items():
+        app.add_signal(receiver, f"websocket.handler.{name}")
+    async with app.async_test_client as client:
+        ws = await connect(f"ws://127.0.0.1:{client.port}/ws")
+        if handler is fails_after_the_client_has_left:
+            await ws.close()
+        await asyncio.wait_for(ws.wait_closed(), 3)
+    return ws.close_code, ws.close_reason
+
+
+@pytest.mark.parametrize(
+    "handler, code, reason",
+    [
+        (fails, 1011, ""),  # without the text of the exception
+        (fails_quietly, 1011, ""),
+        (fails_after_it_has_closed, 4000, "enough"),
+        (is_cancelled, 1000, ""),
+        (sends_after_it_has_closed, 4000, "enough"),
+        (fails_after_the_client_has_left, 1000, ""),
+        (greets, 1000, ""),
+    ],
+    ids=lambda value: getattr(value, "__name__", None),
+)
+async def test_the_close_code_tells_that_the_handler_has_failed(handler, code, reason):
+    assert await close_seen(handler) == (code, reason)
+
+
+async def test_the_close_code_and_the_signals_of_the_handler():
+    async def failing(**_):
+        raise ValueError("the signal")
+
+    async def closes_itself(websocket, **_):
+        await websocket.close(4001)
+
+    assert await close_seen(greets, after=failing) == (1011, "")
+    assert await close_seen(fails, exception=failing) == (1011, "")
+    assert await close_seen(fails, exception=closes_itself) == (4001, "")
 
 
 async def test_the_write_deadline_of_a_response_is_not_for_a_websocket():
