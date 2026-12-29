@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import re
+import socket
 
 from collections import Counter
 from inspect import isawaitable
@@ -102,6 +103,32 @@ def test_create_server_no_startup(loop, app: OldmanServer, port):
     )
     with pytest.raises(OldmanServerException, match=message):
         loop.run_until_complete(srv.start_serving())
+
+
+@pytest.mark.parametrize("address", ("any port", "a port", "a socket"))
+async def test_create_server_knows_its_location(app: OldmanServer, caplog, port, address):
+    assert app.serve_location == "http://<unknown>"
+    sock = None
+    if address == "a socket":
+        sock = socket.create_server(("127.0.0.1", 0))
+        where = {"sock": sock}
+    else:
+        where = {"host": "127.0.0.1", "port": 0 if address == "any port" else port}
+
+    with caplog.at_level(logging.INFO):
+        server = await app.create_server(**where, return_asyncio_server=True)
+    served = server.server.sockets[0].getsockname()[1]
+    try:
+        assert served
+        assert app.serve_location == f"http://127.0.0.1:{served}"
+        # Its server does not count as a run of the application's.
+        assert not app.state.server_info
+        listens = f"{app.name} listens on {app.serve_location}"
+        assert caplog.messages.count(listens) == (address == "any port")
+    finally:
+        await server.startup()
+        server.close()
+        await server.wait_closed()
 
 
 def test_create_server_main_convenience(loop, app: OldmanServer, caplog, port):

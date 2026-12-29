@@ -64,6 +64,8 @@ class ApplicationState:
     workers: int = field(default=0)
     primary: bool = field(default=True)
     server_info: list[ApplicationServerInfo] = field(default_factory=list)
+    # Of the last create_server(), which has no server_info.
+    location: str = field(default="")
     # serve_single(): the applications whose other servers its run starts
     # before the primary serves; None outside such a run.
     run_apps: list[OldmanServer] | None = field(default=None, repr=False)

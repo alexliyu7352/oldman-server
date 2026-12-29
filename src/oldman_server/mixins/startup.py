@@ -589,9 +589,12 @@ class StartupMixin(metaclass=AppMeta):
                 "with create_server()"
             )
 
-        return await serve(
+        server = await serve(
             asyncio_server_kwargs=asyncio_server_kwargs, **server_settings
         )
+        self._note_picked_port(server_settings, server)
+        self.state.location = self.get_server_location(server_settings)
+        return server
 
     def stop(self, terminate: bool = True, unregister: bool = False) -> None:
         """This kills the server, cleaning up after itself.
@@ -725,18 +728,27 @@ class StartupMixin(metaclass=AppMeta):
             f"{self.name} listens on {self.get_server_location(server_settings)}"
         )
 
+    def _note_picked_port(
+        self, server_settings: dict[str, Any], server: AsyncioServer
+    ) -> None:
+        """With port=0: the port that the server got, into its settings."""
+        if self._system_picks_port(server_settings):
+            [sock, *_] = server.server.sockets
+            server_settings["port"] = sock.getsockname()[1]
+            self._log_picked_port(server_settings)
+
     @property
     def serve_location(self) -> str:
         """Retrieve the server location.
 
         Returns:
-            str: The server location.
+            str: The server location: of the first address that the
+                application serves, or of its last `create_server()`.
         """
-        try:
+        if self.state.server_info:
             server_settings = self.state.server_info[0].settings
             return self.get_server_location(server_settings)
-        except IndexError:
-            return "http://<unknown>"
+        return self.state.location or "http://<unknown>"
 
     @staticmethod
     def get_server_location(
@@ -1375,10 +1387,7 @@ class StartupMixin(metaclass=AppMeta):
                         message = "".join(message_parts)
                         error_logger.warning(message, exc_info=True)
                         continue
-                    if self._system_picks_port(server_info.settings):
-                        [sock, *_] = server_info.server.server.sockets
-                        server_info.settings["port"] = sock.getsockname()[1]
-                        app._log_picked_port(server_info.settings)
+                    app._note_picked_port(server_info.settings, server_info.server)
                     # All of one name, by which stop() finds them; each is
                     # registered, for the primary to wait for it as it stops.
                     primary._task_registry[f"RunServer {id(server_info)}"] = (

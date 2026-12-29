@@ -104,7 +104,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - `app.add_task()` 收到的可等待对象只要不是 Task（包括 `asyncio.gather()` 返回的 future），都放进一个 Task，并返回这个 Task。原版把有名称的 future 原样登记，`app.stop()` 随后抛出 `AttributeError`，服务器停不下来。
 - 监听器、`app.add_task()` 的可调用对象与主进程事件按签名决定传几个参数，不再先调用一次、遇到 `TypeError` 再换参数调用：函数体里抛出的 `TypeError` 照常传出，函数不会被执行两次（原版会再以 `(app, loop)` 调用一次，并记一条误导的“loop 参数已弃用”警告）。
 - 应用使用多个地址时（多次调用 `app.prepare()`），服务器停止前会处理完每个地址上正在进行的请求，最多等 `GRACEFUL_SHUTDOWN_TIMEOUT`。原版只处理第一个地址的，其他地址上的请求得不到响应。
-- `port=0` 使用由系统选的端口，与其他服务器相同；原版当成 8000。绑定之后日志会写出实际的地址（`MyApp listens on http://127.0.0.1:40123`），从 `before_server_start` 起 `app.serve_location` 也是它。
+- `port=0` 使用由系统选的端口，与其他服务器相同；原版当成 8000。绑定之后日志会写出实际的地址（`MyApp listens on http://127.0.0.1:40123`），从 `before_server_start` 起 `app.serve_location` 也是它。`app.create_server()` 之后，`app.serve_location` 是那个服务器的地址；原版不论端口都是 `http://<unknown>`。
 - 在 Windows 上，别的程序正在使用的地址，服务器不会在上面启动；原版也会启动，连接由两者中的任意一个收到。
 - 在 Windows 上，有 worker 进程的服务与在 Linux 上一样停止：按 Ctrl+C、调用 `app.stop()` 与 `app.m.restart()`，以及 `auto_reload` 每次重载时，worker 会处理完正在进行的请求，执行 `before_server_stop` 与 `after_server_stop`，负责重载的进程会执行 `reload_process_stop`。原版的主进程直接结束它们，这些都不会发生（Sanic issue 2783、2860）。第二次按 Ctrl+C 会立即结束 worker。`app.manager.manage()` 的进程在 Windows 上仍然直接被结束。
 - 在 Windows 上，各 worker 进程轮流接受连接。在原版 Sanic 中，一条新连接会唤醒所有 worker，慢了一步的 worker 的事件循环可能就此停住，直到下一条连接到来；在此期间它正在处理的请求也全部停住。
