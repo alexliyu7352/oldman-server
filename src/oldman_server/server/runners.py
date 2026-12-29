@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from oldman_server.compat import OS_IS_WINDOWS, ctrlc_workaround_for_windows
+from oldman_server.compat import OS_IS_WINDOWS
 from oldman_server.config import Config
 from oldman_server.constants import CANCELLED_WAIT, DEFAULT_BACKLOG
 from oldman_server.exceptions import ServerError
@@ -216,6 +216,12 @@ class _Stop:
             self.startup.cancel()
 
 
+def _keep_waking(loop: asyncio.AbstractEventLoop) -> None:
+    """Windows' selector loop does not wake for a signal, whose handler runs
+    only once the loop has."""
+    loop.call_later(0.1, _keep_waking, loop)
+
+
 def _setup_system_signals(
     app: OldmanServer,
     run_multiple: bool,
@@ -228,11 +234,9 @@ def _setup_system_signals(
         return stop
     stop.registered = True
     # Register signals for graceful termination
-    if OS_IS_WINDOWS:
-        # Its selector loop does not wake for a signal: frequent wakeups.
-        ctrlc_workaround_for_windows(app)
-        return stop
     signal_here(stop, SIGINT, SIGTERM)
+    if OS_IS_WINDOWS:
+        _keep_waking(loop)
     if run_multiple:
         # As app.stop(): it would keep serving, and holding its socket, with
         # nothing managing it.

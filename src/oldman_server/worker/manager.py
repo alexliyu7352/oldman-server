@@ -332,7 +332,11 @@ class WorkerManager:
         Raises:
             ServerKilled: Raised when a worker fails to come online.
         """
-        self.wait_for_ack()
+        try:
+            self.wait_for_ack()
+        except InterruptedError:  # Ctrl+C, which has requested the stop
+            if not OS_IS_WINDOWS:
+                raise
         while not self._shutdown_if_requested():
             try:
                 cycle = self._poll_monitor()

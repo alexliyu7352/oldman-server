@@ -31,6 +31,13 @@ posix_kill = pytest.mark.skipif(OS_IS_WINDOWS, reason="no process groups on Wind
 def fake_serve(): ...
 
 
+@pytest.fixture(autouse=True)
+def stopped_by_signals(monkeypatch):
+    """Which mock is stopped shows in its signals, on Windows too, where a real
+    process has a semaphore instead (test_stop_listeners.py)."""
+    monkeypatch.setattr("oldman_server.worker.process.OS_IS_WINDOWS", False)
+
+
 @pytest.fixture
 def manager() -> WorkerManager:
     p1 = Mock()

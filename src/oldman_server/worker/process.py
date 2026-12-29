@@ -7,8 +7,9 @@ from contextlib import suppress
 from datetime import datetime, timezone
 from functools import partial
 from inspect import signature
+from multiprocessing import Semaphore, current_process
 from multiprocessing.context import BaseContext
-from signal import SIGINT, SIGTERM
+from signal import SIGINT, SIGTERM, raise_signal
 from threading import Thread
 from time import monotonic, sleep
 from typing import Any
@@ -33,11 +34,28 @@ def get_now():
     return now
 
 
+def _stop(process) -> None:
+    """Process.terminate(). On Windows that would end a server worker or the
+    reloader at once (TerminateProcess), its stop listeners not run: there the
+    process sends itself the signal (_stop_when)."""
+    if process.stop_request is None:
+        process.terminate()
+    else:
+        process.stop_request.release()
+
+
+def _stop_when(requested) -> None:
+    requested.acquire()
+    raise_signal(SIGTERM)
+
+
 def _run(environment, worker_state, target, /, **kwargs):
     """A process of the start method "forkserver" has the environment that
     multiprocessing's server started with, so its name comes with it. One of
     "fork" has the main process's handlers, which the others do not."""
     signals_before()
+    if (request := getattr(current_process(), "stop_request", None)) is not None:
+        Thread(target=_stop_when, args=(request,), daemon=True).start()
     os.environ.update(environment)
     # Read when the module was imported, which it has been by now
     AutoFormatter.IDENT = environment["OLDMAN_SERVER_WORKER_IDENTIFIER"]
@@ -186,7 +204,7 @@ class WorkerProcess:
             except KeyError:  # the restart's own thread took the last one
                 break
             with suppress(AttributeError, ProcessLookupError):
-                previous.terminate()
+                _stop(previous)
             self._stopped_previous.append(previous)
         if self.state is not ProcessState.TERMINATED:
             logger.debug(
@@ -201,7 +219,10 @@ class WorkerProcess:
             except (BrokenPipeError, ConnectionResetError, EOFError):
                 pass
             try:
-                os.kill(self.pid, self._stop_signal)
+                if self._current_process.stop_request is not None:
+                    _stop(self._current_process)
+                else:
+                    os.kill(self.pid, self._stop_signal)
             except (KeyError, AttributeError, ProcessLookupError):
                 ...
 
@@ -274,6 +295,11 @@ class WorkerProcess:
             kwargs=self.kwargs,
             daemon=True,
         )
+        # For _stop(). Not an Event: its set() waits for the process to wake,
+        # for ever if that has died.
+        self._current_process.stop_request = (
+            Semaphore(0) if OS_IS_WINDOWS and self._stop_signal == SIGTERM else None
+        )
 
     @property
     def pid(self):
@@ -293,7 +319,7 @@ class WorkerProcess:
             self.name,
             self._current_process.pid,
         )
-        self._current_process.terminate()
+        _stop(self._current_process)
 
     def _terminate_soon(self, previous):
         logger.debug(
@@ -340,7 +366,7 @@ class WorkerProcess:
             self.name,
             previous.pid,
         )
-        previous.terminate()
+        _stop(previous)
 
     def _add_config(self) -> bool:
         sig = signature(self.target)
