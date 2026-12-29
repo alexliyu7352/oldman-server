@@ -121,6 +121,23 @@ def test_static_file(static_file_directory, file_name):
     assert response.body == get_file_content(static_file_directory, file_name)
 
 
+def test_a_name_with_static_in_it(static_file_directory):
+    # name= takes the place of the route's name, not of that word in the
+    # application's or the blueprint's.
+    app = OldmanServer("static-site")
+    app.static("/files", static_file_directory, name="files")
+    bp = Blueprint("static_files", url_prefix="/bp")
+    bp.static("/files", static_file_directory, name="files")
+    app.blueprint(bp)
+
+    uris = [
+        app.url_for("static", name="files", filename="a"),
+        app.url_for("static", name="static_files.files", filename="a"),
+        app.url_for("static_files.static", name="files", filename="a"),
+    ]
+    assert uris == ["/files/a", "/bp/files/a", "/bp/files/a"]
+
+
 @pytest.mark.parametrize("file_name", ["test.file", "decode me.txt"])
 @pytest.mark.parametrize("base_uri", ["/static", "", "/dir"])
 def test_static_directory(file_name, base_uri, static_file_directory):

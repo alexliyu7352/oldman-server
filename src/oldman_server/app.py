@@ -1057,7 +1057,7 @@ class OldmanServer(
         if view_name.endswith(".static"):
             name = kwargs.pop("name", None)
             if name:
-                view_name = view_name.replace("static", name)
+                view_name = view_name.removesuffix("static") + name
             kw.update(name=view_name)
 
         route = self.router.find_route_by_view_name(view_name, **kw)
