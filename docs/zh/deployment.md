@@ -24,6 +24,8 @@
 
 多 worker 的服务在 unit 里设 `KillMode=mixed`：停止时 SIGTERM 只发给主进程，由主进程按顺序停止各 worker、等它们收尾后退出；主进程退出之后（或 `TimeoutStopSec` 到期时），systemd 再以 SIGKILL 结束剩下的进程。默认的 `control-group` 同时向每个进程发 SIGTERM：worker 照样只停止一次、照常收尾，但 `app.manager.manage()` 启动的进程等也同时各自停止，不再由主进程按顺序安排。`TimeoutStopSec`（默认 90 秒）要大于主进程强制结束 worker 的期限，即 2 × `GRACEFUL_SHUTDOWN_TIMEOUT` + 5 秒。
 
+用虚拟环境里的 Python 启动服务，例如 `ExecStart=/srv/myapp/.venv/bin/python app.py`，不要用 `uv run`。`uv run` 会留作父进程，并转发停止信号。在 `control-group` 下，一次停止会让主进程收到两次信号，第二次可能被当成要求立即结束：worker 被强制结束，处理中的请求中断，停止监听器不执行。
+
 ## worker 意外结束时
 
 服务 worker 没有被要求停止就结束时，主进程启动一个新的进程补上：被杀掉（如内存不足时被系统杀掉）、崩溃、应用里调用了 `sys.exit()` 或 `os._exit()`、单独收到停止信号。补上的进程沿用原来的名字与 worker 编号，因此 CPU 与 `NATIVE_WORKER_LISTEN` 地址不变。`oldman_server.root` 记一条 WARNING，写明哪个 worker、进程号、信号或退出码，以及多久之后补：

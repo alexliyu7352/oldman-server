@@ -24,6 +24,8 @@ Each worker is a process in which one thread runs Python code. The application's
 
 For a service with several workers, set `KillMode=mixed` in the unit: a stop then sends SIGTERM to the main process only, which stops the workers in order, waits for them to finish and exits; once it has exited (or when `TimeoutStopSec` expires), systemd ends the processes left with SIGKILL. The default `control-group` sends SIGTERM to every process at once: the workers still stop once and finish as usual, but processes started with `app.manager.manage()` and the like also stop on their own at the same time, outside the main process's order. `TimeoutStopSec` (90 s by default) must be longer than the time after which the main process kills workers, 2 × `GRACEFUL_SHUTDOWN_TIMEOUT` + 5 s.
 
+Start the service with the Python of its virtual environment, for example `ExecStart=/srv/myapp/.venv/bin/python app.py`, and not with `uv run`. `uv run` stays as the parent process and passes the stop signal on. With `control-group` the main process then gets the signal twice for one stop, and may take the second for a request to end at once: it kills the workers, so requests in progress are cut off and stop listeners do not run.
+
 ## When a worker ends
 
 The main process starts a replacement for a server worker that ends without having been told to: killed (by the system for lack of memory, say), crashed, ended by `sys.exit()` or `os._exit()` in the application, or stopped by a signal sent to it alone. The replacement has the same name and worker number, so it has the same CPUs and the same `NATIVE_WORKER_LISTEN` address. One WARNING in `oldman_server.root` gives the worker, its process ID, the signal or the exit code, and when the replacement starts:
