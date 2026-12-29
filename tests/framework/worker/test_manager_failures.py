@@ -1843,6 +1843,109 @@ def test_a_value_of_the_old_worker_does_not_undo_the_start_of_the_new_one(tmp_pa
     assert process.returncode == 0, output.decode()
 
 
+HANGS = """
+        from oldman_server.worker.manager import WorkerManager
+
+        WorkerManager.THRESHOLD = 50  # 5 seconds
+
+        @app.before_server_start
+        async def wait_for_the_database(app):
+            if app.m.name.startswith("Oldman-Server") and os.path.exists("away"):
+                print("hangs", os.getpid(), flush=True)
+                {wait}
+
+        @app.get("/pid")
+        async def pid(request):
+            return text(str(os.getpid()))
+"""
+
+
+def assert_answering(port: int, workers: set[int]) -> None:
+    """All of `workers` answer, and no other does; each request is on a
+    connection of its own."""
+    found, deadline = set(), time.monotonic() + 10
+    while len(found) < len(workers) and time.monotonic() < deadline:
+        for _ in range(40):
+            found.add(int(get(port, "/pid")))
+    assert found == workers
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+@pytest.mark.parametrize("again", ["", "zero_downtime=True"], ids=["restart", "zero-downtime"])
+def test_a_restart_ends_what_a_failed_zero_downtime_restart_left(tmp_path, again):
+    # The new worker does not come up in time, and the old one serves on. It
+    # stayed for good, beside that of the next restart, and answered with the
+    # old code.
+    process = start(tmp_path, READY + HANGS.format(wait="await asyncio.sleep(3600)") + f"""
+        @app.get("/restart/<name>")
+        async def restart(request, name):
+            options = dict(zero_downtime=True) if name == "zero" else dict({again})
+            app.m.restart("Oldman-Server-0-0", **options)
+            return text("ok")
+    """)
+    away = tmp_path / "away"
+    try:
+        output = read_until(process, b"ready Oldman", count=2)
+        port = port_of(tmp_path)
+        workers = dict(ready_workers(output))
+        old, other = workers["Oldman-Server-0-0 0"], workers["Oldman-Server-1-0 1"]
+        away.touch()
+        get(port, "/restart/zero")
+        output += read_until(process, b"has not started within 5s")
+        assert_answering(port, {old, other})
+        away.unlink()
+        get(port, "/restart/again")
+        output += read_until(process, b"ready Oldman")
+        new = ready_workers(output)[-1][1]
+        assert gone(old), output.decode()
+        hung = int(re.search(rb"hangs (\d+)", output)[1])
+        assert gone(hung, timeout=1), output.decode()
+        assert_answering(port, {new, other})
+        os.kill(process.pid, signal.SIGTERM)
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert b"Traceback" not in output and process.returncode == 0, output.decode()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_zero_downtime_restart_leaves_one_managed_process(tmp_path):
+    # It never acknowledges its start, so that the old one ran on beside it.
+    process = start(tmp_path, READY + """
+        import time
+
+        def job():
+            print("job", os.getpid(), flush=True)
+            time.sleep(3600)
+
+        @app.main_process_ready
+        async def manage(app):
+            app.manager.manage("Job", job, {}, transient=True)
+
+        @app.get("/restart")
+        async def restart(request):
+            app.m.restart(all_workers=True, zero_downtime=True)
+            return text("ok")
+    """)
+    try:
+        output = b""
+        while not (output.count(b"ready Oldman") == 2 and b"job " in output):
+            output += read_until(process, b"\n")
+        port = port_of(tmp_path)
+        get(port, "/restart")
+        while output.count(b"job ") < 2:
+            output += read_until(process, b"\n")
+        jobs = [int(pid) for pid in re.findall(rb"job (\d+)", output)]
+        assert gone(jobs[0]) and not gone(jobs[1], timeout=0.5), output.decode()
+        os.kill(process.pid, signal.SIGTERM)
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    assert process.returncode == 0, output.decode()
+
+
 @pytest.mark.parametrize("then", ["starts", "stops"])
 def test_a_replacement_that_the_system_does_not_start(tmp_path, then):
     # No memory for another process, say, which may be what ended the worker:

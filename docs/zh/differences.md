@@ -54,6 +54,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 
 - worker 启动期间收到 SIGTERM 时，主进程结束服务，而不是一直等待 worker 确认（Sanic 25.12.1 会空转；oldman 的 `_wait_for_ack`）。
 - worker 重启（`app.m.restart()`、自动重载、扩缩，包括零停机重启）进行中收到停止信号时，主进程在处理完手上这一步之后停止全部进程，包括重启刚启动的新进程与零停机重启还保留着的旧进程，然后退出；停止开始之后不再启动新进程。原版只停止信号到达那一刻的进程，重启出来的 worker 没人叫停，主进程就一直等着它。
+- `zero_downtime=True` 的重启在新 worker 启动完成后停止旧 worker，不论要多久。新 worker 在 `WorkerManager.THRESHOLD` 之内没有启动完成时，记一条 ERROR；之后再重启时停止这个新 worker，不带 `zero_downtime` 时连旧的一起停止（见[部署](deployment.md#worker-意外结束时)）。原版 Sanic 在一个线程里等 30 秒，然后以 `TimeoutError` 的 traceback 结束：旧 worker 与新 worker、以及之后每次重启的新 worker 一起继续服务，直到服务停止。`app.manager.manage(..., transient=True)` 启动的进程不报告启动完成，因此先停止旧的再启动新的；原版 Sanic 这样重启全部 worker 之后，它会一直运行两份。
 - worker 在已确认启动之后、开始服务之前失败（`after_server_start`，或原生主机启动失败）时，主进程结束服务，而不是把这条消息当作要重启的进程名、留下没有 worker 的主进程（oldman 的 `_handle_message`）。只有启动阶段的失败才结束服务：已经服务过的 worker 在停止时（重启、缩减）出错只记日志；重启的 worker 在确认之前失败（如 auto-reload 读到有语法错误的文件）时记一条错误，其他 worker 照常服务（与原版相同）。服务器启动失败时 `app.run()` 抛出异常（原版只记日志、正常返回，退出码 0）。
 - multiprocessing 的启动方式已被设为本包需要的那一种时不再报错（oldman 的 `prepare_process_context` 直接设 `START_METHOD_SET`）。
 - 服务器监听器成对执行：`before_server_start` 失败时仍执行 `after_server_stop`；`after_server_start` 失败时照常停止服务器并执行 `before_server_stop`、`after_server_stop`；`before_server_stop` 失败时清理与 `after_server_stop` 仍执行；失败最后照样抛出。同一进程里其他应用的监听器在服务器停止时也这样配对；它们失败时服务照常继续（与原版相同，但原版在失败之后不再执行它的停止监听器，错误也要到任务被回收时才显示）。监听器抛出的 `RuntimeError` 也不再被当成事件循环提前停止而吞掉或再执行一次。（oldman 的 `_services_*_server_*` 里的 except 清理）

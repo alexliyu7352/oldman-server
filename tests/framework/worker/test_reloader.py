@@ -1,17 +1,15 @@
 import re
 import signal
-import threading
 
 from asyncio import Event
 from logging import DEBUG
 from pathlib import Path
-from time import sleep
 from unittest.mock import Mock
 
 import pytest
 
 from oldman_server.app import OldmanServer
-from oldman_server.worker.constants import ProcessState, RestartOrder
+from oldman_server.worker.constants import RestartOrder
 from oldman_server.worker.loader import AppLoader
 from oldman_server.worker.process import WorkerProcess
 from oldman_server.worker.reloader import Reloader
@@ -91,14 +89,12 @@ def test_iter_files():
             [
                 "Restarting a process",
                 "Starting a process",
-                "Begin restart termination",
-                "Waiting for process to be acked",
-                "Process acked. Terminating",
+                "Terminating a replaced process",
             ],
         ),
     ),
 )
-def test_default_reload_shutdown_order(monkeypatch, caplog, order, expected):
+def test_default_reload_shutdown_order(caplog, order, expected):
     current_process = Mock()
     worker_process = WorkerProcess(
         lambda **_: current_process,
@@ -107,17 +103,12 @@ def test_default_reload_shutdown_order(monkeypatch, caplog, order, expected):
         lambda **_: ...,
         {},
         {},
+        slot=0,
     )
-
-    def start(self):
-        worker_process.set_state(ProcessState.ACKED)
-        self._target()
-
-    orig = threading.Thread.start
-    monkeypatch.setattr(threading.Thread, "start", start)
 
     with caplog.at_level(DEBUG):
         worker_process.restart(restart_order=order)
+        worker_process.stop_previous()  # the new one has acknowledged
 
     ansi = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
@@ -129,34 +120,6 @@ def test_default_reload_shutdown_order(monkeypatch, caplog, order, expected):
     assert debug == expected
     current_process.start.assert_called_once()
     current_process.terminate.assert_called_once()
-    monkeypatch.setattr(threading.Thread, "start", orig)
-
-
-def test_reload_delayed(monkeypatch):
-    WorkerProcess.THRESHOLD = 1
-
-    current_process = Mock()
-    worker_process = WorkerProcess(
-        lambda **_: current_process,
-        "Test",
-        "TST",
-        lambda **_: ...,
-        {},
-        {},
-    )
-
-    def start(self):
-        sleep(0.2)
-        self._target()
-
-    orig = threading.Thread.start
-    monkeypatch.setattr(threading.Thread, "start", start)
-
-    message = "Worker Test failed to come ack within 0.1 seconds"
-    with pytest.raises(TimeoutError, match=message):
-        worker_process.restart(restart_order=RestartOrder.STARTUP_FIRST)
-
-    monkeypatch.setattr(threading.Thread, "start", orig)
 
 
 @needs_alarm

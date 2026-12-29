@@ -371,27 +371,199 @@ def test_no_process_is_started_after_a_stop_signal(process_os_mock):
     process.start.assert_not_called()
 
 
-@patch("oldman_server.worker.process.os")
-def test_shutdown_stops_a_zero_downtime_restart_s_previous_process(process_os_mock, monkeypatch):
-    # The restart keeps the previous process until the new one acknowledges;
-    # a shutdown meanwhile stops it, and the restart's thread then leaves it.
+@pytest.fixture
+def restarted():
+    """A manager of one worker, the worker, its processes in their order, and
+    what says that the current one has acknowledged."""
+    processes = [Mock(pid=pid, name=str(pid)) for pid in range(1, 5)]
+    context = Mock()
+    context.Process.side_effect = processes
+    manager = WorkerManager(1, fake_serve, {}, context, (Mock(), Mock()), {})
+    (worker,) = manager.processes
+
+    def acknowledge(process=None):
+        (process or worker._current_process).acknowledged.value = 1
+        manager._sync_states()
+
+    return manager, worker, processes, acknowledge
+
+
+def stopped(processes) -> list[int]:
+    return [process.pid for process in processes if process.terminate.called]
+
+
+def test_a_zero_downtime_restart_stops_the_previous_process_later(restarted):
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    manager._sync_states()
+    assert worker.pid == 2 and stopped(processes) == []
+    acknowledge()
+    assert stopped(processes) == [1]
+    # The shutdown waits for it, and kills it with the others.
+    assert not worker.stopped() and worker.previous == processes[:1]
+
+
+def test_the_processes_that_restarts_have_stopped_are_dropped_as_they_end(restarted):
+    # Each holds two descriptors of the main process.
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    for former in processes[:3]:
+        manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+        acknowledge()
+        assert worker.previous == [former]
+        former.is_alive.return_value = False
+
+
+def test_another_zero_downtime_restart_keeps_the_process_that_serves(restarted):
+    # The first one's new process is still starting, or hangs.
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    assert worker.pid == 3 and stopped(processes) == [2]
+    acknowledge()
+    assert stopped(processes) == [1, 2]
+
+
+def test_a_zero_downtime_restart_keeps_a_process_that_is_still_starting(restarted):
+    # Of an ordinary restart just before. It serves until the new one does; its
+    # acknowledgement was taken for that of the new one.
+    manager, worker, processes, acknowledge = restarted
+    manager.restart()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    acknowledge(processes[1])
+    assert worker.pid == 3 and worker.state.name == "STARTED"
+    assert stopped(processes) == [1]
+    acknowledge()
+    assert stopped(processes) == [1, 2]
+
+
+def test_a_zero_downtime_restart_keeps_a_process_that_has_just_started(restarted):
+    # It has acknowledged, and the manager has not looked since.
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    processes[1].acknowledged.value = 1
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    assert worker.pid == 3 and stopped(processes) == []
+    acknowledge()
+    assert stopped(processes) == [1, 2]
+
+
+def test_a_replacement_leaves_the_process_that_is_kept(restarted):
+    # The new one of a zero-downtime restart acknowledges and ends at once.
+    manager, worker, processes, acknowledge = restarted
+    manager.monitor_subscriber.poll.return_value = False
+    acknowledge()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    processes[1].is_alive.return_value, processes[1].exitcode = False, 1
+    acknowledge()
+    manager._replace_ended()
+    assert worker.pid == 3 and stopped(processes) == []
+    acknowledge()
+    assert stopped(processes) == [1]
+
+
+def test_a_zero_downtime_restart_keeps_no_process_that_has_ended(restarted):
+    # Each held two descriptors until a new one had started.
+    manager, worker, processes, acknowledge = restarted
+    for former in processes[:3]:
+        former.is_alive.return_value = False
+        manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+        assert worker.previous == []
+
+
+def test_a_restart_stops_what_a_zero_downtime_restart_has_kept(restarted):
+    # It may hold what the new one needs to start.
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    manager.restart()
+    assert worker.pid == 3 and stopped(processes) == [1, 2]
+
+
+def test_a_zero_downtime_restart_does_not_keep_a_managed_process():
+    # It never acknowledges: both ran for good.
     old, new = Mock(pid=1), Mock(pid=2)
     context = Mock()
-    context.Process.side_effect = [old, new]
+    context.Process.side_effect = [Mock(pid=3), old, new, Mock(pid=4)]
     manager = WorkerManager(1, fake_serve, {}, context, (Mock(), Mock()), {})
-    waiting = []
-    monkeypatch.setattr(threading.Thread, "start", lambda thread: waiting.append(thread))
-    (process,) = manager.processes
-    process.restart(restart_order=RestartOrder.STARTUP_FIRST)
-    old.terminate.assert_not_called()
+    manager.manage("Job", fake_serve, {}, transient=True)
+    manager.restart(["Oldman-Job-0"], restart_order=RestartOrder.STARTUP_FIRST)
+    old.terminate.assert_called_once_with()
+    new.start.assert_called_once_with()
 
+
+@patch("oldman_server.worker.process.os")
+def test_shutdown_stops_a_zero_downtime_restart_s_previous_process(process_os_mock, restarted):
+    # The restart keeps the previous process until the new one acknowledges.
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
     manager.shutdown()
-
-    old.terminate.assert_called_once_with()
+    assert stopped(processes) == [1]
     process_os_mock.kill.assert_called_once_with(2, SIGTERM)
-    (thread,) = waiting
-    thread.run()  # returns at once: the shutdown took the previous process
-    old.terminate.assert_called_once_with()
+
+
+@posix_kill
+@patch("oldman_server.worker.manager.os")
+def test_kill_ends_the_processes_that_a_restart_has_replaced(os_mock, restarted):
+    # They finish their requests; a second stop signal waited for them.
+    os_mock.getpgid.return_value = os_mock.getpgrp.return_value = 5678
+    manager, worker, processes, acknowledge = restarted
+    manager.restart()
+    acknowledge()
+    manager.restart(restart_order=RestartOrder.STARTUP_FIRST)
+    with pytest.raises(ServerKilled):
+        manager.kill()
+    assert sorted(each.args for each in os_mock.kill.mock_calls) == [(1, SIGKILL), (2, SIGKILL), (3, SIGKILL)]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    now = Mock(return_value=1000.0)
+    monkeypatch.setattr("oldman_server.worker.manager.monotonic", now)
+    monkeypatch.setattr("oldman_server.worker.process.monotonic", now)
+    return now
+
+
+@pytest.mark.parametrize("order", RestartOrder)
+def test_a_restarted_worker_that_does_not_start_is_logged_once(restarted, clock, caplog, order):
+    manager, worker, processes, acknowledge = restarted
+    acknowledge()
+    manager.restart(restart_order=order)
+    before = stopped(processes)
+    for clock.return_value, lines in ((1030, 0), (1031, 1), (1100, 1)):
+        manager._sync_states()
+        manager._check_starts()
+        assert [record.levelno for record in caplog.records if record.levelno > INFO] == [ERROR] * lines
+    assert "Oldman-Server-0-0 [2] has not started within 30s" in caplog.text
+    assert worker.pid == 2 and stopped(processes) == before
+    # It was only slow.
+    acknowledge()
+    assert stopped(processes) == [1]
+
+
+@pytest.mark.parametrize("why", ["acknowledged", "raised", "stop", "managed"])
+def test_a_start_that_is_not_logged(restarted, clock, caplog, monkeypatch, why):
+    manager, worker, processes, acknowledge = restarted
+    if why == "managed":
+        acknowledge()
+        manager.manage("Job", fake_serve, {}, transient=True)
+        manager.restart(["Oldman-Job-0"])
+    else:
+        manager.restart()
+    if why == "acknowledged":
+        acknowledge()
+    elif why == "raised":
+        monkeypatch.setattr(manager, "THRESHOLD", 1000)
+    elif why == "stop":
+        manager._stop_requested = True
+    clock.return_value = 1031
+    manager._sync_states()
+    manager._check_starts()
+    assert "has not started" not in caplog.text
 
 
 class Slow:

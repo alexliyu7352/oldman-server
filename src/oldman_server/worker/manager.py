@@ -68,7 +68,7 @@ class WorkerManager:
     ```
     """
 
-    THRESHOLD = WorkerProcess.THRESHOLD
+    THRESHOLD = 300  # == 30 seconds
     MAIN_NAME = "Oldman-Main"
     # A server worker that ends is replaced at once; if its replacement ends
     # too, that one after 1 s, then 2 s, 4 s and so on up to REPLACE_DELAY_MAX,
@@ -366,6 +366,7 @@ class WorkerManager:
                 elif cycle is MonitorCycle.CONTINUE:
                     continue
                 self._sync_states()
+                self._check_starts()
                 self._check_health()
                 self._replace_ended()
                 self._cleanup_non_tracked_workers()
@@ -455,7 +456,8 @@ class WorkerManager:
         # (The pid of one that has ended may be another process's by now.)
         processes = [
             process
-            for process in chain(self.processes, self._leaving)
+            for worker in chain(self.processes, self._leaving)
+            for process in (worker, *worker.previous)
             if process.is_alive()
         ]
         if OS_IS_WINDOWS:
@@ -579,6 +581,7 @@ class WorkerManager:
                 )
             elif process.acknowledged and state < ProcessState.ACKED:
                 state = ProcessState.ACKED
+                process.stop_previous()
             if process.state is not state or (
                 shown.get("state"), shown.get("pid")
             ) != (state.name, process.pid):
@@ -616,7 +619,9 @@ class WorkerManager:
             ):
                 delay, ended = process.replace_delay, process._current_process
                 try:
-                    self.restart(process_names=[process.name])
+                    # Not a reason to stop one that a zero-downtime restart
+                    # has kept: it serves until this one does.
+                    self.restart([process.name], RestartOrder.STARTUP_FIRST)
                 except InterruptedError:  # the stop, on Windows
                     raise
                 except Exception:
@@ -630,6 +635,29 @@ class WorkerManager:
                     self._plan_replacement(process, False)
                 else:
                     process.replace_delay = delay
+
+    def _check_starts(self) -> None:
+        """Log a server worker that has not acknowledged its start within
+        THRESHOLD, which is also the limit for the start of the service. It is
+        left alone: it may only be slow."""
+        if self._stop_requested:
+            return
+        limit = self.THRESHOLD / 10
+        for process in list(self.transient_processes):
+            if (
+                process.slot is None
+                or process.state not in (ProcessState.STARTING, ProcessState.STARTED)
+                or process.started_at is None
+                or monotonic() - process.started_at <= limit
+            ):
+                continue
+            process.started_at = None  # logged once
+            error_logger.error(
+                "%s [%s] has not started within %gs. A process that it is to "
+                "replace with zero downtime has not been stopped. If its start "
+                "takes longer, raise WorkerManager.THRESHOLD (in units of 0.1 s).",
+                process.name, process.pid, limit,
+            )
 
     def _check_health(self) -> None:
         """Kill every acknowledged server worker whose event loop has been

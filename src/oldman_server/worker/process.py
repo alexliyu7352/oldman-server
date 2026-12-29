@@ -5,7 +5,6 @@ import os
 from collections.abc import MutableMapping
 from contextlib import suppress
 from datetime import datetime, timezone
-from functools import partial
 from inspect import signature
 from multiprocessing import Semaphore, current_process
 from multiprocessing.context import BaseContext
@@ -83,7 +82,6 @@ def _run(environment, worker_state, target, /, **kwargs):
 class WorkerProcess:
     """A worker process."""
 
-    THRESHOLD = 300  # == 30 seconds
     SERVER_LABEL = "Server"
     SERVER_IDENTIFIER = "Srv"
 
@@ -113,16 +111,18 @@ class WorkerProcess:
             self.worker_state[self.name] = {
                 "server": self.SERVER_LABEL in self.name
             }
-        # The processes zero-downtime restarts replaced, each kept until its
-        # replacement acknowledges; terminate() stops those still there.
+        # The processes zero-downtime restarts replace, each kept until a new
+        # one acknowledges (stop_previous()).
         self._previous: set[Any] = set()
-        # Those terminate() stopped: exit() waits for them too.
+        # Those that were stopped: exit() waits for them too.
         self._stopped_previous: list[Any] = []
         # When the manager starts, or has started, a replacement for a server
         # worker that ended (WorkerManager._plan_replacement), and how long
         # that waits; None for a process that is no replacement.
         self.replace_at = 0.0
         self.replace_delay: float | None = None
+        # Since when its start is watched (WorkerManager._check_starts).
+        self.started_at: float | None = None
         self.spawn()
 
     def set_state(self, state: ProcessState, force=False):
@@ -157,6 +157,7 @@ class WorkerProcess:
             for name in environment:
                 del os.environ[name]
         self.set_state(ProcessState.STARTED)
+        self.started_at = monotonic()
         if not self.worker_state[self.name].get("starts"):
             self.worker_state[self.name] = {
                 **self.worker_state[self.name],
@@ -178,15 +179,20 @@ class WorkerProcess:
         self.set_state(ProcessState.JOINED)
         self._current_process.join()
 
+    @property
+    def previous(self) -> list[Any]:
+        """The processes that restarts have replaced and that may still run."""
+        return [*self._previous, *self._stopped_previous]
+
     def stopped(self) -> bool:
-        """Whether the process, and the previous ones terminate() stopped,
-        have ended."""
+        """Whether the process, and the previous ones that were stopped, have
+        ended."""
         return not self.is_alive() and not any(
             previous.is_alive() for previous in self._stopped_previous
         )
 
     def kill(self):
-        """SIGKILL the process and the previous ones terminate() stopped."""
+        """SIGKILL the process and the previous ones that were stopped."""
         for process in (self._current_process, *self._stopped_previous):
             with suppress(AttributeError, ProcessLookupError, TypeError):
                 if process.is_alive():
@@ -204,7 +210,7 @@ class WorkerProcess:
 
     def exit(self, timeout: float = 10.0):
         """Wait up to `timeout` seconds for the process (and the previous ones
-        terminate() stopped) to end, then drop its shared state."""
+        that were stopped) to end, then drop its shared state."""
         deadline = monotonic() + timeout
         while not self.stopped() and monotonic() < deadline:
             sleep(0.1)
@@ -225,14 +231,7 @@ class WorkerProcess:
     def terminate(self):
         """Stop the process (gracefully: _stop_signal), and any previous
         process a zero-downtime restart still keeps."""
-        while self._previous:
-            try:
-                previous = self._previous.pop()
-            except KeyError:  # the restart's own thread took the last one
-                break
-            with suppress(AttributeError, ProcessLookupError):
-                _stop(previous)
-            self._stopped_previous.append(previous)
+        self.stop_previous()
         if self.state is not ProcessState.TERMINATED:
             logger.debug(
                 f"{Colors.BLUE}Terminating a process: "
@@ -273,23 +272,28 @@ class WorkerProcess:
             self.name,
             self.pid,
         )
+        # A zero-downtime restart keeps the current process until the new one
+        # acknowledges. Not one that has ended. Not one of manage(), which never
+        # acknowledges: the old and the new one would run for good. Nor one that
+        # has not done so yet while another is kept that serves.
+        keep = (
+            restart_order is RestartOrder.STARTUP_FIRST
+            and self.slot is not None
+            and self.is_alive()
+            and (
+                self.acknowledged
+                or not any(process.is_alive() for process in self._previous)
+            )
+        )
         self.set_state(ProcessState.RESTARTING, force=True)
         self.replace_delay = None
-        if restart_order is RestartOrder.SHUTDOWN_FIRST:
-            self._terminate_now()
-            # Kept until it ends: the shutdown waits for it and kills it if
-            # it does not stop (stopped(), kill()). One that has ended is
-            # dropped. So is one of which that is not true (its fork server was
-            # killed, and multiprocessing asks that): its pipe closes with the
-            # object, by which it learns that nobody watches it, and stops.
-            if self._current_process.pid is not None:
-                self._stopped_previous.append(self._current_process)
-            self._stopped_previous = [
-                process for process in self._stopped_previous if process.is_alive()
-            ]
+        if keep:
+            self._previous.add(self._current_process)
         else:
-            previous = self._current_process
-            self._previous.add(previous)
+            if restart_order is RestartOrder.SHUTDOWN_FIRST:
+                self.stop_previous()
+            self._terminate_now()
+            self._watch_stopped(self._current_process)
         if self._add_config():
             self.kwargs.update(
                 {"config": {k.upper(): v for k, v in kwargs.items()}}
@@ -299,9 +303,6 @@ class WorkerProcess:
             self.start()
         except AttributeError:
             raise RuntimeError("Restart failed")
-
-        if restart_order is RestartOrder.STARTUP_FIRST:
-            self._terminate_soon(previous)
 
         self.worker_state[self.name] = {
             **self.worker_state[self.name],
@@ -359,52 +360,34 @@ class WorkerProcess:
         )
         _stop(self._current_process)
 
-    def _terminate_soon(self, previous):
-        logger.debug(
-            f"{Colors.BLUE}Begin restart termination: "
-            f"{Colors.BOLD}{Colors.PINK}"
-            f"%s {Colors.BLUE}[%s]{Colors.END}",
-            self.name,
-            self._current_process.pid,
-        )
-        termination_thread = Thread(
-            target=partial(self._wait_to_terminate, previous)
-        )
-        termination_thread.start()
+    def stop_previous(self) -> None:
+        """Stop the processes that zero-downtime restarts have kept: a new one
+        has acknowledged, or the service or this worker is to stop."""
+        while self._previous:
+            previous = self._previous.pop()
+            logger.debug(
+                f"{Colors.BLUE}Terminating a replaced process: "
+                f"{Colors.BOLD}{Colors.PINK}"
+                f"%s {Colors.BLUE}[%s]{Colors.END}",
+                self.name,
+                previous.pid,
+            )
+            with suppress(AttributeError, ProcessLookupError):
+                _stop(previous)
+            self._watch_stopped(previous)
 
-    def _wait_to_terminate(self, previous):
-        """Stop `previous` once its replacement acknowledges, unless
-        terminate() stopped it first (the manager is shutting down)."""
-        logger.debug(
-            f"{Colors.BLUE}Waiting for process to be acked: "
-            f"{Colors.BOLD}{Colors.PINK}"
-            f"%s {Colors.BLUE}[%s]{Colors.END}",
-            self.name,
-            previous.pid,
-        )
-        misses = 0
-        while self.state is not ProcessState.ACKED:
-            if previous not in self._previous:
-                return
-            sleep(0.1)
-            misses += 1
-            if misses > self.THRESHOLD:
-                raise TimeoutError(
-                    f"Worker {self.name} failed to come ack within "
-                    f"{self.THRESHOLD / 10} seconds"
-                )
-        try:
-            self._previous.remove(previous)
-        except KeyError:  # terminate() took it meanwhile
-            return
-        logger.debug(
-            f"{Colors.BLUE}Process acked. Terminating: "
-            f"{Colors.BOLD}{Colors.PINK}"
-            f"%s {Colors.BLUE}[%s]{Colors.END}",
-            self.name,
-            previous.pid,
-        )
-        _stop(previous)
+    def _watch_stopped(self, process) -> None:
+        """Keep a process that was told to stop until it ends: the shutdown
+        waits for it and kills it if it does not stop (stopped(), kill()). Those
+        that have ended are dropped, with the descriptors they hold. So is one
+        of which that is not true (its fork server was killed, and
+        multiprocessing asks that): its pipe closes with the object, by which it
+        learns that nobody watches it, and stops."""
+        if process.pid is not None:
+            self._stopped_previous.append(process)
+        self._stopped_previous = [
+            each for each in self._stopped_previous if each.is_alive()
+        ]
 
     def _add_config(self) -> bool:
         sig = signature(self.target)

@@ -35,7 +35,8 @@ Oldman-Server-0-0 [4711] ended unexpectedly (SIGKILL): its replacement starts in
 ```
 
 - 第一次立即补。补上的进程又结束，或启动不了（如 `before_server_start` 要连接的数据库不可用、内存不够再开一个进程），下一次隔 1 秒，再下一次 2 秒、4 秒，直到 30 秒；补上的进程服务满一分钟后重新算起。其间其他 worker 照常服务，主进程也不会退出。
-- 不补的：`app.m.restart()`、`app.m.scale()`、自动重载、停止服务时结束的 worker；启动或重启时失败的 worker（如改动后的文件有语法错误）；`app.manager.manage()` 启动的进程；`zero_downtime=True` 的重启中新 worker 没能启动时，继续服务的旧 worker。遇到最后一种情况，排除错误后再调用一次 `app.m.restart()`。
+- 不补的：`app.m.restart()`、`app.m.scale()`、自动重载、停止服务时结束的 worker；启动或重启时失败的 worker（如改动后的文件有语法错误）；`app.manager.manage()` 启动的进程；`zero_downtime=True` 的重启中新 worker 没能启动时，继续服务的旧 worker。
+- `app.m.restart()` 或 `app.m.scale()` 启动的 worker 如果 30 秒内没有启动完成（`WorkerManager.THRESHOLD`，单位 0.1 秒），`oldman_server.error` 里有一条 ERROR，它之后仍可能启动完成。用 `zero_downtime=True` 重启时，在那之前不会停止旧 worker。新 worker 卡住或失败时，排除错误后再重启一次：`app.m.restart(zero_downtime=True)` 停止卡住的新 worker，旧 worker 保留到下一个启动完成；`app.m.restart()` 先停止这两个，新 worker 在等旧 worker 占用的东西时要用这种方式。新 worker 如果阻塞了自己的事件循环（没有 `await` 的调用一直不返回），就停不下来：要等那个调用返回，或者整个服务停止。
 - 要永久减少一个 worker，用 `app.m.scale()`。`app.stop(terminate=False)` 只停止调用它的那个 worker，它会被补上。
 - 单进程运行（`single_process=True`，或原生主机只有一个 worker）没有主进程来补，由 systemd 重启（`Restart=on-failure`）。
 
