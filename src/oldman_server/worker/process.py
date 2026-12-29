@@ -105,6 +105,11 @@ class WorkerProcess:
         self._previous: set[Any] = set()
         # Those terminate() stopped: exit() waits for them too.
         self._stopped_previous: list[Any] = []
+        # When the manager starts, or has started, a replacement for a server
+        # worker that ended (WorkerManager._plan_replacement), and how long
+        # that waits; None for a process that is no replacement.
+        self.replace_at = 0.0
+        self.replace_delay: float | None = None
         self.spawn()
 
     def set_state(self, state: ProcessState, force=False):
@@ -247,6 +252,7 @@ class WorkerProcess:
             self.pid,
         )
         self.set_state(ProcessState.RESTARTING, force=True)
+        self.replace_delay = None
         if restart_order is RestartOrder.SHUTDOWN_FIRST:
             self._terminate_now()
             # Kept until it ends: the shutdown waits for it and kills it if

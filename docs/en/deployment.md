@@ -24,7 +24,20 @@ Each worker is a process in which one thread runs Python code. The application's
 
 For a service with several workers, set `KillMode=mixed` in the unit: a stop then sends SIGTERM to the main process only, which stops the workers in order, waits for them to finish and exits; once it has exited (or when `TimeoutStopSec` expires), systemd ends the processes left with SIGKILL. The default `control-group` sends SIGTERM to every process at once: the workers still stop once and finish as usual, but processes started with `app.manager.manage()` and the like also stop on their own at the same time, outside the main process's order. `TimeoutStopSec` (90 s by default) must be longer than the time after which the main process kills workers, 2 × `GRACEFUL_SHUTDOWN_TIMEOUT` + 5 s.
 
-To have a worker whose event loop is blocked and no longer answering restarted automatically, set `WORKER_HEALTH_TIMEOUT` (see [Configuration](configuration.md#worker-health)).
+## When a worker ends
+
+The main process starts a replacement for a server worker that ends without having been told to: killed (by the system for lack of memory, say), crashed, ended by `sys.exit()` or `os._exit()` in the application, or stopped by a signal sent to it alone. The replacement has the same name and worker number, so it has the same CPUs and the same `NATIVE_WORKER_LISTEN` address. One WARNING in `oldman_server.root` gives the worker, its process ID, the signal or the exit code, and when the replacement starts:
+
+```
+Oldman-Server-0-0 [4711] ended unexpectedly (SIGKILL): its replacement starts in 0s
+```
+
+- The first replacement starts at once. If that one ends too, or does not start (the database that `before_server_start` connects to is down, say), the next starts after 1 second, then 2, 4 and so on up to 30 seconds. Once a replacement has served for a minute, the count starts again. The other workers go on serving meanwhile, and the main process does not end.
+- Not replaced: workers that `app.m.restart()`, `app.m.scale()`, auto-reload or the stop of the service end; workers that fail as they start or restart (a syntax error in a changed file, say); processes of `app.manager.manage()`.
+- To end one worker for good, use `app.m.scale()`.
+- A run in a single process (`single_process=True`, or one worker on the native host) has no main process that could do this. Have systemd restart it (`Restart=on-failure`).
+
+To have a worker whose event loop is blocked and no longer answering replaced as well, set `WORKER_HEALTH_TIMEOUT` (see [Configuration](configuration.md#worker-health)).
 
 ## Behind nginx
 

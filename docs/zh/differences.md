@@ -124,6 +124,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - `main_process_stop` 按注册的倒序执行，与其他停止事件相同（先建立的资源最后释放）；原版按注册顺序（它准备的倒序列表从未被用到）。
 - worker manager 用 SIGTERM 停止服务进程（停止服务、重启、缩减）与自动重载的进程，原版用 SIGINT：还在导入模块、尚未装好信号处理的 worker 因此安静结束，不再在导入的那一行抛 `KeyboardInterrupt`、打印回溯；装好之后两个信号的处理相同。`app.manager.manage()` 启动的进程仍收 SIGINT（`KeyboardInterrupt`），启动方式是 `fork` 时也一样。
 - `app.m.restart()` 换下的、`app.m.scale()` 减掉的 worker 进程，结束后就被回收；原版会留下僵尸进程，直到主进程再启动别的进程。
+- 没有被要求停止就结束的服务 worker（被杀掉、崩溃、`os._exit()`、单独收到停止信号）由主进程补上，见[部署](deployment.md#worker-意外结束时)。原版从此少一个 worker，日志里也没有任何消息（Sanic issue 3062）；只有一个 worker 时主进程仍在，连接一直等不到回答。
 - `RESPONSE_TIMEOUT` 只计到响应开始（流式响应的第一次发送）为止，之后不再计时；原版在两次发送之间计时，慢慢发送的流式响应（如 SSE）会被切断。请求方不接收响应时，一次写出等待超过 `KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT` 就断开连接，handler 像请求方断开时一样被取消；原版的 asyncio 服务器没有这个期限。两种服务器相同。
 - `RESPONSE_TIMEOUT = 0`（或 `None`）表示不限（见[配置](configuration.md#框架的设置)）。原版设为 `0` 时，运行超过约 0.1 秒的 handler 都以 503 结束；设为 `None` 时，连接的计时器抛 `TypeError`，这条连接的各项超时都不再生效（Sanic issue 2489）。
 - asyncio 服务器上，读得慢的请求方也能收到完整的响应：请求方取走之后响应才算结束，每取走 1 MiB，写出的期限（`KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT`）就重新计算（原生主机上，完整的响应正文每 1 MiB 重新计算，流式响应的每一段各有一个期限）。Windows 的系统把每次写出整块收下，不告知请求方读取了多少。因此期限只用于等待前一次写出的那些写出，一次写完的响应不会因期限被切断，`KEEP_ALIVE_TIMEOUT` 从系统收下响应时开始计算。原版写完就算响应结束：还在接收的请求方，连接会在 `KEEP_ALIVE_TIMEOUT` 之后被当作闲置切断；带 `Connection: close` 时，在最后一次写出的 5 秒后切断。

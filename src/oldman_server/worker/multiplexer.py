@@ -151,8 +151,9 @@ class WorkerMultiplexer:
     def startup_failed(self):
         """Report a start that failed after this worker acknowledged it
         (after_server_start, or the native host): the manager ends the
-        service, as when a worker fails before acknowledging."""
-        self._monitor_publisher.send("__STARTUP_FAILED__")
+        service, as when a worker fails before acknowledging, unless this one
+        replaces a worker that ended."""
+        self._monitor_publisher.send(f"__STARTUP_FAILED__:{self.pid}")
 
     @property
     def pid(self) -> int:

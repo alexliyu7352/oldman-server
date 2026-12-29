@@ -30,7 +30,7 @@ It is the server and the core of the [oldman](https://github.com/alexliyu7352/ol
 - **Standard CPython**: runs on the official Python 3.12, 3.13 and 3.14, without the free-threaded build or PyPy.
 - **Answers from the C++ layer**: fixed responses registered with `add_fixed_response()` and responses cached by `@native_cache()` are served without running Python code.
 - **Full asynchronous semantics**: every request runs in its own asyncio Task, with contextvars, cancellation, timeouts and backpressure.
-- **Process management**: a built-in worker manager with zero-downtime restarts, scaling at run time, detection of stuck workers, CPU pinning and connection balancing between workers.
+- **Process management**: a built-in worker manager with zero-downtime restarts, scaling at run time, replacement of workers that crash, detection of stuck workers, CPU pinning and connection balancing between workers.
 - **Background tasks**: `app.tasks` runs coroutines once or for as long as the server does, starts them again after an error, and lets one-off tasks finish when the server stops.
 - **Built-in CORS, HEAD and OPTIONS**: CORS headers are added by the server itself, with policies for the application, a blueprint or a single route. Every route answers HEAD and OPTIONS.
 - **Prebuilt packages**: wheels for Linux x86_64 and aarch64. macOS and Windows install a pure Python version for local development.

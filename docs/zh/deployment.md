@@ -24,7 +24,20 @@
 
 多 worker 的服务在 unit 里设 `KillMode=mixed`：停止时 SIGTERM 只发给主进程，由主进程按顺序停止各 worker、等它们收尾后退出；主进程退出之后（或 `TimeoutStopSec` 到期时），systemd 再以 SIGKILL 结束剩下的进程。默认的 `control-group` 同时向每个进程发 SIGTERM：worker 照样只停止一次、照常收尾，但 `app.manager.manage()` 启动的进程等也同时各自停止，不再由主进程按顺序安排。`TimeoutStopSec`（默认 90 秒）要大于主进程强制结束 worker 的期限，即 2 × `GRACEFUL_SHUTDOWN_TIMEOUT` + 5 秒。
 
-要让事件循环被阻塞而不再应答的 worker 自动重启，设 `WORKER_HEALTH_TIMEOUT`（见[配置](configuration.md#worker-存活监视)）。
+## worker 意外结束时
+
+服务 worker 没有被要求停止就结束时，主进程启动一个新的进程补上：被杀掉（如内存不足时被系统杀掉）、崩溃、应用里调用了 `sys.exit()` 或 `os._exit()`、单独收到停止信号。补上的进程沿用原来的名字与 worker 编号，因此 CPU 与 `NATIVE_WORKER_LISTEN` 地址不变。`oldman_server.root` 记一条 WARNING，写明哪个 worker、进程号、信号或退出码，以及多久之后补：
+
+```
+Oldman-Server-0-0 [4711] ended unexpectedly (SIGKILL): its replacement starts in 0s
+```
+
+- 第一次立即补。补上的进程又结束，或启动不了（如 `before_server_start` 要连接的数据库不可用），下一次隔 1 秒，再下一次 2 秒、4 秒，直到 30 秒；补上的进程服务满一分钟后重新算起。其间其他 worker 照常服务，主进程也不会退出。
+- 不补的：`app.m.restart()`、`app.m.scale()`、自动重载、停止服务时结束的 worker；启动或重启时失败的 worker（如改动后的文件有语法错误）；`app.manager.manage()` 启动的进程。
+- 要永久减少一个 worker，用 `app.m.scale()`。
+- 单进程运行（`single_process=True`，或原生主机只有一个 worker）没有主进程来补，由 systemd 重启（`Restart=on-failure`）。
+
+要让事件循环被阻塞而不再应答的 worker 也被替换，设 `WORKER_HEALTH_TIMEOUT`（见[配置](configuration.md#worker-存活监视)）。
 
 ## 放在 nginx 之后
 

@@ -58,7 +58,7 @@
 |---|---|---|
 | `WORKER_HEALTH_TIMEOUT` | 不设（不监视） | 秒数，至少 1：worker 的事件循环这么久没有心跳，worker manager 就重启它；不设或 `0` 不监视 |
 
-每个 worker 在自己的事件循环上每 `WORKER_HEALTH_TIMEOUT` ÷ 4 秒（至少 0.5 秒）把单调时钟写进主进程分配的共享内存。执行不让出的代码（同步的 IO、死循环、长时间的计算）阻塞事件循环时，心跳停止。worker manager 发现某个已确认启动的 worker 超过期限没有心跳，在 `oldman_server.root` 记一条 WARNING（worker 名与多久没有心跳），先让它把各线程的调用栈写到它自己的 stderr（faulthandler，信号 SIGUSR2；应用在 `before_server_start` 里为该信号设置的处理函数也会被调用），约 0.2 秒后以 SIGKILL 结束它，再经与 `app.m.restart()` 相同的路径启动替换的进程。不是优雅停止：它的事件循环已经阻塞超过期限，上面的请求都已停住，而有自己 shard 线程的 worker 还会继续接受连接却不再回答，所以立即结束它。扩容、重启后的 worker 确认启动之后自动受监视；启动中、重启中的 worker 不检查；服务开始停止之后不再重启任何进程。只监视 worker manager 管理的服务 worker：单进程运行没有 worker manager，不监视；`app.manager.manage()` 启动的进程也不在其内。原生主机与 asyncio 服务器的 worker 相同。
+每个 worker 在自己的事件循环上每 `WORKER_HEALTH_TIMEOUT` ÷ 4 秒（至少 0.5 秒）把单调时钟写进主进程分配的共享内存。执行不让出的代码（同步的 IO、死循环、长时间的计算）阻塞事件循环时，心跳停止。worker manager 发现某个已确认启动的 worker 超过期限没有心跳，在 `oldman_server.root` 记一条 WARNING（worker 名与多久没有心跳），先让它把各线程的调用栈写到它自己的 stderr（faulthandler，信号 SIGUSR2；应用在 `before_server_start` 里为该信号设置的处理函数也会被调用），约 0.2 秒后以 SIGKILL 结束它，再照 worker 意外结束时的做法补上（见[部署](deployment.md#worker-意外结束时)）。不是优雅停止：它的事件循环已经阻塞超过期限，上面的请求都已停住，而有自己 shard 线程的 worker 还会继续接受连接却不再回答，所以立即结束它。扩容、重启后的 worker 确认启动之后自动受监视；启动中、重启中的 worker 不检查；服务开始停止之后不再重启任何进程。只监视 worker manager 管理的服务 worker：单进程运行没有 worker manager，不监视；`app.manager.manage()` 启动的进程也不在其内。原生主机与 asyncio 服务器的 worker 相同。
 
 ## CORS
 

@@ -683,3 +683,102 @@ def test_server_workers_stop_on_sigterm_and_managed_processes_on_sigint(os_mock:
     assert sorted(os_mock.kill.call_args_list) == [
         call(1234, SIGTERM), call(5678, SIGINT), call(9012, SIGTERM),
     ]
+
+
+def ended_workers(monkeypatch, managed=()):
+    """A manager with one server worker that serves, and the clock."""
+    clock = Mock(return_value=1000.0)
+    monkeypatch.setattr("oldman_server.worker.manager.monotonic", clock)
+    context = Mock()
+    context.Process.side_effect = lambda **_: Mock(pid=next(pids), exitcode=None)
+    pids = iter(range(1, 100))
+    sub = Mock()
+    sub.poll.return_value = False
+    manager = WorkerManager(1, fake_serve, {}, context, (Mock(), sub), {})
+    for name in managed:
+        manager.manage(name, fake_serve, {}, transient=True)
+    for process in manager.processes:
+        acknowledge(manager, process)
+    return manager, clock
+
+
+def acknowledge(manager, process):
+    manager.worker_state[process.name] = {**manager.worker_state[process.name], "state": "ACKED"}
+    manager._sync_states()
+
+
+def end(process, exitcode=1):
+    process._current_process.is_alive.return_value = False
+    process._current_process.exitcode = exitcode
+
+
+def test_the_delay_of_a_replacement_grows_until_one_lasts(monkeypatch):
+    manager, clock = ended_workers(monkeypatch)
+    (process,) = manager.processes
+    delays = []
+
+    def replaced_after():
+        former, since = process.pid, clock.return_value
+        manager._sync_states()
+        assert process.state.name == manager.worker_state[process.name]["state"] == "RESTARTING"
+        manager._replace_ended()
+        while process.pid == former:
+            clock.return_value += 0.5
+            manager._replace_ended()
+        return clock.return_value - since
+
+    for _ in range(8):
+        end(process)
+        delays.append(replaced_after())
+        if len(delays) % 2:  # whether it had come up makes no difference
+            acknowledge(manager, process)
+    assert delays == [0, 1, 2, 4, 8, 16, 30, 30]
+    # A start that takes long is none that lasts.
+    clock.return_value += manager.REPLACE_STEADY
+    end(process)
+    assert replaced_after() == 30
+    acknowledge(manager, process)
+    clock.return_value += manager.REPLACE_STEADY
+    end(process)
+    assert replaced_after() == 0
+    assert (process.name, process.slot) == ("Oldman-Server-0-0", 0)
+
+
+def test_only_a_server_worker_that_served_is_replaced(monkeypatch):
+    manager, _ = ended_workers(monkeypatch, managed=("Custom",))
+    server, custom = manager.processes
+    end(custom)
+    manager._sync_states()
+    manager._replace_ended()
+    assert (custom.pid, custom.state.name) == (2, "FAILED")
+    # In a restart that was asked for, it ends before it has acknowledged.
+    server.restart()
+    end(server)
+    manager._sync_states()
+    manager._replace_ended()
+    assert (server.pid, server.state.name) == (3, "FAILED")
+
+
+@pytest.mark.parametrize("stop", ("signal", "message"))
+def test_a_worker_that_ends_with_the_service_is_not_replaced(monkeypatch, stop):
+    manager, _ = ended_workers(monkeypatch)
+    (process,) = manager.processes
+    end(process, 0)
+    if stop == "signal":
+        manager.shutdown_signal(SIGTERM, None)
+    else:  # app.stop() in the worker: not read yet
+        manager.monitor_subscriber.poll.return_value = True
+    manager._sync_states()
+    manager._replace_ended()
+    assert (process.pid, process.state.name) == (1, "ACKED")
+
+
+def test_no_replacement_starts_after_a_stop_signal(monkeypatch):
+    manager, clock = ended_workers(monkeypatch)
+    (process,) = manager.processes
+    end(process)
+    manager._sync_states()
+    manager.shutdown_signal(SIGTERM, None)
+    clock.return_value += 60
+    manager._replace_ended()
+    assert process.pid == 1

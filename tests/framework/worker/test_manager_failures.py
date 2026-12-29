@@ -1449,7 +1449,9 @@ def test_a_restarted_worker_that_fails_to_start_leaves_the_others(tmp_path):
     ))
     process = subprocess.Popen(
         [sys.executable, "run.py"],
-        cwd=tmp_path, env={**os.environ, "PYTHONPATH": str(tmp_path)},
+        cwd=tmp_path,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(
+            [str(tmp_path), *filter(None, [os.environ.get("PYTHONPATH")])])},
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
     )
     try:
@@ -1464,6 +1466,8 @@ def test_a_restarted_worker_that_fails_to_start_leaves_the_others(tmp_path):
             os.killpg(process.pid, signal.SIGKILL)
     assert "failed after acknowledging" not in text
     assert "failed to start" in text
+    # Nothing starts it again until the file is mended and it is restarted.
+    assert text.count("SyntaxError: expected import failure") == 1, text
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the native host is Linux only")
@@ -1603,3 +1607,98 @@ def test_a_worker_that_was_replaced_or_scaled_away_is_reaped(tmp_path, change):
         if process.poll() is None:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
+
+
+READY = """
+        from oldman_server.native.cpus import worker_number
+
+        @app.after_server_start
+        async def ready(app):
+            print("ready", app.m.name, worker_number(), os.getpid(), flush=True)
+"""
+
+
+def ready_workers(output: bytes) -> list[tuple[str, int]]:
+    """What READY printed: each worker's name and number, and its pid."""
+    return [(name.decode(), int(pid))
+            for name, pid in re.findall(rb"ready (\S+ \d+) (\d+)", output)]
+
+
+@pytest.mark.parametrize("end, how", [
+    ("os.kill(os.getpid(), 9)", "SIGKILL"),
+    ("os.kill(os.getpid(), 15)", "exit code 0"),  # stops as it does at a restart
+    ("os._exit(3)", "exit code 3"),
+])
+def test_a_worker_that_ends_is_replaced(tmp_path, end, how):
+    ended = tmp_path / "ended"
+    process = start(
+        tmp_path,
+        READY + f"""
+        @app.after_server_start
+        async def end_once(app):
+            def end():
+                {end}
+
+            if app.m.name == "Oldman-Server-0-0" and not os.path.exists({str(ended)!r}):
+                open({str(ended)!r}, "w").close()
+                asyncio.get_running_loop().call_later(0.5, end)
+        """,
+    )
+    try:
+        output = read_until(process, b"ready Oldman", count=3)
+        # Every process gets the signal: the workers end, some of them perhaps
+        # before the main process has begun the stop, and none is replaced.
+        os.killpg(process.pid, signal.SIGTERM)
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    text = output.decode()
+    first, *_, last = [pid for name, pid in ready_workers(output) if name == "Oldman-Server-0-0 0"]
+    assert first != last and len(ready_workers(output)) == 3, text
+    assert f"Oldman-Server-0-0 [{first}] ended unexpectedly ({how}): its replacement starts in 0s" in text
+    assert text.count("ended unexpectedly") == 1, text
+    assert process.returncode == 0, text
+
+
+@pytest.mark.parametrize("listener, failure", [
+    ("before_server_start", "raise RuntimeError('expected failure')"),
+    ("after_server_start", "raise RuntimeError('expected failure')"),
+    ("after_server_start", "os._exit(3)"),
+])
+def test_a_replacement_that_ends_is_tried_again_later(tmp_path, listener, failure):
+    # The database that a worker needs to start is away, say. The other worker
+    # serves on, and the delay grows: a start costs CPU, and fills the log.
+    ended, back = tmp_path / "ended", tmp_path / "back"
+    process = start(
+        tmp_path,
+        READY + f"""
+        @app.{listener}
+        async def fail(app):
+            if (app.m.name == "Oldman-Server-0-0" and os.path.exists({str(ended)!r})
+                    and not os.path.exists({str(back)!r})):
+                {failure}
+
+        @app.after_server_start
+        async def end_once(app):
+            if app.m.name == "Oldman-Server-0-0" and not os.path.exists({str(ended)!r}):
+                open({str(ended)!r}, "w").close()
+                asyncio.get_running_loop().call_later(0.5, os._exit, 1)
+        """,
+    )
+    try:
+        output = read_until(process, b"its replacement starts in 2s")
+        back.touch()
+        (other,) = [pid for name, pid in ready_workers(output) if name == "Oldman-Server-1-0 1"]
+        os.kill(other, 0)  # it is there
+        ready = len(ready_workers(output))
+        while len(ready_workers(output)) == ready:
+            output += read_until(process, b"ready Oldman")
+        os.kill(process.pid, signal.SIGTERM)
+        output += finish(process).encode()
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+    text = output.decode()
+    assert re.findall(r"its replacement starts in (\S+)s", text) == ["0", "1", "2"], text
+    assert process.returncode == 0, text

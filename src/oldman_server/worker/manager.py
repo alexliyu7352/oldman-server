@@ -33,6 +33,13 @@ else:
     SIGKILL = SIGINT
 
 
+def _how_it_ended(exitcode: int | None) -> str:
+    if exitcode is not None and exitcode < 0:
+        with suppress(ValueError):  # a signal without a name
+            return Signals(-exitcode).name
+    return f"exit code {exitcode}"
+
+
 class MonitorCycle(IntEnum):
     BREAK = auto()
     CONTINUE = auto()
@@ -63,6 +70,11 @@ class WorkerManager:
 
     THRESHOLD = WorkerProcess.THRESHOLD
     MAIN_NAME = "Oldman-Main"
+    # A server worker that ends is replaced at once; if its replacement ends
+    # too, that one after 1 s, then 2 s, 4 s and so on up to REPLACE_DELAY_MAX,
+    # until one has served for REPLACE_STEADY seconds.
+    REPLACE_DELAY_MAX = 30.0
+    REPLACE_STEADY = 60.0
 
     def __init__(
         self,
@@ -346,6 +358,7 @@ class WorkerManager:
                     continue
                 self._sync_states()
                 self._check_health()
+                self._replace_ended()
                 self._cleanup_non_tracked_workers()
                 # Reaps every child that has ended: also those a restart or a
                 # smaller scale left, which are in no worker any more.
@@ -369,7 +382,9 @@ class WorkerManager:
                 return
             if self.monitor_subscriber.poll(0.1):
                 monitor_msg = self.monitor_subscriber.recv()
-                if monitor_msg not in ("__TERMINATE_EARLY__", "__STARTUP_FAILED__"):
+                if not isinstance(monitor_msg, str) or not monitor_msg.startswith(
+                    ("__TERMINATE_EARLY__", "__STARTUP_FAILED__")
+                ):
                     self.monitor_publisher.send(monitor_msg)
                     continue
                 misses = self.THRESHOLD
@@ -535,15 +550,59 @@ class WorkerManager:
             if process.state == ProcessState.RESTARTING:
                 continue
             if not process.is_alive():
+                acked = state == ProcessState.ACKED.name
+                if process.slot is not None and (
+                    acked or process.replace_delay is not None
+                ):
+                    # Not when it is part of the service's stop: a signal
+                    # reaches the workers too, and app.stop() has sent its
+                    # message before the worker ends.
+                    if not self._stop_requested and not self.monitor_subscriber.poll():
+                        self._plan_replacement(process, acked)
+                    continue
                 state = "FAILED" if process.exitcode else "COMPLETED"
             if state and process.state.name != state:
                 process.set_state(ProcessState[state], True)
 
+    def _plan_replacement(self, process: WorkerProcess, acked: bool = True) -> None:
+        """Have _replace_ended() start a server worker again, which ended or
+        was killed though nothing asked it to stop. One that fails as it first
+        starts, or in a restart that was asked for, does not come here: it
+        would fail again until the program is mended."""
+        now = monotonic()
+        if process.replace_delay is None or (
+            acked and now - process.replace_at >= self.REPLACE_STEADY
+        ):
+            delay = 0.0
+        else:
+            delay = min(2 * process.replace_delay or 1.0, self.REPLACE_DELAY_MAX)
+        logger.warning(
+            "%s [%s] ended unexpectedly (%s): its replacement starts in %gs",
+            process.name, process.pid, _how_it_ended(process.exitcode), delay,
+        )
+        process.set_state(ProcessState.RESTARTING, True)
+        process.replace_delay = delay
+        process.replace_at = now + delay
+
+    def _replace_ended(self) -> None:
+        """Start the replacements that are due, through the restart path of
+        app.m.restart(): of the same name and worker number."""
+        for process in list(self.transient_processes):
+            if self._stop_requested:
+                return
+            if (
+                process.state is ProcessState.RESTARTING
+                and monotonic() >= process.replace_at
+            ):
+                delay = process.replace_delay
+                self.restart(process_names=[process.name])
+                process.replace_delay = delay
+
     def _check_health(self) -> None:
         """Kill every acknowledged server worker whose event loop has been
         silent past WORKER_HEALTH_TIMEOUT, after it has written its threads'
-        stacks to its stderr, and start its replacement through the restart
-        path of app.m.restart(). Not a graceful stop: its loop has been blocked
+        stacks to its stderr, and have it replaced as one that ended
+        (_plan_replacement). Not a graceful stop: its loop has been blocked
         longer than the timeout, every request on it is stalled, and with
         shard threads of its own it would keep taking connections that it
         never answers. Workers still starting or restarting are not checked,
@@ -577,7 +636,7 @@ class WorkerManager:
                     "; the stacks of its threads were written to its stderr"
                     if dumped else "",
                 )
-                self.restart(process_names=[process.name])
+                self._plan_replacement(process)
 
     def _cleanup_non_tracked_workers(self) -> None:
         to_remove = [
@@ -596,10 +655,21 @@ class WorkerManager:
             if message == "__TERMINATE__":
                 self._handle_terminate()
                 return MonitorCycle.BREAK
-            elif message == "__STARTUP_FAILED__":
+            elif isinstance(message, str) and message.startswith("__STARTUP_FAILED__"):
                 # A worker whose start failed after it acknowledged it
                 # (after_server_start, or its native host): wait_for_ack did
                 # not see this.
+                pid = message.partition(":")[2]
+                if any(
+                    str(process.pid) == pid and process.replace_delay is not None
+                    for process in self.transient_processes
+                ):
+                    error_logger.error(
+                        "The replacement of a worker process failed to start; "
+                        "the other workers go on serving. Please solve the "
+                        "error above."
+                    )
+                    return MonitorCycle.CONTINUE
                 error_logger.error(
                     "A worker process failed after acknowledging its startup "
                     "(in after_server_start or starting its server). Shutting "
