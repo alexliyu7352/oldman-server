@@ -147,7 +147,8 @@ class Http(Stream, metaclass=TouchUpMeta):
                 if self.stage is Stage.HANDLER and not self.upgrade_websocket:
                     raise ServerError("Handler produced no response")
 
-                if self.stage is Stage.RESPONSE:
+                # (After a WebSocket there is no response to end.)
+                if self.stage is Stage.RESPONSE and self.response is not None:
                     await self.response.send(end_stream=True)
                     # (The handler may have stopped waiting for its last send.)
                     await self._taken()
@@ -167,7 +168,12 @@ class Http(Stream, metaclass=TouchUpMeta):
                 )
                 self.exception = None
                 self.keep_alive = False
-                await self.error_response(e)
+                if e is exc and self.stage is Stage.RESPONSE and self.response is None:
+                    # Of websocket.handler.before: reported as any other error
+                    # there, then the connection closes.
+                    await self.protocol.app.handle_exception(self.request, e)
+                else:
+                    await self.error_response(e)
             except Exception as e:
                 # Write an error response
                 await self.error_response(e)

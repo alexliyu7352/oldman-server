@@ -9,6 +9,7 @@ from websockets.server import ServerProtocol
 from websockets.typing import Subprotocol
 
 from oldman_server.exceptions import OldmanServerException
+from oldman_server.http import Stage
 from oldman_server.log import access_logger, websockets_logger
 from oldman_server.request import Request
 from oldman_server.server import HttpProtocol
@@ -159,6 +160,14 @@ class WebSocketProtocol(HttpProtocol):
                 rbody += resp.body
                 rbody += b"\r\n\r\n"
             await super().send(rbody)
+            # The connection is the WebSocket's now, as on the native host: a
+            # response made before is dropped, none can start, and what limits
+            # the time of a request ends.
+            request.reset_response()
+            self._http.stage = Stage.RESPONSE
+            if self._callback_check_timeouts:
+                self._callback_check_timeouts.cancel()
+            websockets_logger.debug("Handling websocket. Timeouts disabled.")
         else:
             raise OldmanServerException(resp.body, resp.status_code)
         self.websocket = WebsocketImplProtocol(

@@ -16,11 +16,13 @@ import pytest
 
 from websockets.asyncio.client import connect
 from websockets.exceptions import ConnectionClosed, ConnectionClosedError, ConnectionClosedOK
-from websockets.frames import Frame, Opcode
+from websockets.frames import Close, Frame, Opcode
 from websockets.protocol import State
 from websockets.server import ServerProtocol
 
 from oldman_server import OldmanServer, Websocket
+from oldman_server.native import native_server
+from oldman_server.response import text
 
 
 def websocket_tasks():
@@ -30,6 +32,14 @@ def websocket_tasks():
         for task in asyncio.all_tasks()
         if task.get_coro().__qualname__.startswith("WebsocketImplProtocol.")
     )
+
+
+def connection_tasks():
+    """The tasks of the asyncio server's connections."""
+    return [
+        task for task in asyncio.all_tasks()
+        if task.get_coro().__qualname__.endswith(".connection_task")
+    ]
 
 
 async def until(condition, timeout=3.0):
@@ -781,6 +791,118 @@ async def test_sending_after_the_peer_closed_is_not_a_handler_error():
         await asyncio.sleep(0.3)
         assert await until(lambda: not websocket_tasks()), websocket_tasks()
     assert app.ctx.events == ["echo a"]
+
+
+def frame(opcode, data, mask=False):
+    return Frame(opcode, data).serialize(mask=mask)
+
+
+def closing(code):
+    """The server's closing frame with that code and no reason."""
+    return frame(Opcode.CLOSE, Close(code, "").serialize())
+
+
+async def bytes_after_the_101(port):
+    """All that the server sends once it has switched to the WebSocket, until
+    the connection ends, to a client that answers the closing handshake."""
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    writer.write(
+        b"GET /ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+        b"Sec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )
+    try:
+        head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 3)
+        assert head.startswith(b"HTTP/1.1 101 ")
+        received = b""
+        with contextlib.suppress(ConnectionResetError):
+            while data := await asyncio.wait_for(reader.read(65536), 3):
+                if not received:
+                    writer.write(frame(Opcode.CLOSE, Close(1000, "").serialize(), mask=True))
+                received += data
+        return received
+    finally:
+        writer.close()
+
+
+async def fails(request, ws):
+    raise ValueError("the handler")
+
+
+async def responds(request, ws):
+    await request.respond(text("an HTTP response"))
+
+
+async def streams_a_response(request, ws):
+    with pytest.raises(RuntimeError, match="already started"):
+        response = await request.respond()
+        await response.send("an HTTP response")
+    await ws.send("goes on")
+
+
+async def greets(request, ws):
+    await ws.send("hi")
+
+
+@pytest.mark.parametrize(
+    "handler, fails_in, expected",
+    [
+        (greets, "before", closing(1001)),
+        (fails, "exception", closing(1000)),
+        (responds, None, closing(1000)),
+        (streams_a_response, None, frame(Opcode.TEXT, b"goes on") + closing(1000)),
+        (greets, "middleware", frame(Opcode.TEXT, b"hi") + closing(1000)),
+    ],
+    ids=["before_signal", "exception_signal", "respond", "send", "middleware"],
+)
+async def test_no_http_response_enters_a_websocket(handler, fails_in, expected):
+    # Whatever tries to answer the request once it is a WebSocket: the client
+    # gets its frames only, and the connection ends.
+    app = OldmanServer("WsNoHttpResponse")
+    app.websocket("/ws")(handler)
+    app.ctx.handled = []
+
+    @app.exception(Exception)
+    async def handle(request, exception):
+        app.ctx.handled.append(exception)
+        return text("an error page", 500)
+
+    if fails_in == "middleware":
+
+        @app.on_request
+        async def answers(request):
+            await request.respond(text("an HTTP response"))  # not sent yet
+
+    elif fails_in:
+
+        @app.signal(f"websocket.handler.{fails_in}")
+        async def failing(**_):
+            raise ValueError("the signal")
+
+    async with app.async_test_client as client:
+        assert await bytes_after_the_101(client.port) == expected
+        assert await until(lambda: not connection_tasks()), connection_tasks()
+    assert app.ctx.handled == []
+
+
+async def test_the_write_deadline_of_a_response_is_not_for_a_websocket():
+    # (The native host has one for whatever it writes.)
+    app = OldmanServer("WsSlowReader")
+    if native_server(app.config):
+        pytest.skip("the asyncio server's timeouts")
+    app.config.KEEP_ALIVE_TIMEOUT = app.config.GRACEFUL_TCP_CLOSE_TIMEOUT = 0.1
+
+    @app.websocket("/large")
+    async def large(request, ws):
+        for _ in range(8):  # more than the system's buffers hold
+            await ws.send(bytes(1 << 21))
+
+    async with app.async_test_client as client:
+        async with connect(f"ws://127.0.0.1:{client.port}/large", max_size=None) as ws:
+            ws.transport.pause_reading()
+            await asyncio.sleep(0.8)
+            ws.transport.resume_reading()
+            for _ in range(8):
+                assert len(await ws.recv()) == 1 << 21
 
 
 SERVER = textwrap.dedent(
