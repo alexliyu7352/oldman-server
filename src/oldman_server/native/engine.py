@@ -444,7 +444,9 @@ class Engine:
         # a request's (call_soon's default, where a request's answer schedules
         # them): the requests they start take their copies of it.
         self._call_soon = functools.partial(self._loop.call_soon, context=contextvars.copy_context())
-        self._batch_streams = set()  # its requests that have streamed: their answers follow in the queue
+        # Requests with pieces of a streamed response in _application_returns:
+        # an answer of theirs follows there, not in its slot.
+        self._batch_streams = set()
         self._inline = None  # the handler the shard calls directly (see _start)
         self._application_error_handler = application_error_handler
         self.application_connections = (application_connections
@@ -775,7 +777,7 @@ class Engine:
             # During the shard's direct call for this request, its answer is to
             # follow the pieces through the queue.
             _native.inline_streamed(item[0])
-        elif self._undelivered:
+        elif self._batch is not None:
             self._batch_streams.add(item[0])
         self._application_returns.append(item)
         if not self._application_flush_scheduled:
@@ -784,14 +786,18 @@ class Engine:
 
     def _flush_application(self):
         self._application_flush_scheduled = False
-        if self._undelivered:
+        batches = self._batch is not None and self._reactor_fd >= 0
+        if self._undelivered and self._application_returns:
             # Before the answers here: some are for requests of the batch.
             self._deliver()
+        elif batches:
+            self._native.deliver(False)  # the answers that came after their batches
         if self._application_returns:
             # The list stays one object: the native finish appends to it (see
             # _serving_applications).
             batch = self._application_returns.copy()
             self._application_returns.clear()
+            self._batch_streams.clear()
             # User-field validation is per response at the native boundary.
             # One bad reply becomes an empty 500 without dropping its siblings.
             # The framework host writes HTTP/1.1 itself, including 204/304.
@@ -807,13 +813,13 @@ class Engine:
                     self._native.turn()
                 else:
                     self._pump()
+        elif batches:
+            self._pump()  # the requests that came with those answered
 
     def _deliver(self):
         """The connections of the batch go on: the answers are written together,
-        and requests without one yet wait as queued ones do."""
+        and requests without one yet are answered after it."""
         self._undelivered = False
-        if self._batch_streams:
-            self._batch_streams.clear()
         self._native.deliver(True)
 
     def _schedule_batch(self):
@@ -936,8 +942,8 @@ class Engine:
 
     def _application_finished(self, request_id, shard, result, request=None):
         """A served request's bookkeeping, and its answer queued (None: the
-        handler streamed its response), or kept with the connection when
-        `request` still waits for its batch (_deliver_batch)."""
+        handler streamed its response), or kept with the connection when that
+        waits for `request` in its slot (same-thread mode)."""
         # The coroutine owns its bookkeeping, so no per-Task done callback is
         # scheduled. A Task cancelled before its first step never runs this;
         # _reap_unstarted_application covers that case where it is cancelled.
@@ -953,11 +959,14 @@ class Engine:
         terminal = self._application_terminal
         if terminal and request_id in terminal:
             terminal.discard(request_id)  # already answered natively
-        elif result is not None and (request is None or request_id in self._batch_streams
-                                     or not request.answer(result)):
-            # _queue_application_result, inlined on this per-request path.
-            self._application_returns.append((request_id, shard, *result))
-            if not self._application_flush_scheduled:
+        elif result is not None:
+            if request is not None and request_id not in self._batch_streams and (kept := request.answer(result)):
+                flush = kept == _native.ANSWERED_FLUSH
+            else:
+                # _queue_application_result, inlined on this per-request path.
+                self._application_returns.append((request_id, shard, *result))
+                flush = True
+            if flush and not self._application_flush_scheduled:
                 self._application_flush_scheduled = True
                 self._call_soon(self._flush_application)
         self._decision_stats["python_application_finished"] += 1

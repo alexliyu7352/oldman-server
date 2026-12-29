@@ -6,6 +6,7 @@ from contextlib import asynccontextmanager
 import contextvars
 import faulthandler
 import os
+import random
 import socket
 import subprocess
 import sys
@@ -18,6 +19,7 @@ from oldman_server import OldmanServer
 from oldman_server.native import _native, engine as api, native_cache
 from oldman_server.native.host import serve
 from oldman_server.response import empty, json, raw, text
+from probes.sanic_spike.run import quiescent
 from test_http import free_port
 
 GET = "GET {} HTTP/1.1\r\nHost: x\r\n\r\n"
@@ -136,6 +138,14 @@ async def serving(app, peers, *, backlog=64, batch_time=60, **server):
         finally:
             for connection in connections:
                 connection.sock.close()
+
+
+@pytest.fixture
+def ends():
+    """A stop that waits for ever holds the loop's thread: no timeout of the loop ends it."""
+    faulthandler.dump_traceback_later(20, exit=True)
+    yield
+    faulthandler.cancel_dump_traceback_later()
 
 
 def run(scenario):
@@ -415,9 +425,15 @@ def test_what_follows_on_a_connection_is_served_whatever_the_limit(backlog):
     run(scenario)
 
 
-def test_every_kind_of_answer():
+@pytest.mark.parametrize("waits", [False, True])
+def test_every_kind_of_answer(waits):
     async def scenario():
-        app = make_app()
+        app = make_app(f"native_batch_kinds_{waits}")
+
+        if waits:
+            @app.on_request
+            async def wait(request):
+                await asyncio.sleep(.002)
 
         @app.get("/headers")
         async def headers(request):
@@ -458,6 +474,8 @@ def test_every_kind_of_answer():
             assert others[3][0] == 500
             assert others[4][0::2] == (200, b"last")
             assert ran(engine, [6])
+            if waits:
+                return
             # Of these only the large, the streamed ones took the queue: the
             # answers with headers of their own do not.
             before = engine.server_stats()["decision_return_items"]
@@ -567,6 +585,291 @@ def test_a_peer_that_leaves_cancels_its_handler():
     run(scenario)
 
 
+def test_requests_that_wait_are_answered_without_the_queue():
+    # Those of one turn of the loop together, as those of a batch are.
+    async def scenario():
+        app = make_app("native_batch_waits")
+
+        @app.get("/fails/<name>")
+        async def fails(request, name):
+            await app.ctx.release.wait()
+            raise LookupError(name)
+
+        @app.exception(LookupError)
+        async def failed(request, error):
+            return text(str(error), 404)
+
+        async with serving(app, 5) as (engine, peers):
+            stats = engine.server_stats()
+            before = stats["decision_return_items"], stats["decision_return_batches"]
+            for _ in range(2):  # the second time on the same connections
+                app.ctx.release.clear()
+                for i, peer in enumerate(peers):
+                    peer.send(f"/later/{i}" if i else "/fails/0")
+                async with asyncio.timeout(5):
+                    while engine.server_stats()["pending_decisions"] < 5:
+                        await asyncio.sleep(.001)
+                assert engine.server_stats()["active_requests"] == 5
+                app.ctx.release.set()
+                assert await bodies(peers) == [(200 if i else 404, str(i).encode()) for i in range(5)]
+            stats = await quiescent(engine)
+            assert (stats["decision_return_items"], stats["decision_return_batches"]) == before
+            assert stats["python_application_started"] == stats["python_application_finished"] == 10
+            assert not engine._application_tasks
+    run(scenario)
+
+
+@pytest.mark.parametrize("answer", ["error", "own", "none"])
+def test_a_handler_that_waits_past_the_response_timeout(answer):
+    # It is cancelled, and its answer is the connection's last, whatever it is;
+    # without one the host answers after two more seconds.
+    async def scenario():
+        app = make_app(f"native_batch_timeout_{answer}")
+        app.ctx.done = asyncio.Event()
+
+        @app.get("/wait")
+        async def wait(request):
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                if answer == "error":
+                    raise
+                if answer == "none":
+                    try:
+                        await asyncio.sleep(10)
+                    except asyncio.CancelledError:
+                        app.ctx.done.set()  # the host has answered
+                return text("own")
+
+        async with serving(app, 2, decision_timeout_ms=100) as (engine, peers):
+            peers[0].send("/wait", "/now/never")
+            status, headers, body = await peers[0].response()
+            assert ("connection", "close") in headers
+            assert (status, body == b"own") == {"error": (503, False), "own": (200, True), "none": (504, False)}[answer]
+            assert await peers[0].response() is None
+            assert engine.server_stats()["decision_timeouts"] == 1 and not app.ctx.seen
+            if answer == "none":  # what it answers then goes nowhere
+                await app.ctx.done.wait()
+            peers[1].send("/now/on")
+            assert await bodies(peers[1:]) == [(200, b"on")]
+            await quiescent(engine)
+            assert not engine._application_tasks
+    run(scenario)
+
+
+def test_an_answer_that_the_last_deadline_overtakes():
+    # The host answers 504 while the handler's answer lies in the slot, before
+    # Python has had it written: the connection goes on once, not for each.
+    async def scenario():
+        app = make_app("native_batch_overtaken")
+
+        @app.get("/wait")
+        async def wait(request):
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                await asyncio.sleep(1.8)  # the host answers 2 seconds after the timeout
+                engine._flush_application = held_back
+                return text("too late")
+
+        def held_back():
+            del engine._flush_application
+            deadline = time.monotonic() + 1
+            while engine.server_stats()["pending_decisions"] and time.monotonic() < deadline:
+                engine._native.turn()
+            overtaken.append(engine.server_stats()["pending_decisions"])
+            engine._flush_application()
+
+        overtaken = []
+        async with serving(app, 2, decision_timeout_ms=100) as (engine, peers):
+            peers[0].send("/wait", "/now/never")
+            assert (await peers[0].response())[0] == 504
+            assert await peers[0].response() is None
+            assert overtaken == [0]
+            peers[1].send("/now/on", "/now/again")
+            assert await bodies([peers[1]] * 2) == [(200, b"on"), (200, b"again")]
+            stats = await quiescent(engine)
+            assert stats["active_requests"] == 0 and app.ctx.seen == ["on", "again"]
+    run(scenario)
+
+
+@pytest.mark.parametrize("answers", [False, True])
+def test_a_peer_that_leaves_while_its_handler_waits(answers):
+    async def scenario():
+        app = make_app(f"native_batch_leaves_{answers}")
+        cancelled = []
+
+        @app.get("/wait")
+        async def wait(request):
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.append(request.path)
+                if answers:
+                    return text("to nobody")
+                raise
+
+        async with serving(app, 3) as (engine, peers):
+            peers[0].send("/wait", "/now/never")
+            peers[1].send("/later/stays")
+            async with asyncio.timeout(5):
+                while engine.server_stats()["pending_decisions"] < 2:
+                    await asyncio.sleep(.001)
+                peers[0].sock.close()
+                while engine.server_stats()["connections_open"] > 2:
+                    await asyncio.sleep(.001)
+            assert cancelled == ["/wait"] and len(engine._application_tasks) == 1
+            app.ctx.release.set()
+            peers[2].send("/now/on")
+            assert await bodies(peers[1:]) == [(200, b"stays"), (200, b"on")]
+            assert app.ctx.seen == ["stays", "on"]
+            await quiescent(engine)
+    run(scenario)
+
+
+@pytest.mark.parametrize("waits", [False, True])
+@pytest.mark.parametrize("fails", ["raises", "sends_too_much"])
+def test_a_stream_that_fails_in_the_step_it_began(waits, fails):
+    # What was sent goes out, then the connection ends: its error is no answer.
+    async def scenario():
+        app = make_app(f"native_batch_fails_{waits}_{fails}")
+
+        @app.get("/stream")
+        async def stream(request):
+            if waits:
+                await asyncio.sleep(.002)
+            response = await request.respond(headers={"Content-Length": "4"})
+            await response.send(b"ab")
+            if fails == "raises":
+                raise LookupError
+            await response.send(b"cdefgh")
+
+        async with serving(app, 1) as (engine, [peer]):
+            peer.send("/stream", "/now/never")
+            received = b""
+            while data := await asyncio.to_thread(peer.sock.recv, 65536):
+                received += data
+            head, _, body = received.partition(b"\r\n\r\n")
+            assert head.startswith(b"HTTP/1.1 200 ") and body == b"ab" and not app.ctx.seen
+            await quiescent(engine)
+    run(scenario)
+
+
+def test_a_handler_that_goes_on_after_its_stream():
+    # The next request of its connection waits already as it ends.
+    async def scenario():
+        app = make_app("native_batch_goes_on")
+        ended = asyncio.Event()
+
+        @app.get("/stream")
+        async def stream(request):
+            await asyncio.sleep(.002)
+            response = await request.respond(headers={"Content-Length": "4"})
+            await response.send(b"abcd")
+            await response.eof()
+            while not app.ctx.seen:
+                await asyncio.sleep(.001)
+            ended.set()
+
+        async with serving(app, 1) as (engine, [peer]):
+            for _ in range(2):
+                app.ctx.release.clear()
+                app.ctx.seen.clear()
+                ended.clear()
+                peer.send("/stream", "/later/next", "/now/last")
+                assert (await peer.response())[2] == b"abcd"
+                await ended.wait()
+                await asyncio.sleep(.01)
+                assert app.ctx.seen == ["next"] and len(engine._application_tasks) == 1
+                app.ctx.release.set()
+                assert await bodies([peer, peer]) == [(200, b"next"), (200, b"last")]
+    run(scenario)
+
+
+@pytest.mark.parametrize("stops", [False, True])
+def test_a_mixed_load(stops, ends):
+    # Answers at once and after a wait, bodies, streams, timeouts and peers that
+    # leave, on connections that send several requests at a time; the server
+    # stops in the middle of it, or not.
+    async def scenario():
+        app = make_app(f"native_batch_mixed_{stops}")
+
+        @app.route("/<how>/<name>", methods=["GET", "POST"])
+        async def handle(request, how, name):
+            if how == "turn":
+                await asyncio.sleep(0)
+            elif how in ("wait", "stream", "large"):
+                await asyncio.sleep(random.random() * .004)
+            elif how == "never":
+                await asyncio.Future()
+            if how == "stream":
+                response = await request.respond(headers={"X-Name": name})
+                await response.send(name)
+                await asyncio.sleep(0)
+                await response.send(request.body)
+                return await response.eof()
+            return raw(name.encode() + request.body + b"-" * (40000 if how == "large" else 0))
+
+        async def client(number, port):
+            try:
+                await requests(number, port)
+            except (OSError, asyncio.IncompleteReadError):
+                assert stops and (engine._closed or engine._draining)  # cut off, or refused
+
+        async def requests(number, port):
+            hows = random.Random(number)
+            for turn in range(12):
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                expected = []
+                for i in range(hows.randrange(1, 12)):
+                    how = hows.choice(["once", "turn", "wait", "wait", "wait", "stream", "large"])
+                    name, body = f"{number}.{turn}.{i}", b"+" * hows.choice([0, 0, 7, 3000])
+                    head = f"POST /{how}/{name} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n"
+                    writer.write(head.encode() + body)
+                    expected.append((how, name.encode() + body))
+                end = hows.choice(["close", "leave", "never"])
+                if end == "never" and number % 4 == 0:
+                    writer.write(GET.format("/never/x").encode())
+                for how, body in expected[:len(expected) // 2 if end == "leave" else None]:
+                    head = await reader.readuntil(b"\r\n\r\n")
+                    if stops and engine._closed and head.startswith(b"HTTP/1.1 503"):
+                        return
+                    assert head.startswith(b"HTTP/1.1 200")
+                    if how == "stream":
+                        pieces = b""
+                        while size := int(await reader.readuntil(b"\r\n"), 16):
+                            pieces += await reader.readexactly(size + 2)
+                            pieces = pieces[:-2]
+                        await reader.readuntil(b"\r\n")
+                        assert pieces == body
+                    else:
+                        size = int(head.lower().split(b"content-length: ")[1].split(b"\r\n")[0])
+                        assert size == len(body) + (40000 if how == "large" else 0)
+                        assert (await reader.readexactly(size)).rstrip(b"-") == body
+                if end == "never" and number % 4 == 0:
+                    last = await reader.read()
+                    assert last.startswith(b"HTTP/1.1 503") or stops and not last
+                writer.close()
+
+        async with serving(app, 0, decision_timeout_ms=300) as (engine, _):
+            port = engine.config.server.http_port
+            async with asyncio.TaskGroup() as clients:
+                for number in range(40):
+                    clients.create_task(client(number, port))
+                if stops:
+                    await asyncio.sleep(.1)
+                    assert engine._application_tasks
+                    await engine.drain_applications(.02)
+                    await engine.aclose()
+            async with asyncio.timeout(5):
+                while engine.server_stats()["connections_open"] or engine._application_tasks:
+                    await asyncio.sleep(.001)
+            stats = engine.server_stats()
+            assert stats["active_requests"] == stats["reserved_bytes"] == stats["pending_decisions"] == 0
+            assert stats["python_application_started"] == stats["python_application_finished"]
+    run(scenario)
+
+
 @pytest.mark.parametrize("when", ["before", "during"])
 def test_a_stop_with_requests_in_a_batch(when):
     async def scenario():
@@ -595,14 +898,6 @@ def test_a_stop_with_requests_in_a_batch(when):
     run(scenario)
 
 
-@pytest.fixture
-def ends():
-    """A stop that waits for ever holds the loop's thread: no timeout of the loop ends it."""
-    faulthandler.dump_traceback_later(20, exit=True)
-    yield
-    faulthandler.cancel_dump_traceback_later()
-
-
 def test_a_closing_engine_refuses_the_batch():
     async def scenario():
         app = make_app("native_batch_closed")
@@ -623,10 +918,11 @@ def test_a_closing_engine_refuses_the_batch():
     run(scenario)
 
 
-@pytest.mark.parametrize("state", ["taken", "running"])
+@pytest.mark.parametrize("state", ["taken", "running", "waiting", "answered"])
 def test_a_stop_settles_what_a_batch_holds(state, ends):
     # The shard stops between taking the requests and going on with their
-    # connections: Python has not begun them, or their handlers wait.
+    # connections: Python has not begun them, or their handlers wait, also when
+    # the batch has gone on without them, or their answers are to be written.
     async def scenario():
         app = make_app(f"native_batch_{state}")
         async with serving(app, 2) as (engine, peers):
@@ -638,6 +934,13 @@ def test_a_stop_settles_what_a_batch_holds(state, ends):
             else:
                 engine._pump()
             assert len(app.ctx.seen) == (0 if state == "taken" else 2)
+            if state in ("waiting", "answered"):
+                engine._deliver()
+                assert engine.server_stats()["pending_decisions"] == 2
+            if state == "answered":
+                app.ctx.release.set()
+                while engine._application_tasks:
+                    await asyncio.sleep(0)
             assert engine.server_stats()["active_requests"] == 2
             started = time.monotonic()
             engine._native.stop_server(engine._server_generation)
@@ -652,14 +955,20 @@ def test_a_stop_settles_what_a_batch_holds(state, ends):
     run(scenario)
 
 
-def test_an_answer_of_a_batch_while_the_server_drains():
+@pytest.mark.parametrize("target", ["/now/last", "/later/last"])
+def test_an_answer_of_a_batch_while_the_server_drains(target):
     async def scenario():
-        app = make_app("native_batch_drain")
+        app = make_app(f"native_batch_drain{target[1:4]}")
         async with serving(app, 1) as (engine, [peer]):
-            peer.send("/now/last")
+            peer.send(target)
             time.sleep(.02)
-            engine._native.poll()  # taken: the drain leaves the connection open
+            if target == "/now/last":
+                engine._native.poll()  # taken: the drain leaves the connection open
+            else:
+                engine._pump()
+                engine._deliver()
             engine._native.drain_server(engine._server_generation)
+            app.ctx.release.set()
             status, headers, body = await peer.response()
             assert (status, body) == (200, b"last") and ("connection", "close") in headers
             assert await peer.response() is None

@@ -29,11 +29,13 @@ using InlineCall = int (*)(const ServerConfig& config, RequestEvent& event, Requ
 // connection. The shard hands over every complete request of one poll
 // (BatchTake); Python then runs them one after the other and answers in the
 // slots, and the shard resumes the connections together (NetworkServer::
-// deliver). A request Python has not answered by then goes on as a queued one.
+// deliver). A request whose handler waits for something is answered there too,
+// later: `late` is set when its batch goes on without it.
 struct BatchSlot {
     // taken: Python has not started it; running: it has, without an answer;
-    // refused: Python will not answer it.
-    enum State { taken, running, answered, refused } state = taken;
+    // refused: Python will not answer it; queued: what came first was not an
+    // answer in the slot (a streamed or a large response, a deadline, a stop).
+    enum State { taken, running, answered, refused, queued } state = taken;
     const ServerConfig* config = nullptr;
     // The answer: its body (smaller than a separate write is worth) keeps its
     // capacity from request to request; its headers are `lines` or `headers`.
@@ -48,6 +50,15 @@ struct BatchSlot {
     void release() {
         if (holder) *holder = nullptr;
         holder = nullptr;
+    }
+    // Where an answer after the batch puts the slot, for the next deliver.
+    std::vector<BatchSlot*>* late = nullptr;
+    // Python has written the answer. Whether it is the first since the last
+    // deliver, for which Python has to ask.
+    bool answer() {
+        if (late) late->push_back(this);
+        state = answered;
+        return late && late->size() == 1;
     }
     // The suspended connection: its Asio handler.
     alignas(void*) unsigned char handler[2 * sizeof(void*)];
@@ -352,7 +363,7 @@ public:
     void drain();
     std::vector<RequestEvent> drain(size_t count);
     void resolve_batch(std::vector<RequestDecision> decisions);
-    // Resumes the connections of the batch Python has run (BatchSlot).
+    // Resumes the connections whose requests Python has answered (BatchSlot).
     void deliver(bool unanswered);
     bool has_events() const;
     bool running() const;

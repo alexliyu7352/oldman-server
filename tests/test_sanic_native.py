@@ -173,7 +173,7 @@ def test_native_sanic_drops_reply_after_native_deadline_and_recovers():
         app = OldmanServer("native_batch_late", configure_logging=False)
         @app.get("/")
         async def handler(req):
-            for _ in range(2):  # its answer takes the queue in the same-thread mode too
+            for _ in range(2):  # its answer needs the flush in the same-thread mode too
                 await asyncio.sleep(0)
             return text("ok")
         cfg = config(application_dispatch_all=True, decision_timeout_ms=100)

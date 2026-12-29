@@ -124,8 +124,8 @@ public:
     // returns whether there are requests to drain.
     bool turn() { return p->turn(); }
     // Same-thread mode: resumes the connections whose requests Python has
-    // answered (BatchSlot), which write the answers; also those it has only
-    // started (`unanswered`), which then wait as queued requests do.
+    // answered (BatchSlot), which write the answers. `unanswered`: the batch
+    // goes on without those it has only started, which are answered later.
     void deliver(bool unanswered) { p->deliver(unanswered); }
     // Whether a started server takes Python's answers.
     bool serving() const { return p->serving(); }

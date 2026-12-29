@@ -207,7 +207,7 @@ struct ApplicationRequest {
 // pybind11's type lookups, instance registry and call dispatcher.
 struct RequestObject {
     PyObject_HEAD
-    probe::BatchSlot* slot;  // where to answer while its connection waits for the batch
+    probe::BatchSlot* slot;  // where to answer while its connection waits for that (also after the batch)
     // The body of a request of a batch, made as it came (value.body is empty
     // then), and how much there is room for in it; null for another's.
     PyObject* body;
@@ -890,62 +890,65 @@ const std::string* prepared_lines(PyObject* headers) {
     return known.emplace(Py_NewRef(headers), std::move(lines)).first->second.get();
 }
 
-// Whether a request's connection waits for the batch, and an answer with this
+// Whether a request's connection waits in its slot, and an answer with this
 // body goes there: a large one is written from its own buffer.
 bool answers_slot(const probe::BatchSlot* slot, PyObject* body) {
     return slot && slot->state == probe::BatchSlot::running && PyBytes_CheckExact(body)
            && PyBytes_GET_SIZE(body) < 16384;
 }
 
-// Answers a request whose connection waits for the batch, in its slot; false
-// when it does not, or the answer is not valid (it goes through the queue).
+// Where an answer went: through the queue (still to be done); into its slot,
+// where its batch finds it; or there after its batch, as the first since the
+// Engine's last flush, which one has to be scheduled for.
+enum class Answered { no, yes, flush };
+
+// Answers a request whose connection waits in its slot; `no` when it does not,
+// or the answer is not valid (it goes through the queue).
 // cors: its CORS policy, as RequestDecision::cors.
-bool answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers, unsigned cors) {
-    if (!answers_slot(slot, body)) return false;
+Answered answer_slot(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers, unsigned cors) {
+    if (!answers_slot(slot, body)) return Answered::no;
     probe::RequestDecision decision{};
     try {
         if (!checked_http_response_fields(status, body, headers, slot->config->max_response_bytes, decision,
                                           slot->config->inline_bytes_headers,
                                           slot->config->application_dispatch_all, false))
-            return false;
+            return Answered::no;
+        slot->code = decision.code;
+        slot->cors = cors;
+        slot->body = std::move(decision.body);
+        slot->headers = std::move(decision.headers);
+        slot->lines = nullptr;
+        return slot->answer() ? Answered::flush : Answered::yes;
     } catch (...) {
         PyErr_Clear();  // raised again where the queue checks it
-        return false;
+        return Answered::no;
     }
-    slot->code = decision.code;
-    slot->cors = cors;
-    slot->body = std::move(decision.body);
-    slot->headers = std::move(decision.headers);
-    slot->lines = nullptr;
-    slot->state = probe::BatchSlot::answered;
-    return true;
 }
 
 // The same for request_sanic_finish, which has checked the status and the
 // body, with the headers of a content type _sent_content_type keeps.
-bool answer_slot_prepared(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers,
-                          unsigned cors) {
-    if (!answers_slot(slot, body)) return false;
+Answered answer_slot_prepared(probe::BatchSlot* slot, PyObject* status, PyObject* body, PyObject* headers,
+                              unsigned cors) {
+    if (!answers_slot(slot, body)) return Answered::no;
     const long code = PyLong_AsLong(status);
-    const std::string* lines = nullptr;
     try {  // the caller is a C function: out of memory must not go through it
-        lines = prepared_lines(headers);
-        if (!lines || code > 599) return false;
+        const auto* lines = prepared_lines(headers);
+        if (!lines || code > 599) return Answered::no;
         slot->body.assign(PyBytes_AS_STRING(body), static_cast<size_t>(PyBytes_GET_SIZE(body)));
+        slot->code = static_cast<int>(code);
+        slot->cors = cors;
+        slot->lines = lines;
+        return slot->answer() ? Answered::flush : Answered::yes;
     } catch (...) {
         PyErr_Clear();
-        return false;
+        return Answered::no;
     }
-    slot->code = static_cast<int>(code);
-    slot->cors = cors;
-    slot->lines = lines;
-    slot->state = probe::BatchSlot::answered;
-    return true;
 }
 
 // request.answer((status, body, headers[, cors << 8, -1])): answer_slot, for
-// Engine._application_finished. False for another kind of decision, and for one
-// with a length of its own.
+// Engine._application_finished: 0 when the queue is to take it (also another
+// kind of decision, and one with a length of its own), or ANSWERED_FLUSH when a
+// flush is to be scheduled for it.
 PyObject* request_answer(PyObject* self, PyObject* result) {
     const Py_ssize_t size = PyTuple_CheckExact(result) ? PyTuple_GET_SIZE(result) : 0;
     unsigned cors = 0;
@@ -954,13 +957,13 @@ PyObject* request_answer(PyObject* self, PyObject* result) {
         const long length = PyLong_AsLong(PyTuple_GET_ITEM(result, 4));
         PyErr_Clear();  // both are ints, from _with_cors and _cached
         if (kind < 0 || kind > INT_MAX || (kind & 0xff) != probe::DecisionKind::complete || length != -1)
-            Py_RETURN_FALSE;
+            return PyLong_FromLong(long(Answered::no));
         cors = static_cast<unsigned>(kind >> 8);
     } else if (size != 3) {
-        Py_RETURN_FALSE;
+        return PyLong_FromLong(long(Answered::no));
     }
-    return PyBool_FromLong(answer_slot(reinterpret_cast<RequestObject*>(self)->slot, PyTuple_GET_ITEM(result, 0),
-                                       PyTuple_GET_ITEM(result, 1), PyTuple_GET_ITEM(result, 2), cors));
+    return PyLong_FromLong(long(answer_slot(reinterpret_cast<RequestObject*>(self)->slot, PyTuple_GET_ITEM(result, 0),
+                                            PyTuple_GET_ITEM(result, 1), PyTuple_GET_ITEM(result, 2), cors)));
 }
 
 // Engine._application_finished(id, shard, (status, body, headers), request),
@@ -980,14 +983,18 @@ int settle(probe::BatchSlot* slot, PyObject* id, PyObject* shard, PyObject* stat
         return -1;
     const int answered = discard(application.terminal);  // already answered natively
     if (answered < 0) return -1;
-    if (!answered && !(kept && answer_slot_prepared(slot, status, body, headers, cors))
-            && !answer_slot(slot, status, body, headers, cors)) {
+    auto there = answered ? Answered::yes : Answered::no;
+    if (!answered && kept) there = answer_slot_prepared(slot, status, body, headers, cors);
+    if (there == Answered::no) there = answer_slot(slot, status, body, headers, cors);
+    if (there == Answered::no) {
         PyObject* item = cors ? Py_BuildValue("OOOOOIi", id, shard, status, body, headers, cors << 8, -1)
                               : PyTuple_Pack(5, id, shard, status, body, headers);
         if (!item) return -1;
         const int appended = PyList_Append(application.returns, item);
         Py_DECREF(item);
         if (appended < 0) return -1;
+    }
+    if (there != Answered::yes) {
         PyObject* scheduled = PyObject_GetAttr(application.engine, application.scheduled);
         if (!scheduled) return -1;
         const int truth = PyObject_IsTrue(scheduled);
@@ -2226,6 +2233,7 @@ PYBIND11_MODULE(_native, m) {
     m.def("inline_streamed", [](uint64_t request_id) {
         if (inline_request && request_id == inline_request) inline_request_streamed = true;
     });
+    m.attr("ANSWERED_FLUSH") = int(Answered::flush);
     m.attr("QUEUED") = int(Batch::queued);
     m.attr("UNANSWERED") = int(Batch::unanswered);
     py::class_<Batch>(m, "Batch")

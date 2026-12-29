@@ -418,6 +418,8 @@ struct Waiter {
     std::optional<Decision> decision;
     Event decided;
     bool replied = false;
+    // The connection waits there instead (wait_in_slot), until settle().
+    BatchSlot* slot = nullptr;
     // A streamed response keeps its waiter: later decisions queue here (a
     // list: nothing allocated for the requests that never stream).
     std::list<Decision> chunks;
@@ -426,10 +428,12 @@ struct Waiter {
     // A tunnel's reading of the peer is paused by Python (backpressure).
     bool paused = false;
     Event resumed;
-    // The response deadline (decide) until it is reported: request body data
-    // arriving restarts it, as the asyncio server's RESPONSE_TIMEOUT counts from the last
-    // data received.
-    WheelEntry* response_deadline = nullptr;
+    // The response deadline (start_deadline). Until it is reported, request
+    // body data arriving restarts it, as the asyncio server's RESPONSE_TIMEOUT
+    // counts from the last data received.
+    WheelEntry deadline;
+    bool overdue = false;  // reported
+    bool in_time() const { return deadline.armed() && !overdue; }
 };
 // A request Python took without the queue (inline_call, batch_take) and answers
 // later: respond_application does not ask again.
@@ -468,8 +472,8 @@ struct ReadAllocator {
     template <typename U>
     bool operator==(const ReadAllocator<U>& other) const { return memory == other.memory; }
 };
-// Suspends a connection until NetworkServer::deliver (or a stop) resumes it:
-// awaited without a coroutine frame of its own.
+// Suspends a connection until its request is answered (Service::go_on): awaited
+// without a coroutine frame of its own.
 auto delivered(BatchSlot& slot) {
     return asio::async_initiate<const asio::deferred_t, void()>(
         [&slot](auto handler) {
@@ -623,7 +627,10 @@ class Service {
         uint64_t key = 0;  // (id << 16) | shard
         char chunk[16384];  // each read lands here first
         ReadMemory read_memory;
-        BatchSlot slot;  // its request in Python's current batch
+        // Its request in Python's current batch, or that waits for an answer
+        // after it: the request's id, and when its deadline counts from.
+        BatchSlot slot;
+        uint64_t asked = 0, asked_ms = 0;
         // serve_application's read buffer and parse position: bytes the peer
         // sent after a request that switches protocols belong to the tunnel.
         std::string* buffer = nullptr;
@@ -814,8 +821,10 @@ class Service {
     }
     Gate app_connections;
     std::map<uint64_t, std::unique_ptr<AppConnection>> app_peers;
-    // The connections whose requests Python has, or has run, in this batch.
-    std::vector<BatchSlot*> batch, delivering;
+    // The connections whose requests Python has, or has run, in this batch;
+    // the slots answered after theirs (BatchSlot::late); those deliver resumes.
+    std::vector<AppConnection*> batch;
+    std::vector<BatchSlot*> late, delivering;
     // A request body forwarded to Python while its handler runs (forward_body):
     // what was published and the handler has not read yet (body_read decisions).
     struct BodyFlow {
@@ -1543,7 +1552,10 @@ public:
                     auto& slot = connection.slot;
                     slot.state = BatchSlot::taken;
                     slot.config = &shared.config;
-                    batch.push_back(&slot);
+                    slot.late = nullptr;
+                    connection.asked = asked.id;
+                    connection.asked_ms = asked.since_ms;
+                    batch.push_back(&connection);
                     const bool taken =
                         shared.config.batch_take(shared.config, asked.id, shard, method, input, content, slot);
                     if (!taken) {
@@ -1556,14 +1568,9 @@ public:
                         ++counts.decisions;
                         counts.body_bytes_to_python += size;
                         co_await delivered(slot);
-                        if (slot.state == BatchSlot::running) {
-                            // Python answers later: from here on a queued request.
-                            auto& waiter = waiters.try_emplace(asked.id, io).first->second;
-                            ++counts.pending_decisions;
-                            if (closing) {  // stop() settled those that waited then
-                                waiter.replied = true;
-                                settle(waiter, Decision{3, {}});
-                            }
+                        if (slot.late && slot.state == BatchSlot::answered) close |= waited_in_slot(connection);
+                        if (slot.state == BatchSlot::queued) {
+                            // From here on a queued request, whose decision has come.
                             asked.lease = std::make_shared<Lease>(std::move(lease));
                             co_await respond_application(connection, method, std::move(input), {}, head_request,
                                                          http11, close, output, 0, {}, 0, nullptr, std::move(asked));
@@ -1706,7 +1713,7 @@ public:
                                 // While Python has not answered, decide's own deadline,
                                 // restarted with the same piece, reports it.
                                 auto response = waiters.find(root);
-                                if (response == waiters.end() || !response->second.response_deadline) {
+                                if (response == waiters.end() || !response->second.in_time()) {
                                     RequestEvent timeout{(++next_id << 16) | shard, shard, method,
                                                          "application_timeout", 0};
                                     timeout.parent = root;
@@ -1720,8 +1727,8 @@ public:
                             abort_request(root, 503);
                             co_return;
                         }
-                        if (auto it = waiters.find(root); it != waiters.end() && it->second.response_deadline)
-                            wheel.arm(*it->second.response_deadline, config.decision_timeout_ms);
+                        if (auto it = waiters.find(root); it != waiters.end() && it->second.in_time())
+                            wheel.arm(it->second.deadline, config.decision_timeout_ms);
                     }
                 };
                 // respond_application publishes the request (with its id, root)
@@ -1817,7 +1824,6 @@ public:
         uint64_t root = 0;
         unsigned terminal_status = 500;
         bool retired = false;
-        const auto connection_key = input.connection;
         Defer finished{[&]() noexcept {
             connection.handling = 0;
             if (!root || retired) return;
@@ -1865,14 +1871,8 @@ public:
                 ask(root, method, size, &body, streamed_id ? "more" : std::move(parameter), &input);
             announce();
             if (!answer) {
-                connection.handling = root;
-                if (connection.peer_gone) {
-                    // Gone before the request reached Python (a reset while the
-                    // head or body arrived): it is cancelled as it starts.
-                    connection.peer_gone = false;
-                    peer_left(connection, connection_key);
-                }
-                answer = co_await decide(root, method, asked.id ? asked.since_ms : monotonic_ms());
+                handle(connection, root);
+                answer = co_await decide(root, asked.id ? asked.since_ms : monotonic_ms());
             }
         } catch (const QueueFull&) {
             // Overloaded: Python has max_requests new requests to take first.
@@ -2320,40 +2320,48 @@ public:
             throw;
         }
     }
+    // Python handles the request `id` of the connection: the peer leaving
+    // cancels it.
+    void handle(AppConnection& connection, uint64_t id) {
+        if (std::exchange(connection.handling, id) == id || !connection.peer_gone) return;
+        // Gone before the request reached Python (a reset while the head or
+        // body arrived): it is cancelled as it starts.
+        connection.peer_gone = false;
+        peer_left(connection, connection.key);
+    }
     // The response deadline: Python is told and cancels the handler, which may
     // still answer (as on the asyncio server: 503 Response Timeout through the error handler).
     // Without an answer within the grace period the host answers 504 itself.
-    asio::awaitable<Decision> decide(uint64_t id, const std::string& method, uint64_t since_ms) {
-        auto begin = clock_ns();
-        auto& waiter = waiters.at(id);
-        bool reported = false;
-        WheelEntry timer;
-        timer.fire = [&, id] {
-            if (reported) {
+    void start_deadline(uint64_t id, Waiter& waiter, uint64_t since_ms) {
+        waiter.deadline.fire = [this, id] {
+            auto& unanswered = waiters.at(id);  // it owns this timer
+            if (unanswered.overdue) {
                 abort_request(id, 504);
                 return;
             }
-            if (auto it = waiters.find(id); it != waiters.end()) it->second.response_deadline = nullptr;
             ++counts.decision_timeouts;
             if (shared.withdraw(id)) {
                 abort_request(id, 504);  // Python never received it
                 return;
             }
-            reported = true;
-            RequestEvent timeout{(++next_id << 16) | shard, shard, method, "application_timeout", 0};
+            unanswered.overdue = true;
+            RequestEvent timeout{(++next_id << 16) | shard, shard, {}, "application_timeout", 0};
             timeout.parent = id;
             shared.publish(std::move(timeout), true);
-            wheel.arm(timer, 2000);
+            wheel.arm(unanswered.deadline, 2000);
         };
-        wheel.arm_at(timer, since_ms + shared.config.decision_timeout_ms);
-        // Until this returns: a streamed response keeps its waiter, not the timer.
-        waiter.response_deadline = &timer;
+        wheel.arm_at(waiter.deadline, since_ms + shared.config.decision_timeout_ms);
+    }
+    asio::awaitable<Decision> decide(uint64_t id, uint64_t since_ms) {
+        auto begin = clock_ns();
+        auto& waiter = waiters.at(id);
+        // (One that waited in its slot, with its deadline, comes with the decision.)
+        if (!waiter.decision) start_deadline(id, waiter, since_ms);
         while (!waiter.decision) co_await waiter.decided.wait();
-        waiter.response_deadline = nullptr;
-        wheel.cancel(timer);
+        wheel.cancel(waiter.deadline);
         Decision result = std::move(*waiter.decision);
         waiter.decision.reset();
-        result.timed_out = reported;
+        result.timed_out = waiter.overdue;
         counts.decision_wait_ns += clock_ns() - begin;
         shared.erase(id);
         // A streamed response keeps its waiter for later chunks; respond_application
@@ -2364,24 +2372,65 @@ public:
         co_return result;
     }
     void settle(Waiter& waiter, Decision decision) {
+        if (auto* slot = std::exchange(waiter.slot, nullptr)) {
+            // An answer that Python has not had written yet comes too late.
+            if (slot->state == BatchSlot::answered) std::erase(late, slot);
+            // The connection goes on with this decision, as a queued request's
+            // would. Not here: the caller may be going over the waiters.
+            slot->state = BatchSlot::queued;
+            asio::post(io, [slot] { go_on(*slot); });
+        }
         waiter.decision = std::move(decision);
         waiter.decided.set();
     }
+    // The batch goes on without this connection's request, which Python has
+    // begun. It keeps its slot, where a plain answer is written (deliver), and
+    // has a waiter, as a queued request, for all else that may come first: any
+    // other answer, its deadline, a stop.
+    void wait_in_slot(AppConnection& connection) {
+        auto& waiter = waiters.try_emplace(connection.asked, io).first->second;
+        ++counts.pending_decisions;
+        waiter.slot = &connection.slot;
+        connection.slot.late = &late;
+        if (closing) {  // stop() settled those that waited then
+            waiter.replied = true;
+            settle(waiter, Decision{3, {}});
+            return;
+        }
+        handle(connection, connection.asked);
+        start_deadline(connection.asked, waiter, connection.asked_ms);
+    }
+    // The answer of one that waited has come in its slot: whether the
+    // connection closes after it, as after a response timeout's error response.
+    bool waited_in_slot(AppConnection& connection) {
+        connection.handling = 0;
+        const auto waiter = waiters.find(connection.asked);
+        const bool overdue = waiter->second.overdue;
+        waiters.erase(waiter);
+        --counts.pending_decisions;
+        return overdue;
+    }
+    static void go_on(BatchSlot& slot) {
+        slot.release();
+        slot.resume(slot);
+    }
 public:
-    // Resumes the connections of a batch Python has run: called by a handler
-    // of the io_context, not by a coroutine.
+    // Resumes the connections whose requests Python has answered; `unanswered`:
+    // the batch goes on without the others that Python has begun. Called by a
+    // handler of the io_context, not by a coroutine. (None of those resumed may
+    // settle() another's waiter there and then, or that would go on twice:
+    // answers, timers and a stop come as handlers of their own.)
     void deliver(bool unanswered) {
-        delivering.swap(batch);
+        delivering.swap(late);
         // Those taken since Python ran the batch wait for the next one.
-        std::erase_if(delivering, [this, unanswered](BatchSlot* slot) {
-            if (slot->state != BatchSlot::taken && (unanswered || slot->state != BatchSlot::running)) return false;
-            batch.push_back(slot);
+        std::erase_if(batch, [this, unanswered](AppConnection* connection) {
+            const auto state = connection->slot.state;
+            if (state == BatchSlot::taken || (state == BatchSlot::running && !unanswered)) return false;
+            if (state == BatchSlot::running) wait_in_slot(*connection);
+            else delivering.push_back(&connection->slot);
             return true;
         });
-        for (auto* slot : delivering) {
-            slot->release();
-            slot->resume(*slot);
-        }
+        for (auto* slot : delivering) go_on(*slot);
         delivering.clear();
     }
     void start() {
@@ -2575,10 +2624,11 @@ public:
         }
         for (auto& [id, flow] : body_flows) flow->wake();
         if (!batch.empty()) {
-            for (auto* slot : batch)
-                if (slot->state == BatchSlot::taken) slot->state = BatchSlot::refused;
+            for (auto* connection : batch)
+                if (connection->slot.state == BatchSlot::taken) connection->slot.state = BatchSlot::refused;
             asio::post(io, [this] { deliver(true); });
         }
+        late.clear();  // each of them has a waiter
         for (auto& [id, waiter] : waiters) {
             if (!waiter.replied) {
                 waiter.replied = true;

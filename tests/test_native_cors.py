@@ -417,8 +417,8 @@ def test_each_answer_has_the_policy_of_its_route(layout):
         assert header(result, "access-control-allow-credentials") == ["true"] * (name == "own" and origin == "b")
         assert header(result, "vary") == varies, (path, origin)
     if layout == "same-thread epoll":
-        # The rest was handed over with its batch.
-        assert len(queued) == sum(path.endswith(("/large", "/later")) for path, _, _ in results)
+        # The rest was handed over directly.
+        assert len(queued) == sum(path.endswith("/large") for path, _, _ in results)
 
 
 def test_the_policies_that_stay_are_kept_once():
