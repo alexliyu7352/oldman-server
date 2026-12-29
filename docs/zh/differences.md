@@ -107,6 +107,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - `port=0` 使用由系统选的端口，与其他服务器相同；原版当成 8000。绑定之后日志会写出实际的地址（`MyApp listens on http://127.0.0.1:40123`），从 `before_server_start` 起 `app.serve_location` 也是它。
 - 在 Windows 上，别的程序正在使用的地址，服务器不会在上面启动；原版也会启动，连接由两者中的任意一个收到。
 - 在 Windows 上，有 worker 进程的服务与在 Linux 上一样停止：按 Ctrl+C、调用 `app.stop()` 与 `app.m.restart()`，以及 `auto_reload` 每次重载时，worker 会处理完正在进行的请求，执行 `before_server_stop` 与 `after_server_stop`，负责重载的进程会执行 `reload_process_stop`。原版的主进程直接结束它们，这些都不会发生（Sanic issue 2783、2860）。第二次按 Ctrl+C 会立即结束 worker。`app.manager.manage()` 的进程在 Windows 上仍然直接被结束。
+- 在 Windows 上，各 worker 进程轮流接受连接。在原版 Sanic 中，一条新连接会唤醒所有 worker，慢了一步的 worker 的事件循环可能就此停住，直到下一条连接到来；在此期间它正在处理的请求也全部停住。
 - 停止的时限（`GRACEFUL_SHUTDOWN_TIMEOUT`）到时，正在发送流式响应的 handler 先被取消，之后才关闭它的连接，最多等它一秒：它在 `finally` 里发送的内容（例如响应的结尾）还能送到。原版先关闭连接，那里的 `send()` 抛出 `AttributeError`。两种服务器行为相同。
 - 一次 `app.run()` 带多个应用、又有 worker 进程时，每个应用在 worker 里都有主进程给它设的东西：调试模式、`access_log`、`noisy_exceptions` 与 `shared_ctx`。原版在 worker 重新导入程序时（启动方式为 `spawn` 或 `forkserver`）只有第一个应用有：其他的以生产模式运行，`shared_ctx` 是空的。
 - `app.add_task()` 的行为与应用的启动方式无关：用 `app.create_server()` 启动时，任务同样可以有名称，在请求 handler 里加的任务会运行，`app.loop` 也能取得事件循环。原版在这种情况下给名称会抛 `RuntimeError`；不带名称的任务留给下一次启动，而下一次启动不会来，也没有任何提示。

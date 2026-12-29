@@ -20,6 +20,7 @@ import sys
 import time
 
 from pathlib import Path
+from urllib.request import urlopen
 
 from oldman_server import OldmanServer, text
 
@@ -55,6 +56,20 @@ async def stop(app):
 
     if how == "app.stop":
         app.add_task(when_told())
+    if how == "requests":
+        app.add_task(beat())
+
+
+async def beat():
+    """Notes for how long the event loop has stood still at most."""
+    longest, last = 0, time.monotonic()
+    while True:
+        await asyncio.sleep(0.05)
+        now = time.monotonic()
+        if now - last > longest:
+            longest = now - last
+            Path(f"still.{os.getpid()}").write_text(str(longest))
+        last = now
 
 
 @app.get("/")
@@ -92,6 +107,9 @@ elif __name__ == "__main__":
             os.utime("watched/file.txt", (time.time() + 10,) * 2)
             wait_for("after_server_start", 2)
             time.sleep(0.5)
+        for _ in range(8 if how == "requests" else 0):
+            urlopen(f"http://127.0.0.1:{port}/").close()
+            time.sleep(1.5)
         if how == "app.stop":
             Path("go").touch()
         else:
@@ -108,7 +126,11 @@ elif __name__ == "__main__":
 '''
 
 
-@pytest.mark.parametrize("how", ["ctrl_c", "app.stop", "reload", "start", "twice"])
+@pytest.mark.parametrize("how", [
+    "ctrl_c", "app.stop", "reload", "start", "twice",
+    # A connection that another worker takes holds up none of them (SharedListener)
+    pytest.param("requests", marks=pytest.mark.skipif(os.name != "nt", reason="accept() does not wait elsewhere")),
+])
 def test_the_stop_listeners_run(tmp_path, how):
     tmp_path.joinpath("service.py").write_text(SERVICE)
     tmp_path.joinpath("watched").mkdir()
@@ -143,6 +165,8 @@ def test_the_stop_listeners_run(tmp_path, how):
         assert pids("main_process_stop"), text
         assert not pids("before_server_stop"), text
         return
+    for path in tmp_path.glob("still.*"):
+        assert float(path.read_text()) < 1.4, text
     assert status.read_text() == "0", text
     assert "Traceback" not in text, text
     for start, stop in (("before_server_start-begun", "after_server_stop"),

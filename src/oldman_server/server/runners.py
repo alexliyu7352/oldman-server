@@ -33,6 +33,7 @@ from oldman_server.native.listen import worker_address
 from oldman_server.server.async_server import AsyncioServer
 from oldman_server.server.protocols.http_protocol import HttpProtocol
 from oldman_server.server.socket import (
+    SharedListener,
     bind_socket,
     bind_unix_socket,
     remove_unix_socket,
@@ -697,8 +698,7 @@ def _serve_http_1(
         asyncio_server_kwargs if asyncio_server_kwargs else {}
     )
     if OS_IS_WINDOWS and sock:
-        # A socket the main process passed: Windows shares it by handle.
-        sock = socket.fromshare(sock.share(os.getpid()))
+        sock = SharedListener(sock)
     # UNIX sockets are always bound by us (to preserve semantics between modes)
     if unix:
         sock = bind_unix_socket(

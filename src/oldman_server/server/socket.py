@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import ctypes
+import os
 import secrets
 import socket
 import stat
@@ -38,6 +40,36 @@ def bind_socket(host: str, port: int, *, backlog=DEFAULT_BACKLOG) -> socket.sock
     sock.listen(backlog)
     sock.set_inheritable(True)
     return sock
+
+
+class SharedListener(socket.socket):
+    """A listening socket that the main process passed, in a worker on Windows.
+
+    A new connection wakes every worker. One takes it, and there the accept()
+    of another that has begun meanwhile waits for the next connection, although
+    the socket is non-blocking: its event loop stands still until then. So the
+    workers take turns, by a mutex (which the system frees if its owner dies).
+    """
+
+    def __init__(self, sock: socket.socket) -> None:
+        super().__init__(0, 0, 0, sock.share(os.getpid()))
+        self._kernel = kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.CreateMutexW.restype = ctypes.c_void_p
+        kernel.WaitForSingleObject.argtypes = ctypes.c_void_p, ctypes.c_uint32
+        kernel.ReleaseMutex.argtypes = (ctypes.c_void_p,)
+        # By its address, which no other socket listens on (bind_socket)
+        self._turn = kernel.CreateMutexW(None, False, f"oldman-server {self.getsockname()}")
+        if not self._turn:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def accept(self):
+        # 0: free, 0x80: its owner has died
+        if self._kernel.WaitForSingleObject(self._turn, 0) not in (0, 0x80):
+            raise BlockingIOError  # the loop tries again if one is still there
+        try:
+            return super().accept()
+        finally:
+            self._kernel.ReleaseMutex(self._turn)
 
 
 def worker_listener(host: str, port: int, backlog=DEFAULT_BACKLOG) -> socket.socket:
