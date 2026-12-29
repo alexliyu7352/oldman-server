@@ -66,23 +66,34 @@ struct ApplicationRequest {
         if (!PyTuple_CheckExact(header_values.ptr()))
             throw py::type_error("headers must be a tuple of bytes pairs");
         const auto count = PyTuple_GET_SIZE(header_values.ptr());
+        size_t size = 0;
         for (Py_ssize_t i = 0; i < count; ++i) {
             auto* pair = PyTuple_GET_ITEM(header_values.ptr(), i);
             if (!PyTuple_CheckExact(pair) || PyTuple_GET_SIZE(pair) != 2 ||
                 !PyBytes_CheckExact(PyTuple_GET_ITEM(pair, 0)) ||
                 !PyBytes_CheckExact(PyTuple_GET_ITEM(pair, 1)))
                 throw py::type_error("headers must be a tuple of bytes pairs");
+            size += static_cast<size_t>(PyBytes_GET_SIZE(PyTuple_GET_ITEM(pair, 0)) +
+                                        PyBytes_GET_SIZE(PyTuple_GET_ITEM(pair, 1)));
         }
         method = py::cast<std::string>(method_value);
         target.assign(PyBytes_AS_STRING(target_value.ptr()), PyBytes_GET_SIZE(target_value.ptr()));
         body.assign(PyBytes_AS_STRING(body_value.ptr()), PyBytes_GET_SIZE(body_value.ptr()));
+        // The names and values, one after the other; with room for all, so that
+        // the views into it stay.
+        std::string text;
+        text.reserve(size);
+        std::vector<probe::HeaderFields::value_type> fields;
+        const auto add = [&](PyObject* bytes) {
+            text.append(PyBytes_AS_STRING(bytes), static_cast<size_t>(PyBytes_GET_SIZE(bytes)));
+            return std::string_view(text).substr(text.size() - static_cast<size_t>(PyBytes_GET_SIZE(bytes)));
+        };
         for (Py_ssize_t i = 0; i < count; ++i) {
             auto* pair = PyTuple_GET_ITEM(header_values.ptr(), i);
-            auto* name = PyTuple_GET_ITEM(pair, 0);
-            auto* value = PyTuple_GET_ITEM(pair, 1);
-            headers.emplace_back({PyBytes_AS_STRING(name), static_cast<size_t>(PyBytes_GET_SIZE(name))},
-                                 {PyBytes_AS_STRING(value), static_cast<size_t>(PyBytes_GET_SIZE(value))});
+            const auto name = add(PyTuple_GET_ITEM(pair, 0));
+            fields.emplace_back(name, add(PyTuple_GET_ITEM(pair, 1)));
         }
+        headers = probe::HeaderFields(fields);
     }
 
     py::tuple python_headers() const {

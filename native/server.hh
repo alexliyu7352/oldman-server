@@ -64,43 +64,61 @@ struct BatchSlot {
     alignas(void*) unsigned char handler[2 * sizeof(void*)];
     void (*resume)(BatchSlot&) = nullptr;
 };
-// A request's header fields in order, copied into one block: each its two
-// lengths, its name and its value. (A browser sends about fifteen fields: a
-// string for each name and value is an allocation for most, which Python's
-// thread frees, not the shard's that made it.)
+// A request's header fields in order, copied as they came into one block: where
+// each name and value lies in it, then the text they are part of. (A browser
+// sends about fifteen fields: a string for each name and value is an allocation
+// for most, which Python's thread frees, not the shard's that made it.)
 class HeaderFields {
+    struct Place {
+        uint32_t name, name_size, value, value_size;
+    };
     std::string block_;
-    size_t size_ = 0;
+    static Place place(const char* at) {
+        Place found;
+        std::memcpy(&found, at, sizeof(found));
+        return found;
+    }
+    // Where the text begins: with the first name.
+    size_t table() const { return block_.empty() ? 0 : place(block_.data()).name; }
 public:
     using value_type = std::pair<std::string_view, std::string_view>;
-    // bytes: at least what the names and values add up to.
-    void reserve(size_t fields, size_t bytes) { block_.reserve(fields * sizeof(uint32_t[2]) + bytes); }
-    void emplace_back(std::string_view name, std::string_view value) {
-        const uint32_t lengths[2] = {static_cast<uint32_t>(name.size()), static_cast<uint32_t>(value.size())};
-        block_.append(reinterpret_cast<const char*>(lengths), sizeof(lengths)).append(name).append(value);
-        ++size_;
+    HeaderFields() = default;
+    // fields: parts of one text, in its order.
+    explicit HeaderFields(const std::vector<value_type>& fields) {
+        if (fields.empty()) return;
+        const char* const text = fields.front().first.data();
+        const auto last = fields.back().second;
+        const size_t size = static_cast<size_t>(last.data() + last.size() - text);
+        const size_t table = fields.size() * sizeof(Place);
+        block_.resize_and_overwrite(table + size, [&](char* at, size_t whole) {
+            std::memcpy(at + table, text, size);
+            for (const auto& [name, value] : fields) {
+                const Place found{static_cast<uint32_t>(table + (name.data() - text)), static_cast<uint32_t>(name.size()),
+                                  static_cast<uint32_t>(table + (value.data() - text)), static_cast<uint32_t>(value.size())};
+                std::memcpy(at, &found, sizeof(found));
+                at += sizeof(found);
+            }
+            return whole;
+        });
     }
-    size_t size() const { return size_; }
+    size_t size() const { return table() / sizeof(Place); }
     class Iterator {
+        const char* block_;
         const char* at_;
-        value_type field() const {
-            uint32_t lengths[2];
-            std::memcpy(lengths, at_, sizeof(lengths));
-            const char* name = at_ + sizeof(lengths);
-            return {{name, lengths[0]}, {name + lengths[0], lengths[1]}};
-        }
     public:
-        explicit Iterator(const char* at) : at_(at) {}
-        value_type operator*() const { return field(); }
+        Iterator(const char* block, size_t offset) : block_(block), at_(block + offset) {}
+        value_type operator*() const {
+            const auto found = place(at_);
+            return {{block_ + found.name, found.name_size}, {block_ + found.value, found.value_size}};
+        }
         Iterator& operator++() {
-            const auto value = field().second;
-            at_ = value.data() + value.size();
+            at_ += sizeof(Place);
             return *this;
         }
         bool operator==(const Iterator& other) const { return at_ == other.at_; }
     };
-    Iterator begin() const { return Iterator(block_.data()); }
-    Iterator end() const { return Iterator(block_.data() + block_.size()); }
+    Iterator begin() const { return Iterator(block_.data(), 0); }
+    Iterator end() const { return Iterator(block_.data(), table()); }
 };
 // A framework request's fields, owned and independent of the HTTP
 // implementation that parsed them.

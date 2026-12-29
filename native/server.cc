@@ -1412,9 +1412,8 @@ public:
                 // Copy what Python owns now: reading the body may reallocate the buffer.
                 std::string method(head.method);
                 ApplicationInput input{std::string(head.target), std::string(head.version.substr(5)),
-                                       {}, client, server, connection_key, ++sequence, unix_socket};
-                input.headers.reserve(head.headers.size(), head.size);
-                for (const auto& [name, value] : head.headers) input.headers.emplace_back(name, value);
+                                       HeaderFields(head.headers), client, server, connection_key, ++sequence,
+                                       unix_socket};
                 const auto& cors = cors_table();
                 const bool cors_on = !cors.policies.empty();
                 if (cors_on) {
