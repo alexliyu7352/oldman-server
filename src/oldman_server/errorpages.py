@@ -17,9 +17,11 @@ from __future__ import annotations
 import sys
 import typing as t
 
+from functools import lru_cache
 from traceback import extract_tb
 
 from oldman_server.exceptions import BadRequest, OldmanServerException
+from oldman_server.headers import parse_accept
 from oldman_server.helpers import STATUS_CODES, json_dumps
 from oldman_server.log import deprecation, logger
 from oldman_server.pages.error import ErrorPage
@@ -336,6 +338,18 @@ def exception_response(
     return renderer(request, exception, debug).render()
 
 
+@lru_cache(maxsize=256)
+def _match(accept: str | None, *mimes: str) -> tuple[str, str, bool]:
+    """What the client that sent this Accept header takes of `mimes` ("" for
+    none), the entry that says so, and whether JSON is named there, not only
+    covered by a wildcard. Remembered, as clients send few different headers and
+    reading one costs more than the rest of an error's answer; as strings, since
+    the parsed form of a long header is a hundred times its size."""
+    accepted = parse_accept(accept)
+    match = accepted.match(*mimes)
+    return match.mime, str(match.header), JSON in accepted
+
+
 def guess_mime(req: Request, fallback: str) -> str:
     """Guess the MIME type for the response based upon the request."""
     # Attempt to find a suitable MIME format for the response.
@@ -353,8 +367,9 @@ def guess_mime(req: Request, fallback: str) -> str:
         formats[fallback] = "FALLBACK_ERROR_FORMAT"
 
     # If still not known, check for the request for clues of JSON
-    if not formats and fallback == "auto" and req.accept.match(JSON):
-        if JSON in req.accept:  # Literally, not wildcard
+    accept = req.headers.get("accept")
+    if not formats and fallback == "auto" and (match := _match(accept, JSON))[0]:
+        if match[2]:  # Literally, not wildcard
             formats["json"] = "request.accept"
         elif JSON in req.headers.getone("content-type", ""):
             formats["json"] = "content-type"
@@ -384,13 +399,13 @@ def guess_mime(req: Request, fallback: str) -> str:
                 formats[k] = "any"
 
     mimes = [MIME_BY_CONFIG[k] for k in formats]
-    m = req.accept.match(*mimes)
-    if m:
-        format = CONFIG_BY_MIME[m.mime]
+    mime, entry, _ = _match(accept, *mimes)
+    if mime:
+        format = CONFIG_BY_MIME[mime]
         source = formats[format]
         logger.debug(
             "Error Page: The client accepts %s, using '%s' from %s",
-            m.header,
+            entry,
             format,
             source,
         )
@@ -399,4 +414,4 @@ def guess_mime(req: Request, fallback: str) -> str:
             "Error Page: No format found, the client accepts %s",
             repr(req.accept),
         )
-    return m.mime
+    return mime
