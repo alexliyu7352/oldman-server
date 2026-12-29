@@ -377,6 +377,30 @@ def test_the_index_of_a_blueprint_with_a_prefix(app, linked_indexes):
         assert (response.status, response.text) == (200, "root"), prefix
 
 
+@pytest.mark.parametrize("name", ("tenant", "content_type", "file_or_directory", "request"))
+def test_a_prefix_with_a_parameter(app, tmp_path, name):
+    # The files are the same for every value, whatever the parameter's name.
+    (tmp_path / "index.html").write_text("index")
+    (tmp_path / "a.txt").write_text("text")
+    bp = Blueprint("pages", url_prefix=f"/<{name}>")
+    bp.static("/files", tmp_path, index="index.html")
+    bp.static("/one", tmp_path / "a.txt", name="one")
+    app.blueprint(bp)
+
+    for url, status, body in (
+        ("/x/files/a.txt", 200, "text"),
+        ("/y/files/", 200, "index"),
+        ("/x/one", 200, "text"),
+        ("/x/files/b.txt", 404, None),
+    ):
+        _, response = app.test_client.get(url)
+        assert response.status == status, url
+        if body:
+            assert response.text == body
+            assert response.content_type.startswith("text/")
+    assert app.url_for("pages.static", filename="a.txt", **{name: "x"}) == "/x/files/a.txt"
+
+
 def test_a_directory_handler_called_with_a_path_of_ones_own(app, linked_indexes):
     # From a route of the application, and from a subclass that changes the
     # path: below `uri`, as the path says.

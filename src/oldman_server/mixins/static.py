@@ -238,17 +238,18 @@ class StaticHandleMixin(metaclass=AppMeta):
         # if not static.name.startswith("_static_"):
         #     name = f"_static_{static.name}"
 
+        # By position: a parameter of the path may have the name of a setting.
         _handler = wraps(self._static_request_handler)(
             partial(
                 self._static_request_handler,
-                file_or_directory=str(file_or_directory),
-                use_modified_since=static.use_modified_since,
-                use_content_range=static.use_content_range,
-                stream_large_files=static.stream_large_files,
-                content_type=static.content_type,
-                directory_handler=static.directory_handler,
-                follow_external_symlink_files=static.follow_external_symlink_files,
-                follow_external_symlink_dirs=static.follow_external_symlink_dirs,
+                str(file_or_directory),
+                static.use_modified_since,
+                static.use_content_range,
+                static.stream_large_files,
+                static.directory_handler,
+                static.follow_external_symlink_files,
+                static.follow_external_symlink_dirs,
+                static.content_type,
             )
         )
 
@@ -266,8 +267,6 @@ class StaticHandleMixin(metaclass=AppMeta):
 
     async def _static_request_handler(
         self,
-        request: Request,
-        *,
         file_or_directory: str,
         use_modified_since: bool,
         use_content_range: bool,
@@ -275,9 +274,14 @@ class StaticHandleMixin(metaclass=AppMeta):
         directory_handler: DirectoryHandler,
         follow_external_symlink_files: bool,
         follow_external_symlink_dirs: bool,
-        content_type: str | None = None,
+        content_type: str | None,
+        request: Request,
+        /,
         __file_uri__: str | None = None,
+        **_parameters: Any,
     ):
+        """`_parameters`: of a prefix such as /<tenant>, whose files are the
+        same for every value."""
         not_found = FileNotFound(
             "File not found",
             path=Path(file_or_directory),
