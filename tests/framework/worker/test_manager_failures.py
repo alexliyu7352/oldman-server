@@ -1367,10 +1367,10 @@ def test_a_worker_knows_which_one_it_is(tmp_path, method):
     assert process.returncode == 0, text
 
 
-def get(port: int) -> str:
+def get(port: int, path: str = "/") -> str:
     import urllib.request
 
-    with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as response:
+    with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=5) as response:
         return response.read().decode()
 
 
@@ -1570,6 +1570,111 @@ def test_every_application_has_the_main_process_s_state_in_the_workers(tmp_path)
     assert text.count("first: PRODUCTION False False one") == 2, text
     assert text.count("second: DEBUG True True two") == 2, text
     assert process.returncode == 0, text
+
+
+# The first worker that stops is the one that scale(1) takes, whichever it is.
+LEAVES = """
+        @app.get("/scale")
+        async def scale(request):
+            app.m.scale(1)
+            return text("scaling")
+
+        @app.before_server_stop
+        async def leave(app):
+            try:
+                os.close(os.open("left", os.O_CREAT | os.O_EXCL))
+            except FileExistsError:
+                return
+            print("leaving", app.m.name, flush=True)
+            {then}
+
+        @app.get("/names")
+        async def names(request):
+            return text(" ".join(app.m.workers))
+"""
+# What is left when the worker sets a value of its own as it is told to stop:
+# it reads its state, the main process writes TERMINATED, it writes its back.
+WRITES_BACK = """
+            states = app.m.state._state
+            states[app.m.name] = {**states[app.m.name], "state": "ACKED"}
+"""
+
+
+def scale_away(directory: Path, then: str) -> tuple[subprocess.Popen, str, str]:
+    """A service of which one worker has begun to stop: with its port and
+    that worker's name."""
+    process = start(directory, LEAVES.replace("{then}", then))
+    port = re.search(r"port=(\d+)", (directory / "app.py").read_text())[1]
+    try:
+        # Not while one still starts: its stop listeners would not run.
+        read_until(process, b"Worker ready", count=2)
+        get(port, "/scale")
+        output = read_until(process, b"leaving").decode()
+        while not (left := re.search(r"leaving (\S+)\n", output)):
+            output += read_until(process, b"\n").decode()
+    except BaseException:
+        os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        raise
+    return process, port, left[1]
+
+
+@pytest.mark.parametrize("last", ("TERMINATED", "ACKED"))
+def test_a_stop_waits_for_a_worker_scaled_away_until_it_ends(tmp_path, last):
+    then = f"""{WRITES_BACK if last == "ACKED" else ""}
+            await asyncio.sleep(1.5)
+            print("left", flush=True)
+"""
+    process, _, _ = scale_away(tmp_path, then)
+    try:
+        os.kill(process.pid, signal.SIGTERM)
+        began = time.monotonic()
+        text = finish(process, timeout=30)
+        took = time.monotonic() - began
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+    assert process.returncode == 0, text
+    assert "timed out" not in text
+    assert text.index("left\n") < text.index("Server Stopped"), text
+    assert took < 10, text  # the wait for a state that nobody changes any more
+
+
+def test_the_state_of_a_worker_scaled_away_goes_when_it_ends(tmp_path):
+    process, port, left = scale_away(tmp_path, WRITES_BACK)
+    try:
+        deadline = time.monotonic() + 10
+        while left in (names := get(port, "/names").split()):
+            assert time.monotonic() < deadline, names
+            time.sleep(0.1)
+        assert len(names) == 2, names  # the main process and the other worker
+        os.kill(process.pid, signal.SIGTERM)
+        text = finish(process)
+        assert process.returncode == 0, text
+    finally:
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")
+def test_a_second_signal_kills_a_worker_scaled_away(tmp_path):
+    process, _, _ = scale_away(tmp_path, "__import__('time').sleep(60)")
+    try:
+        os.kill(process.pid, signal.SIGTERM)
+        read_until(process, b"Shutting down")
+        # One that comes while the main process still writes that line is
+        # taken for the same stop.
+        time.sleep(0.5)
+        os.kill(process.pid, signal.SIGTERM)
+        text = finish(process)
+        assert "Killing" in text, text
+        assert session_gone(process.pid, timeout=3), text
+    finally:
+        for pid in session_processes(process.pid):
+            os.kill(pid, signal.SIGKILL)
+        process.wait()
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc")

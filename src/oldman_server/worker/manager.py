@@ -109,6 +109,8 @@ class WorkerManager:
         # table the server workers write; None when it is off.
         self.health = health
         self._server_count = count()
+        # Those of the workers that shutdown_server() stopped, until they end.
+        self._leaving: list[WorkerProcess] = []
 
         if number == 0:
             raise RuntimeError("Cannot serve with no workers")
@@ -225,6 +227,7 @@ class WorkerManager:
         for process in worker.processes:
             process.terminate()
 
+        self._leaving.extend(worker.processes)
         del self.transient[worker.name]
 
     def run(self):
@@ -272,7 +275,7 @@ class WorkerManager:
         """Wait up to stop_timeout in all for the processes to end, kill
         those still running (a worker stuck in code that does not await: a
         stop cancels a start at its next await), then drop their state."""
-        processes = list(self.processes)
+        processes = [*self.processes, *self._leaving]
         deadline = monotonic() + self.stop_timeout
         while monotonic() < deadline and not all(
             process.stopped() for process in processes
@@ -360,6 +363,7 @@ class WorkerManager:
                 self._check_health()
                 self._replace_ended()
                 self._cleanup_non_tracked_workers()
+                self._drop_left()
                 # Reaps every child that has ended: also those a restart or a
                 # smaller scale left, which are in no worker any more.
                 active_children()
@@ -442,15 +446,19 @@ class WorkerManager:
         shutdown: only a worker that leads a group of its own has the group
         killed. The main process then stops as usual and exits with 1.
         """
+        processes = [
+            *self.processes,
+            *(process for process in self._leaving if process.is_alive()),
+        ]
         if OS_IS_WINDOWS:
             # No process groups there; os.kill terminates the process.
-            for process in self.processes:
+            for process in processes:
                 logger.info("Killing %s [%s]", process.name, process.pid)
                 with suppress(OSError):
                     os.kill(process.pid, SIGTERM)
             raise ServerKilled
         own_group = os.getpgrp()
-        for process in self.processes:
+        for process in processes:
             logger.info("Killing %s [%s]", process.name, process.pid)
             with suppress(ProcessLookupError):
                 try:
@@ -650,6 +658,15 @@ class WorkerManager:
                     if dumped else "",
                 )
                 self._plan_replacement(process)
+
+    def _drop_left(self) -> None:
+        """Drop the state of the workers that shutdown_server() stopped and
+        that have ended. Their last one can be any: a worker that sets a value
+        of its own writes its whole state back, over the TERMINATED that the
+        main process has written meanwhile."""
+        for process in [process for process in self._leaving if process.stopped()]:
+            process.exit(0)
+            self._leaving.remove(process)
 
     def _cleanup_non_tracked_workers(self) -> None:
         to_remove = [
