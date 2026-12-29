@@ -130,7 +130,7 @@ oldman 原先为这些打的补丁，切换后可以删除。
 - `RESPONSE_TIMEOUT` 只计到响应开始（流式响应的第一次发送）为止，之后不再计时；原版在两次发送之间计时，慢慢发送的流式响应（如 SSE）会被切断。请求方不接收响应时，一次写出等待超过 `KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT` 就断开连接，handler 像请求方断开时一样被取消；原版的 asyncio 服务器没有这个期限。两种服务器相同。
 - `RESPONSE_TIMEOUT = 0`（或 `None`）表示不限（见[配置](configuration.md#框架的设置)）。原版设为 `0` 时，运行超过约 0.1 秒的 handler 都以 503 结束；设为 `None` 时，连接的计时器抛 `TypeError`，这条连接的各项超时都不再生效（Sanic issue 2489）。
 - asyncio 服务器上，读得慢的请求方也能收到完整的响应：请求方取走之后响应才算结束，每取走 1 MiB，写出的期限（`KEEP_ALIVE_TIMEOUT` + `GRACEFUL_TCP_CLOSE_TIMEOUT`）就重新计算（原生主机上，完整的响应正文每 1 MiB 重新计算，流式响应的每一段各有一个期限）。Windows 的系统把每次写出整块收下，不告知请求方读取了多少。因此期限只用于等待前一次写出的那些写出，一次写完的响应不会因期限被切断，`KEEP_ALIVE_TIMEOUT` 从系统收下响应时开始计算。原版写完就算响应结束：还在接收的请求方，连接会在 `KEEP_ALIVE_TIMEOUT` 之后被当作闲置切断；带 `Connection: close` 时，在最后一次写出的 5 秒后切断。
-- `KEEP_ALIVE_TIMEOUT = 0` 时，连接等待请求满 0.1 秒就关闭，两种服务器相同（最短就是这么久，`REQUEST_TIMEOUT` 也是）。原版在连接建立时就关闭它，其上的请求都得不到回答。
+- `KEEP_ALIVE_TIMEOUT = 0` 时，连接等待请求满 0.1 秒就关闭，两种服务器相同（最短就是这么久，`REQUEST_TIMEOUT` 也是）。原版在连接建立时就关闭它：使用 uvloop 时，与连接同时到达的请求仍有回答，稍晚一点的就没有；使用 asyncio 的事件循环时都没有回答。
 - 停止服务时，也等待由 `app.m.scale()` 移除、还在完成请求的 worker 进程，期限与其他 worker 相同，过后结束它；第二次停止信号立即结束它。`app.m.workers` 里这个 worker 的状态保留到它结束为止。原版的状态一直留着，停止有时因此多等 10 秒（“Worker shutdown timed out”）。
 - 静态文件（`app.static`）回答 HEAD 时送出与 GET 相同的响应头（`Content-Length`、`Cache-Control` 等），只是不带正文；原版另走一条分支，`Content-Length` 为 0（设了 `use_content_range` 时除外）、没有 `Cache-Control`。
 
