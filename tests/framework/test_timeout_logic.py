@@ -8,6 +8,7 @@ from oldman_server import OldmanServer
 from oldman_server.exceptions import RequestTimeout, ServiceUnavailable
 from oldman_server.http import Stage
 from oldman_server.server import HttpProtocol
+from oldman_server.server.protocols import http_protocol
 
 
 @pytest.fixture
@@ -78,6 +79,27 @@ def test_check_timeouts_response_timeout(protocol: HttpProtocol):
     protocol.check_timeouts()
     protocol._task.cancel.assert_called_once()
     assert isinstance(protocol._http.exception, ServiceUnavailable)
+
+
+@pytest.mark.parametrize(
+    "stage,setting,seconds",
+    (
+        (Stage.IDLE, "keep_alive_timeout", 0),
+        (Stage.REQUEST, "request_timeout", 0),
+        (Stage.HANDLER, "response_timeout", 0.05),
+    ),
+)
+def test_check_timeouts_under_a_tenth_of_a_second(
+    protocol: HttpProtocol, monkeypatch, stage, setting, seconds
+):
+    protocol._http.stage = stage
+    setattr(protocol, setting, seconds)
+    for passed, times in ((0.09, 0), (0.11, 1)):
+        monkeypatch.setattr(
+            http_protocol, "current_time", lambda: protocol._time + passed
+        )
+        protocol.check_timeouts()
+        assert protocol._task.cancel.call_count == times
 
 
 def test_check_timeouts_no_response_timeout_once_the_response_started(

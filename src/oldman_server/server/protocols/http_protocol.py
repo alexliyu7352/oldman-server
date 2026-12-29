@@ -223,6 +223,10 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
             if not self._task:
                 return
             duration = current_time() - self._time
+            if duration <= 0.1:
+                # A shorter timeout, 0 too, counts as 0.1 s, as on the native
+                # host (_timeout_ms).
+                duration = 0
             stage = self._http.stage
             if stage is Stage.IDLE and duration > self.keep_alive_timeout:
                 logger.debug("KeepAlive Timeout. Closing connection.")

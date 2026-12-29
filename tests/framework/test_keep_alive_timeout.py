@@ -257,3 +257,32 @@ def test_keep_alive_config_false(port):
             continue
         else:
             break
+
+
+def test_a_keep_alive_timeout_of_zero(app, port):
+    # It counts as 0.1 s on both servers, and only while the connection waits
+    # for a request.
+    app.config.KEEP_ALIVE_TIMEOUT = 0
+    received = []
+
+    @app.get("/")
+    async def handler(request):
+        await aio_sleep(0.4)
+        return text("OK")
+
+    @app.after_server_start
+    async def start(app):
+        async def client():
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                received.append((await reader.readuntil(b"\r\n\r\n"))[:15])
+                received.append(await asyncio.wait_for(reader.read(), 5))
+                writer.close()
+            finally:
+                app.stop()
+
+        app.ctx.client = asyncio.ensure_future(client())
+
+    app.run(host="127.0.0.1", port=port, single_process=True)
+    assert received == [b"HTTP/1.1 200 OK", b"OK"]
