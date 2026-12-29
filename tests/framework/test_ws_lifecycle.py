@@ -21,7 +21,7 @@ from websockets.protocol import State
 from websockets.server import ServerProtocol
 
 from oldman_server import OldmanServer, Websocket
-from oldman_server.exceptions import NotFound, WebsocketClosed
+from oldman_server.exceptions import NotFound, OldmanServerException, WebsocketClosed
 from oldman_server.native import native_server
 from oldman_server.response import text
 
@@ -194,6 +194,103 @@ async def test_a_lost_connection_ends_recv_with_connection_closed_error():
         ws.transport.abort()  # no closing handshake
         assert await until(lambda: app.ctx.events == ["ConnectionClosedError"]), app.ctx.events
         assert await until(lambda: not websocket_tasks()), websocket_tasks()
+
+
+@pytest.mark.parametrize("reads", ["recv", "recv_burst", "recv_streaming", "async for"])
+@pytest.mark.parametrize("lost", [True, False], ids=["lost", "closed"])
+async def test_the_end_of_a_connection_is_a_websocket_closed(reads, lost):
+    # What send() raises: one except clause for both, and that of the
+    # websockets library still catches it.
+    app = OldmanServer("WsEndIsClosed")
+    app.ctx.errors = []
+
+    @app.websocket("/held")
+    async def held(request, ws):
+        try:
+            if reads == "async for":
+                async for _ in ws:
+                    pass
+            elif reads == "recv_streaming":
+                async for _ in ws.recv_streaming():
+                    pass
+            elif reads == "recv_burst":
+                with contextlib.suppress(asyncio.CancelledError):
+                    await asyncio.sleep(30)  # it waits for nothing itself
+                await ws.recv_burst()
+            else:
+                await ws.recv()
+        except WebsocketClosed as error:
+            app.ctx.errors.append(error)
+            with pytest.raises(WebsocketClosed):
+                await ws.send("late")
+        app.ctx.errors.append("ended")
+
+    async with app.async_test_client as client:
+        ws = await connect(f"ws://127.0.0.1:{client.port}/held")
+        await asyncio.sleep(0.2)
+        if lost:
+            ws.transport.abort()  # no closing handshake
+        else:
+            await ws.close()
+        assert await until(lambda: "ended" in app.ctx.errors), app.ctx.errors
+    *errors, _ = app.ctx.errors
+    if reads == "async for" and not lost:
+        assert not errors  # the end of the loop
+        return
+    (error,) = errors
+    if lost:
+        assert isinstance(error, ConnectionClosedError) and error.rcvd is None
+    else:
+        assert isinstance(error, ConnectionClosedOK) and error.rcvd.code == 1000
+
+
+async def test_a_handler_that_reads_on_after_the_end_does_not_hold_the_loop():
+    # A loop for bad messages catches the end as well and goes round for ever:
+    # everything else must run beside it.
+    app = OldmanServer("WsReadsOn")
+    app.ctx.caught = 0
+    others = []
+
+    @app.websocket("/loop")
+    async def loop(request, ws):
+        while not others and app.ctx.caught < 10_000:
+            try:
+                await ws.recv()
+            except OldmanServerException:
+                if not app.ctx.caught:
+                    asyncio.get_running_loop().call_soon(others.append, "ran")
+                app.ctx.caught += 1
+
+    async with app.async_test_client as client:
+        ws = await connect(f"ws://127.0.0.1:{client.port}/loop")
+        await ws.close()
+        assert await until(lambda: others)
+    assert app.ctx.caught < 10, app.ctx.caught
+
+
+async def test_the_end_of_another_connection_is_logged(caplog):
+    # In a request handler it is an error like any other, not a quiet one.
+    app = OldmanServer("WsEndInARequest")
+
+    @app.websocket("/held")
+    async def held(request, ws):
+        app.ctx.ws = ws
+        await asyncio.sleep(30)
+
+    @app.get("/")
+    async def reads(request):
+        return text(await app.ctx.ws.recv())
+
+    async with app.async_test_client as client:
+        ws = await connect(f"ws://127.0.0.1:{client.port}/held")
+        assert await until(lambda: hasattr(app.ctx, "ws"))
+        await ws.close()
+        _, response = await client.get("/")
+    assert response.status == 500
+    assert any(
+        record.exc_info and isinstance(record.exc_info[1], ConnectionClosedOK)
+        for record in caplog.records
+    )
 
 
 # The time a handler gets when another task has read the end: long enough to

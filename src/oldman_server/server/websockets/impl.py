@@ -3,11 +3,8 @@ import secrets
 
 from collections.abc import AsyncIterator, Iterable, Mapping, Sequence
 
-from websockets.exceptions import (
-    ConnectionClosed,
-    ConnectionClosedError,
-    ConnectionClosedOK,
-)
+from websockets import exceptions as library
+from websockets.exceptions import ConnectionClosed
 from websockets.frames import Frame, Opcode
 from websockets.protocol import Event, State
 from websockets.server import ServerProtocol
@@ -23,6 +20,22 @@ from .frame import WebsocketFrameAssembler
 OPEN = State.OPEN
 CLOSING = State.CLOSING
 CLOSED = State.CLOSED
+
+
+class ConnectionClosedOK(library.ConnectionClosedOK, WebsocketClosed):
+    """The websockets library's, which `except WebsocketClosed` catches as
+    well: what send() raises on a closed connection. Where a handler does not
+    expect it, it is logged as any other error."""
+
+    context = extra = None
+    quiet = False
+
+
+class ConnectionClosedError(library.ConnectionClosedError, WebsocketClosed):
+    """As ConnectionClosedOK."""
+
+    context = extra = None
+    quiet = False
 
 
 class WebsocketImplProtocol:
@@ -249,7 +262,7 @@ class WebsocketImplProtocol:
             websockets_logger.debug(
                 "Websocket keepalive ping task was cancelled."
             )
-        except (ConnectionClosed, WebsocketClosed):
+        except WebsocketClosed:
             websockets_logger.debug(
                 "Websocket closed. Keepalive ping task exiting."
             )
@@ -610,7 +623,7 @@ class WebsocketImplProtocol:
                 self.fail_connection(1007, f"{exc.reason} at position {exc.start}")
             raise await self._closed_exception()
 
-    async def _closed_exception(self) -> Exception:
+    async def _closed_exception(self) -> ConnectionClosed | WebsocketClosed:
         """The exception for the end of the message stream: the protocol's
         ConnectionClosedOK or ConnectionClosedError, known once the connection
         is closed. The stream ends when the connection is lost (its close code
@@ -618,9 +631,20 @@ class WebsocketImplProtocol:
         closing handshake is done."""
         if self.connection_lost_waiter is None:
             return WebsocketClosed("The websocket connection was never open.")
+        again = self.connection_lost_waiter.done()
         await asyncio.shield(self.connection_lost_waiter)
         self._end_reached()
-        return self.ws_proto.close_exc
+        if again:
+            # A loop that catches the end with other errors and reads on would
+            # otherwise hold the event loop, and all requests with it.
+            await asyncio.sleep(0)
+        closed = self.ws_proto.close_exc
+        normally = isinstance(closed, library.ConnectionClosedOK)
+        error = (ConnectionClosedOK if normally else ConnectionClosedError)(
+            closed.rcvd, closed.sent, closed.rcvd_then_sent
+        )
+        error.__cause__ = closed.__cause__
+        return error
 
     def handler_started(
         self, handler: asyncio.Future, grace: float | None

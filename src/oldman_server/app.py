@@ -41,6 +41,8 @@ from typing import (
 )
 from urllib.parse import urlencode, urlunparse
 
+from websockets.exceptions import ConnectionClosed, ConnectionClosedOK
+
 from oldman_server.routing.exceptions import FinalizationError, NotFound
 from oldman_server.routing.route import Route
 
@@ -83,7 +85,7 @@ from oldman_server.models.handler_types import AppVar
 from oldman_server.request import Request
 from oldman_server.response import BaseHTTPResponse, HTTPResponse, ResponseStream
 from oldman_server.router import Router, streams_body
-from oldman_server.server.websockets.impl import OPEN, ConnectionClosed, ConnectionClosedOK
+from oldman_server.server.websockets.impl import OPEN
 from oldman_server.signals import Event, Signal, SignalRouter
 from oldman_server.tasks import TaskManager, cancel_once
 from oldman_server.touchup import TouchUp, TouchUpMeta
