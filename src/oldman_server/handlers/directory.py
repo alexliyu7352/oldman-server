@@ -31,6 +31,8 @@ class DirectoryHandler:
         follow_external_symlink_dirs (bool): Whether an index file may lie
             outside the directory otherwise: in a directory that is a symlink,
             or where a name with `..` leads. Defaults to False.
+        use_modified_since (bool): Whether a client that has the index file,
+            by its time, is answered 304. Defaults to True.
     """
 
     def __init__(
@@ -40,6 +42,7 @@ class DirectoryHandler:
         index: str | Sequence[str] | None = None,
         follow_external_symlink_files: bool = False,
         follow_external_symlink_dirs: bool = False,
+        use_modified_since: bool = True,
     ) -> None:
         if isinstance(index, str):
             index = [index]
@@ -50,6 +53,7 @@ class DirectoryHandler:
         self.index = tuple(index)
         self.follow_external_symlink_files = follow_external_symlink_files
         self.follow_external_symlink_dirs = follow_external_symlink_dirs
+        self.use_modified_since = use_modified_since
 
     async def handle(self, request: Request, path: str):
         """Handle the request.
@@ -75,7 +79,11 @@ class DirectoryHandler:
         for file_name in self.index:
             index_file = self.directory / current / file_name
             if index_file.is_file() and self._may_serve(index_file):
-                return await file(index_file)
+                return await file(
+                    index_file,
+                    request_headers=request.headers,
+                    validate_when_requested=self.use_modified_since,
+                )
 
         # A directory is not a resource the static route serves.
         raise NotFound("File not found")

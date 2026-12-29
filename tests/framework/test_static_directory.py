@@ -10,6 +10,7 @@ from oldman_server import Blueprint, OldmanServer
 from oldman_server.handlers.directory import DirectoryHandler
 from oldman_server.mixins import static
 from oldman_server.mixins.static import StaticHandleMixin
+from oldman_server.response import text
 
 
 pytestmark = pytest.mark.xdist_group(name="static_files")
@@ -70,6 +71,51 @@ def test_static_index_in_a_nested_directory(app: OldmanServer, static_file_direc
         f"{static_file_directory}/nested/dir", "foo.txt"
     )
     assert response.content_type == "text/plain; charset=utf-8"
+
+
+@pytest.mark.parametrize("own_handler", (False, True))
+@pytest.mark.parametrize("use_modified_since", (True, False))
+def test_an_index_file_the_client_has(app: OldmanServer, tmp_path, use_modified_since, own_handler):
+    # As the same file asked for by its own URL, by its own time: that of the
+    # directory does not change with it.
+    index = tmp_path / "index.html"
+    index.write_text("first")
+    how = (
+        {
+            "directory_handler": DirectoryHandler(
+                "/static", tmp_path, "index.html", use_modified_since=use_modified_since
+            )
+        }
+        if own_handler
+        else {"index": "index.html"}
+    )
+    app.static("/static", tmp_path, use_modified_since=use_modified_since, **how)
+
+    for url in ("/static/", "/static/index.html"):
+        _, response = app.test_client.get(url)
+        headers = {"If-Modified-Since": response.headers["Last-Modified"]}
+        _, response = app.test_client.get(url, headers=headers)
+        assert (response.status, response.text) == ((304, "") if use_modified_since else (200, "first")), url
+
+        _, response = app.test_client.head(url, headers=headers)
+        assert response.status == (304 if use_modified_since else 200), url
+
+        changed = index.stat().st_mtime + 2
+        os.utime(index, (changed, changed))
+        _, response = app.test_client.get(url, headers=headers)
+        assert (response.status, response.text) == (200, "first"), url
+
+
+def test_a_directory_handler_that_takes_no_attributes(app: OldmanServer, static_file_directory: str):
+    class Own:
+        __slots__ = ()
+
+        async def handle(self, request, path):
+            return text(path)
+
+    app.static("/static", static_file_directory, directory_handler=Own())
+    _, response = app.test_client.get("/static/")
+    assert (response.status, response.text) == (200, "/static/")
 
 
 def test_static_directory_handler(app: OldmanServer, static_file_directory: str):

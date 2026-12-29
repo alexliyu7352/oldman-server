@@ -154,6 +154,7 @@ class StaticMixin(BaseMixin, metaclass=AppMeta):
                 index=index,
                 follow_external_symlink_files=follow_external_symlink_files,
                 follow_external_symlink_dirs=follow_external_symlink_dirs,
+                use_modified_since=use_modified_since,
             )
 
         static = FutureStatic(
