@@ -941,6 +941,18 @@ def test_add_route_method_not_allowed(app):
     assert response.status == 405
 
 
+@pytest.mark.parametrize("path", ("/", "/page", "/page//"))
+def test_an_application_without_routes(app, path):
+    # It does not start outside of tests; the test client finds nothing.
+    @app.exception(NotFound)
+    def not_found(request, exception):
+        return text("nothing here", status=404)
+
+    for method in ("get", "post", "options"):
+        _, response = getattr(app.test_client, method)(path)
+        assert (response.status, response.text) == (404, "nothing here"), method
+
+
 def test_removing_slash(app):
     @app.get("/rest/<resource>")
     def get(_):

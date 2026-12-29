@@ -317,6 +317,8 @@ class BaseRouter(ABC):
         if self.finalized:
             raise FinalizationError("Cannot finalize router more than once.")
         if not self.routes:
+            # Who goes on without them (the test client does) finds nothing.
+            self.empty_ends, self._find_route = 0, self._find_nothing
             raise FinalizationError("Cannot finalize with no routes defined.")
         self.finalized = True
 
@@ -338,6 +340,11 @@ class BaseRouter(ABC):
 
         # Renders the source code
         self._render(do_compile, do_optimize)
+
+    @staticmethod
+    def _find_nothing(path, method, router, basket, extra):
+        """What finalize() generates, for a router without routes."""
+        raise NotFound
 
     def _empty_ends(self, route: Route) -> int:
         """
