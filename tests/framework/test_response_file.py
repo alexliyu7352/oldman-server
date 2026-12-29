@@ -150,6 +150,21 @@ async def test_times_without_a_zone(zone, naive, monkeypatch, tmp_path):
         time.tzset()
 
 
+@pytest.mark.parametrize("zone", (None, timezone.utc))
+async def test_a_time_within_a_second(zone, tmp_path):
+    """Last-Modified has whole seconds: the file it was sent with has not
+    changed when its time comes back."""
+    path = tmp_path / "file.txt"
+    path.write_text("x")
+    modified = datetime(2023, 4, 1, 12, 0, 0, 500_000, zone)
+    sent = (await file(path, last_modified=modified)).headers["Last-Modified"]
+    for since in (modified, modified.timestamp()):
+        response = await validate_file(Header({"If-Modified-Since": sent}), since)
+        assert response is not None and response.status == 304
+    later = modified + timedelta(seconds=1)
+    assert await validate_file(Header({"If-Modified-Since": sent}), later) is None
+
+
 async def test_a_file_of_the_epoch(tmp_path):
     path = tmp_path / "old.txt"
     path.write_text("old")

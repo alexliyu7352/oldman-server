@@ -196,7 +196,9 @@ async def validate_file(
     if not isinstance(last_modified, datetime):
         last_modified = datetime.fromtimestamp(
             float(last_modified), tz=timezone.utc
-        ).replace(microsecond=0)
+        )
+    # As Last-Modified says it.
+    last_modified = last_modified.replace(microsecond=0)
 
     if (
         last_modified.utcoffset() is None
