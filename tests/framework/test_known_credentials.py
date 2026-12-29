@@ -11,6 +11,8 @@ import sys
 import weakref
 
 from functools import partial, wraps
+from math import inf
+from time import monotonic, time
 from types import SimpleNamespace
 
 import pytest
@@ -18,7 +20,7 @@ import pytest
 from oldman_server import Blueprint, OldmanServer
 from oldman_server.compat import Header
 from oldman_server.config import Config
-from oldman_server.credentials import KnownCredentials, credential_guard
+from oldman_server.credentials import REMEMBERED, KnownCredentials, _numbers, credential_guard
 from oldman_server.native import native_server
 from oldman_server.request import Request
 from oldman_server.response import json, text
@@ -44,6 +46,13 @@ MONITOR, WORKER, OPS = "key-of-the-monitor", "key-of-one-worker", "Basic b3BzOmt
 KEYS = {MONITOR: Caller("monitor"), WORKER: Caller("worker"), "鑰匙": Caller("unicode")}
 ACCOUNTS = {OPS: Caller("ops")}
 DECIDED = ("auth", "user", "session")
+# What only a check can judge, until it is remembered.
+SIGNED, SIGNED_FOR_WORKER = f"Bearer {'e30.' * 90}signed", "Bearer signed-for-the-worker"
+TOKENS = {
+    SIGNED: Caller("monitor"),
+    SIGNED_FOR_WORKER: Caller("worker"),
+    "Bearer 憑證": Caller("unicode"),
+}
 
 
 def known(keys=KEYS, accounts=ACCOUNTS, decided=DECIDED, complete=True):
@@ -71,6 +80,7 @@ def authenticate(request):
     return (
         KEYS.get(headers.get("x-api-key"))
         or ACCOUNTS.get(headers.get("authorization"))
+        or TOKENS.get(headers.get("authorization"))
         or (Caller("token") if token else None)
     )
 
@@ -203,6 +213,337 @@ async def test_it_answers_as_the_check_alone(before):
             statuses.add(status(expected))
     if says:
         assert statuses == {200, 401, 403}
+
+
+#: The same, of tokens that are remembered.
+REMEMBERED_REQUESTS = {
+    "a remembered token": ([(BASIC, SIGNED)], True),
+    "a header in capitals": ([("AUTHORIZATION", SIGNED)], True),
+    "a token among spaces": ([(BASIC, f"  {SIGNED}\t ")], True),
+    "a token that is not ASCII": ([(BASIC, "Bearer 憑證")], True),
+    "an account": ([(BASIC, OPS)], True),
+    "a token and a cookie": ([(BASIC, SIGNED), ("cookie", "session=1")], True),
+    "a token not for this view": ([(BASIC, SIGNED_FOR_WORKER)], False),
+    "a token that is not remembered": ([(BASIC, "Bearer signed")], False),
+    "another case": ([(BASIC, SIGNED.replace("Bearer", "bearer"))], False),
+    "two spaces": ([(BASIC, SIGNED.replace(" ", "  "))], False),
+    "wrong at its end": ([(BASIC, SIGNED[:-1] + "D")], False),
+    "a shorter token": ([(BASIC, SIGNED[:-1])], False),
+    "a longer token": ([(BASIC, SIGNED + "=")], False),
+    "nothing in the header": ([(BASIC, "")], False),
+    "bytes that are no text": ([(BASIC, b"Bearer \xff")], False),
+    "the same token twice": ([(BASIC, SIGNED), (BASIC, SIGNED)], False),
+    "two tokens": ([(BASIC, SIGNED_FOR_WORKER), (BASIC, SIGNED)], False),
+    "a token and a key": ([(BASIC, SIGNED), (KEY, MONITOR)], False),
+    "a token and a wrong key": ([(KEY, "wrong"), (BASIC, SIGNED)], False),
+    "a token as a key": ([(KEY, SIGNED)], False),
+    "a key": ([(KEY, MONITOR)], True),
+    "nobody": ([], True),
+}
+
+
+def now():
+    """time.monotonic(), once it has gone on. On Windows it goes in steps of
+    16 ms before Python 3.13, and what began in the step in which the list was
+    made or forgot is not remembered."""
+    last = monotonic()
+    while (time := monotonic()) == last:
+        pass
+    return time
+
+
+def remember(listed, token, caller=None, until=inf, began=None):
+    values = {"user": PROGRAM, "auth": caller or TOKENS[token]}
+    listed.remember("Authorization", token, values, until, began=now() if began is None else began)
+
+
+@pytest.mark.parametrize("before", BEFORE)
+async def test_a_remembered_value_answers_as_the_check_alone(before):
+    app, calls = OldmanServer("remembered_alike"), []
+    middleware, says = BEFORE[before]
+    app.on_request(middleware)
+    app.known_credentials = known()
+    for token in TOKENS:
+        remember(app.known_credentials, token)
+    app.get("/guarded")(protected(calls)(show))
+    app.get("/checked", name="checked")(protected([], guard=False)(show))
+    async with app.async_test_client as client:
+        for name, (headers, listed) in REMEMBERED_REQUESTS.items():
+            expected = await ask(client, "/checked", *headers)
+            for _ in range(2):
+                assert await ask(client, "/guarded", *headers) == expected, name
+                assert spared(app, calls) == (listed and says or not native_server(app.config)), name
+
+
+def signed(listed, calls, until=lambda: inf, callers=("monitor", "worker")):
+    """A view for those with a token, which its check remembers."""
+
+    async def refuse(request):
+        return text("Who is it?", 401)
+
+    async def check(request):
+        began = now()
+        calls.append("check")
+        caller = TOKENS.get(request.headers.get("authorization"))
+        if caller is None:
+            return await refuse(request)
+        remember(listed, request.headers["authorization"], until=until(), began=began)
+        request.ctx.user, request.ctx.auth = PROGRAM, caller
+        return await show(request) if caller.name in callers else text("Not for you", 403)
+
+    return credential_guard(
+        show, check, admits=lambda values: values["auth"].name in callers, refuse=refuse
+    )
+
+
+def tokens_only():
+    return KnownCredentials({"authorization": {}}, decided=DECIDED, complete=True)
+
+
+async def test_the_check_remembers_what_it_found():
+    app, calls = OldmanServer("finds"), []
+    app.known_credentials = listed = tokens_only()
+    app.get("/")(signed(listed, calls))
+    app.get("/worker", name="worker")(signed(listed, calls, callers=("worker",)))
+    async with app.async_test_client as client:
+        first = await ask(client, "/", (BASIC, SIGNED))
+        assert status(first) == 200 and calls == ["check"]
+        calls.clear()
+        for _ in range(3):
+            assert await ask(client, "/", (BASIC, SIGNED)) == first and spared(app, calls)
+        # What one view may take is not for another, however often it is asked for.
+        for _ in range(3):
+            assert status(await ask(client, "/worker", (BASIC, SIGNED))) == 403
+            assert calls == ["check"]
+            calls.clear()
+            assert await ask(client, "/", (BASIC, SIGNED)) == first and spared(app, calls)
+        assert status(await ask(client, "/")) == 401 and spared(app, calls)
+        for _ in range(2):  # what is wrong is not remembered
+            assert status(await ask(client, "/", (BASIC, "Bearer forged"))) == 401
+            assert calls == ["check"]
+            calls.clear()
+
+
+@native_only
+async def test_a_remembered_value_ends_by_itself():
+    app, calls = OldmanServer("ends"), []
+    app.known_credentials = listed = tokens_only()
+    until = monotonic() + 0.5
+    app.get("/")(signed(listed, calls, until=lambda: until))
+    async with app.async_test_client as client:
+        remember(listed, SIGNED, until=until)
+        while not calls:
+            began = now()
+            assert status(await ask(client, "/", (BASIC, SIGNED))) == 200
+            assert monotonic() >= until if calls else began < until
+        for over in monotonic(), -inf, float("nan"), 0:
+            calls.clear()
+            remember(listed, SIGNED, until=over)
+            assert status(await ask(client, "/", (BASIC, SIGNED))) == 200
+            assert calls == ["check"]
+        # Another end, and other values, count at once.
+        remember(listed, SIGNED, Caller("worker"), until=monotonic() + 3600)
+        calls.clear()
+        assert '"worker"' in await ask(client, "/", (BASIC, SIGNED)) and calls == []
+
+
+@native_only
+async def test_what_is_forgotten_is_the_checks_again():
+    app, calls = OldmanServer("forgets"), []
+    app.known_credentials = listed = known()
+    paths = "/", "/other"
+    for path in paths:
+        app.get(path, name=path.strip("/") or "first")(signed(listed, calls))
+    async with app.async_test_client as client:
+        for _ in range(3):
+            remember(listed, SIGNED)
+            for path in paths:
+                assert status(await ask(client, path, (BASIC, SIGNED))) == 200 and calls == []
+            listed.forget()
+            for path in paths:
+                assert status(await ask(client, path, (BASIC, SIGNED))) == 200 and calls == ["check"]
+                calls.clear()
+                assert status(await ask(client, path, (KEY, MONITOR))) == 200 and calls == []
+                listed.forget()
+        # A check that began before does not bring it back; one that began since does.
+        before = monotonic()
+        listed.forget()
+        for began, spares in (before, False), (listed._forgotten, False), (now(), True):
+            listed.remember("authorization", SIGNED, {"auth": TOKENS[SIGNED]}, inf, began=began)
+            calls.clear()
+            assert status(await ask(client, "/", (BASIC, SIGNED))) == 200
+            assert calls == ([] if spares else ["check"])
+            calls.clear()
+            listed.remember("authorization", SIGNED, {"auth": TOKENS[SIGNED]}, -inf, began=now())
+        # Another list remembers nothing, and what the old one is given does not count.
+        remember(listed, SIGNED)
+        app.known_credentials = tokens_only()
+        remember(listed, SIGNED)
+        # Nor does the new one take what a check has found that began before it was made.
+        remember(app.known_credentials, SIGNED, began=before)
+        assert status(await ask(client, "/", (BASIC, SIGNED))) == 200 and calls == ["check"]
+        remember(app.known_credentials, SIGNED, began=now())
+        assert status(await ask(client, "/", (BASIC, SIGNED))) == 200 and calls == ["check"]
+
+
+@native_only
+async def test_those_remembered_last_are_kept():
+    app, calls = OldmanServer("many"), []
+    app.known_credentials = listed = tokens_only()
+    app.get("/")(signed(listed, calls))
+
+    async def kept(index):
+        calls.clear()
+        answer = await ask(client, "/", (BASIC, f"Bearer {index}"))
+        assert status(answer) == (401 if calls else 200)
+        return not calls
+
+    async with app.async_test_client as client:
+        for index in range(REMEMBERED):
+            remember(listed, f"Bearer {index}", TOKENS[SIGNED])
+        assert REMEMBERED == 1024 and await kept(0) and await kept(REMEMBERED - 1)
+        remember(listed, "Bearer 5", TOKENS[SIGNED])  # again: the last now
+        for index in range(REMEMBERED, REMEMBERED + 10):
+            remember(listed, f"Bearer {index}", TOKENS[SIGNED])
+        for index in 5, 11, REMEMBERED + 9:
+            assert await kept(index), index
+        for index in 0, 4, 6, 10:
+            assert not await kept(index), index
+        assert len(listed._remembered["authorization"]) == REMEMBERED
+
+
+@native_only
+async def test_a_view_asks_once_whether_it_admits_what_is_remembered():
+    app, calls, asked = OldmanServer("asks_once"), [], []
+    app.known_credentials = listed = tokens_only()
+
+    def view(*callers):
+        def admits(values):
+            asked.append(values["auth"].name)
+            return values["auth"].name in callers
+
+        async def check(request):
+            calls.append("check")
+            return text("checked")
+
+        return credential_guard(show, check, admits=admits, refuse=check)
+
+    app.get("/")(view("monitor"))
+    app.get("/worker", name="worker")(view("worker"))
+    async with app.async_test_client as client:
+        async def both(token):
+            """Whether each of the views took it."""
+            answers = [await ask(client, path, (BASIC, token)) for path in ("/", "/worker")]
+            return ["checked" not in answer for answer in answers]
+
+        for turn in range(3):
+            remember(listed, SIGNED)
+            for _ in range(3):
+                assert await both(SIGNED) == [True, False]
+            assert asked == ["monitor"] * 2
+            asked.clear()
+            remember(listed, SIGNED, Caller("worker"))  # anew: asked again
+            assert await both(SIGNED) == [False, True]
+            asked.clear()
+        # The answers that are kept have as many places: these two share one.
+        remember(listed, SIGNED)
+        for _ in range(1023):
+            next(_numbers)
+        remember(listed, SIGNED_FOR_WORKER)
+        numbers = [number for number, *_ in listed._remembered["authorization"].values()]
+        assert numbers[1] - numbers[0] == 1024
+        for _ in range(3):
+            assert await both(SIGNED) == [True, False]
+            assert await both(SIGNED_FOR_WORKER) == [False, True]
+
+
+@native_only
+async def test_applications_that_share_a_view_remember_for_themselves():
+    calls, bp, apps = [], Blueprint("shared"), []
+    bp.get("/")(protected(calls)(show))
+    for index in range(2):
+        app = OldmanServer(f"remembers_{index}")
+        app.known_credentials = known()
+        app.blueprint(bp)
+        apps.append(app)
+    remember(apps[0].known_credentials, SIGNED)
+    remember(apps[1].known_credentials, SIGNED, KEYS[WORKER])
+    for app, answers in (apps[0], 200), (apps[1], 403), (apps[0], 200):
+        TOKENS[SIGNED].name = "monitor" if answers == 200 else "worker"
+        try:
+            async with app.async_test_client as client:
+                assert status(await ask(client, "/", (BASIC, SIGNED))) == answers
+        finally:
+            TOKENS[SIGNED].name = "monitor"
+        assert calls == ([] if answers == 200 else ["check"])
+        calls.clear()
+
+
+@native_only
+async def test_a_view_that_forgets_while_it_is_asked():
+    """The request goes on with what it found, which is released after it."""
+    app, asked = OldmanServer("forgets_meanwhile"), []
+    released = []
+
+    class Last(Caller):
+        def __del__(self):
+            released.append(self.name)
+            remember(listed, SIGNED, TOKENS[SIGNED])
+
+    def admits(values):
+        asked.append(values["auth"].name)
+        if failing:
+            raise LookupError("not yet")
+        listed.forget()
+        gc.collect()
+        return True
+
+    async def check(request):
+        return text("checked")
+
+    app.known_credentials = listed = tokens_only()
+    app.get("/")(credential_guard(show, check, admits=admits, refuse=check))
+    async with app.async_test_client as client:
+        remember(listed, SIGNED, Caller("fails"))
+        failing = True
+        for _ in range(2):  # what it raises is raised, and nothing is forgotten
+            assert status(await ask(client, "/", (BASIC, SIGNED))) == 500
+        assert asked == ["fails"] * 2
+        failing = False
+        remember(listed, SIGNED, Last("last"))
+        assert '"last"' in await ask(client, "/", (BASIC, SIGNED))
+        gc.collect()
+        assert released == ["last"]
+        assert '"monitor"' in await ask(client, "/", (BASIC, SIGNED))
+        assert "checked" in await ask(client, "/", (BASIC, SIGNED))
+    assert asked[2:] == ["last", "monitor"]
+
+
+@pytest.mark.parametrize("over", ("forgotten", "replaced", "dropped", "again"))
+async def test_nothing_is_left_of_what_is_no_longer_remembered(over):
+    app = OldmanServer("nothing_left")
+    app.known_credentials = listed = tokens_only()
+    app.get("/")(protected([])(show))
+    caller = Caller("monitor")
+    gone = weakref.ref(caller)
+    remember(listed, SIGNED, caller)
+    caller = None
+    async with app.async_test_client as client:
+        assert status(await ask(client, "/", (BASIC, SIGNED))) == 200
+        assert gone() is not None
+        if over == "forgotten":
+            listed.forget()
+        elif over == "replaced":
+            app.known_credentials = listed = tokens_only()
+            assert status(await ask(client, "/")) == 401
+        elif over == "again":
+            remember(listed, SIGNED)
+        else:
+            began = now()
+            for index in range(REMEMBERED):
+                remember(listed, f"Bearer {index}", TOKENS[SIGNED], began=began)
+        gc.collect()
+        assert gone() is None
 
 
 @pytest.mark.parametrize("decided", ("user", "auth", "session"))
@@ -716,6 +1057,37 @@ def test_a_list_that_is_none(error, arguments):
     assert "secret" not in str(raised.value) and raised.value.__cause__ is None
 
 
+@pytest.mark.parametrize(
+    "error, arguments",
+    (
+        (ValueError, ("x-other", "secret", {"auth": 1}, 0)),  # not a header of the list
+        (ValueError, (b"x-api-key", "secret", {"auth": 1}, 0)),
+        (TypeError, ("x-api-key", b"secret", {"auth": 1}, 0)),
+        (ValueError, ("x-api-key", "", {"auth": 1}, 0)),
+        (ValueError, ("x-api-key", "secret\udcff", {"auth": 1}, 0)),
+        (TypeError, ("x-api-key", "secret", [("auth", 1)], 0)),
+        (TypeError, ("x-api-key", "secret", {1: 1}, 0)),
+        (ValueError, ("x-api-key", "secret", {"auth": 1, "claims": 1}, 0)),  # nobody looks for it
+        (TypeError, ("x-api-key", "secret", {"auth": 1}, None)),
+    ),
+)
+def test_what_cannot_be_remembered(error, arguments):
+    listed = KnownCredentials({"X-API-Key": {"known": {"user": 1}}}, decided=["auth"])
+    with pytest.raises(error) as raised:
+        listed.remember(*arguments, began=now())
+    assert "secret" not in str(raised.value) and raised.value.__cause__ is None
+    assert listed._remembered == {"x-api-key": {}}
+    with pytest.raises(TypeError, match="began"):  # left out, it would bring back what is revoked
+        listed.remember("X-Api-KEY", "secret", {"auth": 1, "user": 2}, 1)
+    with pytest.raises(ValueError, match="began"):  # as with the time of another clock
+        listed.remember("X-Api-KEY", "secret", {"auth": 1, "user": 2}, 1, began=time())
+    assert listed._remembered == {"x-api-key": {}}
+    listed.remember("X-Api-KEY", "secret", {"auth": 1, "user": 2}, 1, began=now())
+    assert "secret" not in repr(listed) and len(listed._remembered["x-api-key"]) == 1
+    listed.forget()
+    assert listed._remembered == {"x-api-key": {}}
+
+
 def test_a_list_does_not_change_and_does_not_show_its_values():
     values = {"auth": 1}
     keys = {"secret": values}
@@ -741,10 +1113,17 @@ def test_a_list_does_not_change_and_does_not_show_its_values():
         ([], (), True),
         ((), [], True),
         (((b"x-api-key",),), (), True),
-        ((("x-api-key", ()),), (), True),
-        (((b"x-api-key", (("secret", ()),)),), (), True),
-        (((b"x-api-key", ((b"secret", (1,)),)),), (), True),
-        (((b"x-api-key", ((b"secret", (("auth",),)),)),), (), True),
+        ((("x-api-key", ((), {})),), (), True),
+        (((b"x-api-key", ()),), (), True),
+        (((b"x-api-key", ((), ())),), (), True),
+        (((b"x-api-key", ((("secret", ()),), {})),), (), True),
+        (((b"x-api-key", (((b"secret", (1,)),), {})),), (), True),
+        (((b"x-api-key", (((b"secret", (("auth",),)),), {})),), (), True),
+        (((b"x-api-key", ((), {MONITOR.encode(): ()})),), (), True),
+        (((b"x-api-key", ((), {MONITOR.encode(): (1, 1, {}, ())})),), (), True),
+        (((b"x-api-key", ((), {MONITOR.encode(): (1.0, inf, {}, ())})),), (), True),
+        (((b"x-api-key", ((), {MONITOR.encode(): (-1, inf, {}, ())})),), (), True),
+        (((b"x-api-key", ((), {MONITOR.encode(): (1, inf, {}, (1,))})),), (), True),
     ),
 )
 async def test_a_table_of_another_shape_is_an_error(monkeypatch, table):

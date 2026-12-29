@@ -1218,17 +1218,22 @@ bool has_response_middleware(PyObject* request) {
     return calls_one(slot(app.ptr(), sanic.response_middleware), sanic.needs_ctx, finds);
 }
 
-// CredentialGuard(handler, check, table_of, refuse): the callable that credential_guard()
-// (oldman_server.credentials) returns, called as `handler` is. It calls handler(...) for a
-// request whose credentials are known, refuse(request) for one that has none, and check(...)
-// for every other, and whenever it cannot be told here.
+// CredentialGuard(handler, check, table_of, admits, refuse): the callable that
+// credential_guard() (oldman_server.credentials) returns, called as `handler` is. It calls
+// handler(...) for a request whose credentials are known, refuse(request) for one that has
+// none, and check(...) for every other, and whenever it cannot be told here.
 struct CredentialGuard {
     PyObject_HEAD
-    PyObject *handler, *check, *table_of, *refuse, *dict;
-    // app.known_credentials when last asked, and table_of(it), checked: (((header, ((value,
-    // ((name, object), ...)), ...)), ...), names, complete), or None. The former is held, so
-    // that what replaces it cannot have its address.
+    PyObject *handler, *check, *table_of, *admits, *refuse, *dict;
+    // app.known_credentials when last asked, and table_of(it), checked: (((header, (((value,
+    // ((name, object), ...)), ...), remembered)), ...), names, complete), or None. The former
+    // is held, so that what replaces it cannot have its address. `remembered` is a dict that
+    // KnownCredentials.remember() changes: {value: (number, until, values, ((name, object), ...))}.
     PyObject *source, *table;
+    // Whether `admits` said yes for remembered values: number << 1 | yes, at number % kVerdicts.
+    // No two calls of remember() in a process have the same number. Made when first needed.
+    static constexpr size_t kVerdicts = 1024;
+    uint64_t* verdicts;
     vectorcallfunc call;
 };
 
@@ -1259,7 +1264,10 @@ py::object known_table(CredentialGuard* self, PyObject* source) {
     const auto any = [](PyObject*) { return true; };
     const auto bytes = [](PyObject* value) { return PyBytes_CheckExact(value) != 0; };
     const auto written = [&](PyObject* value) { return pairs(value, any, any); };
-    const auto known = [&](PyObject* value) { return pairs(value, bytes, written); };
+    const auto known = [&](PyObject* value) {
+        return PyTuple_CheckExact(value) && PyTuple_GET_SIZE(value) == 2
+            && pairs(PyTuple_GET_ITEM(value, 0), bytes, written) && PyDict_Check(PyTuple_GET_ITEM(value, 1));
+    };
     if (!table.is_none() && (!PyTuple_CheckExact(table.ptr()) || PyTuple_GET_SIZE(table.ptr()) != 3
             || !pairs(PyTuple_GET_ITEM(table.ptr(), 0), bytes, known)
             || !PyTuple_CheckExact(PyTuple_GET_ITEM(table.ptr(), 1))))
@@ -1286,16 +1294,56 @@ bool same_secret(std::string_view a, std::string_view b) {
     return !difference;
 }
 
+// What to set on request.ctx for a value that KnownCredentials.remember() was given, if it is
+// not over and this view admits it; else null. Python finds it, by a hash whose key is random
+// for each process: the time tells nothing of a value that is not the same to the last bit of
+// the hash. Only what a check has found good is there, so no request makes the search longer.
+py::object remembered_caller(CredentialGuard* self, PyObject* remembered, std::string_view value) {
+    if (!PyDict_GET_SIZE(remembered)) return {};
+    const auto key = py::reinterpret_steal<py::object>(
+        PyBytes_FromStringAndSize(value.data(), static_cast<Py_ssize_t>(value.size())));
+    // Held: `admits` may forget it.
+    const auto found = py::reinterpret_borrow<py::object>(
+        key ? PyDict_GetItemWithError(remembered, key.ptr()) : nullptr);
+    if (!found) {
+        if (PyErr_Occurred()) throw py::error_already_set();
+        return {};
+    }
+    const auto any = [](PyObject*) { return true; };
+    if (!PyTuple_CheckExact(found.ptr()) || PyTuple_GET_SIZE(found.ptr()) != 4
+            || !PyLong_CheckExact(PyTuple_GET_ITEM(found.ptr(), 0)) || !PyFloat_CheckExact(PyTuple_GET_ITEM(found.ptr(), 1))
+            || !pairs(PyTuple_GET_ITEM(found.ptr(), 3), any, any))
+        throw py::type_error("CredentialGuard: not what remember() keeps");
+    const uint64_t number = PyLong_AsUnsignedLongLong(PyTuple_GET_ITEM(found.ptr(), 0));
+    if (PyErr_Occurred()) throw py::error_already_set();
+    const double until = PyFloat_AS_DOUBLE(PyTuple_GET_ITEM(found.ptr(), 1));
+    // The clock of time.monotonic().
+    if (!(std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() < until))
+        return {};
+    if (!self->verdicts)
+        self->verdicts = static_cast<uint64_t*>(PyMem_Calloc(CredentialGuard::kVerdicts, sizeof(uint64_t)));
+    if (!self->verdicts) throw std::bad_alloc();
+    uint64_t& verdict = self->verdicts[number % CredentialGuard::kVerdicts];
+    if (verdict >> 1 != number) {
+        const auto admitted = py::reinterpret_steal<py::object>(
+            PyObject_CallOneArg(self->admits, PyTuple_GET_ITEM(found.ptr(), 2)));
+        const int yes = admitted ? PyObject_IsTrue(admitted.ptr()) : -1;
+        if (yes < 0) throw py::error_already_set();
+        verdict = number << 1 | static_cast<uint64_t>(yes);
+    }
+    return verdict & 1 ? py::reinterpret_borrow<py::object>(PyTuple_GET_ITEM(found.ptr(), 3)) : py::object();
+}
+
 // The caller of a request by a table: what to set on request.ctx, ((name, object), ...), when
 // the credentials are known; None when there are none; null when the check is to say.
-PyObject* caller_of(PyObject* request, PyObject* table) {
+py::object caller_of(CredentialGuard* self, PyObject* request, PyObject* table) {
     const auto ctx = py::reinterpret_borrow<py::object>(slot(request, sanic.r.ctx));
     PyObject* names = PyTuple_GET_ITEM(table, 1);
-    if (!ctx || (!ctx.is_none() && !PyObject_TypeCheck(ctx.ptr(), sanic.plain_context))) return nullptr;
+    if (!ctx || (!ctx.is_none() && !PyObject_TypeCheck(ctx.ptr(), sanic.plain_context))) return {};
     for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(names); ++i)
-        if (finds_ctx(ctx.ptr(), PyTuple_GET_ITEM(names, i))) return nullptr;
+        if (finds_ctx(ctx.ptr(), PyTuple_GET_ITEM(names, i))) return {};
     const auto* sent = headers_sent(request);
-    if (!sent) return nullptr;
+    if (!sent) return {};
     PyObject* listed = PyTuple_GET_ITEM(table, 0);
     PyObject* known = nullptr;
     std::string_view value;
@@ -1303,17 +1351,19 @@ PyObject* caller_of(PyObject* request, PyObject* table) {
         for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(listed); ++i) {
             PyObject* header = PyTuple_GET_ITEM(listed, i);
             if (!probe::http1::iequals(name, view_of(PyTuple_GET_ITEM(header, 0)))) continue;
-            if (known) return nullptr;  // twice, or two of them
+            if (known) return {};  // twice, or two of them
             known = PyTuple_GET_ITEM(header, 1);
             value = content;
         }
-    if (!known) return PyTuple_GET_ITEM(table, 2) == Py_True ? Py_None : nullptr;
+    if (!known) return py::reinterpret_borrow<py::object>(PyTuple_GET_ITEM(table, 2) == Py_True ? Py_None : nullptr);
+    PyObject* values = PyTuple_GET_ITEM(known, 0);
     PyObject* caller = nullptr;
-    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(known); ++i) {
-        PyObject* one = PyTuple_GET_ITEM(known, i);
+    for (Py_ssize_t i = 0; i < PyTuple_GET_SIZE(values); ++i) {
+        PyObject* one = PyTuple_GET_ITEM(values, i);
         if (same_secret(value, view_of(PyTuple_GET_ITEM(one, 0)))) caller = PyTuple_GET_ITEM(one, 1);
     }
-    return caller;
+    if (caller) return py::reinterpret_borrow<py::object>(caller);
+    return remembered_caller(self, PyTuple_GET_ITEM(known, 1), value);
 }
 
 // Sets ((name, object), ...) on request.ctx.
@@ -1346,11 +1396,11 @@ PyObject* credential_guard_call(PyObject* object, PyObject* const* args, size_t 
         PyObject* called = self->check;
         if (source && source != Py_None) {
             const auto table = known_table(self, source);
-            PyObject* caller = table.is_none() ? nullptr : caller_of(request, table.ptr());
-            if (caller == Py_None)
+            const auto caller = table.is_none() ? py::object() : caller_of(self, request, table.ptr());
+            if (caller.is_none())
                 return py::reinterpret_steal<py::object>(PyObject_CallOneArg(self->refuse, request));
             if (caller) {
-                write_context(request, caller);
+                write_context(request, caller.ptr());
                 called = self->handler;
             }
         }
@@ -1359,12 +1409,13 @@ PyObject* credential_guard_call(PyObject* object, PyObject* const* args, size_t 
 }
 
 PyObject* credential_guard_new(PyTypeObject* type, PyObject* args, PyObject* keywords) {
-    PyObject* given[4];
-    if (keywords || !PyArg_ParseTuple(args, "OOOO:CredentialGuard", &given[0], &given[1], &given[2], &given[3])) {
+    PyObject* given[5];
+    if (keywords
+            || !PyArg_ParseTuple(args, "OOOOO:CredentialGuard", &given[0], &given[1], &given[2], &given[3], &given[4])) {
         if (keywords) PyErr_SetString(PyExc_TypeError, "CredentialGuard() takes no keyword arguments");
         return nullptr;
     }
-    for (int i = 0; i < 4; ++i)
+    for (int i = 0; i < 5; ++i)
         if (!PyCallable_Check(given[i]))
             return PyErr_Format(PyExc_TypeError, "CredentialGuard() takes functions, not %R", given[i]);
     auto* self = reinterpret_cast<CredentialGuard*>(type->tp_alloc(type, 0));
@@ -1372,7 +1423,8 @@ PyObject* credential_guard_new(PyTypeObject* type, PyObject* args, PyObject* key
     self->handler = Py_NewRef(given[0]);
     self->check = Py_NewRef(given[1]);
     self->table_of = Py_NewRef(given[2]);
-    self->refuse = Py_NewRef(given[3]);
+    self->admits = Py_NewRef(given[3]);
+    self->refuse = Py_NewRef(given[4]);
     self->call = credential_guard_call;
     return reinterpret_cast<PyObject*>(self);
 }
@@ -1380,15 +1432,16 @@ PyObject* credential_guard_new(PyTypeObject* type, PyObject* args, PyObject* key
 int credential_guard_traverse(PyObject* object, visitproc visit, void* arg) {
     auto* self = reinterpret_cast<CredentialGuard*>(object);
     Py_VISIT(Py_TYPE(object));
-    for (auto* held : {self->handler, self->check, self->table_of, self->refuse, self->dict, self->source, self->table})
+    for (auto* held : {self->handler, self->check, self->table_of, self->admits, self->refuse, self->dict,
+                       self->source, self->table})
         Py_VISIT(held);
     return 0;
 }
 
 int credential_guard_clear(PyObject* object) {
     auto* self = reinterpret_cast<CredentialGuard*>(object);
-    for (auto** held : {&self->handler, &self->check, &self->table_of, &self->refuse, &self->dict, &self->source,
-                        &self->table})
+    for (auto** held : {&self->handler, &self->check, &self->table_of, &self->admits, &self->refuse, &self->dict,
+                        &self->source, &self->table})
         Py_CLEAR(*held);
     return 0;
 }
@@ -1397,6 +1450,7 @@ void credential_guard_dealloc(PyObject* object) {
     auto* type = Py_TYPE(object);
     PyObject_GC_UnTrack(object);
     credential_guard_clear(object);
+    PyMem_Free(reinterpret_cast<CredentialGuard*>(object)->verdicts);
     type->tp_free(object);
     Py_DECREF(type);
 }
