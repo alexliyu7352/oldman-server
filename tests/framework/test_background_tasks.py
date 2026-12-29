@@ -421,6 +421,58 @@ def test_a_stop_cancels_what_does_not_finish_in_time(app, caplog):
     assert "still running" not in caplog.text
 
 
+def test_a_stop_lets_the_handlers_of_signals_finish(app: OldmanServer, caplog):
+    # They ended without a word where they had got to.
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.5
+    seen = []
+
+    @app.signal("shop.order.paid")
+    async def receipt(number):
+        await asyncio.sleep(0.2)
+        seen.append(number)
+        await app.dispatch("shop.order.sent")
+
+    @app.signal("shop.order.sent")
+    async def hangs():
+        seen.append("sent")
+        try:
+            await forever()
+        finally:
+            seen.append("cancelled")
+
+    @app.after_server_stop
+    async def stopped(app):
+        seen.append("stopped")
+
+    @app.get("/")
+    async def handler(request):
+        await app.dispatch("shop.order.paid", context={"number": 7})
+        return text("ok")
+
+    app.test_client.get("/")
+    assert seen == [7, "sent", "cancelled", "stopped"]
+    assert "Tasks cancelled before they finished: signal shop.order.sent" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_signal_handler_that_nothing_refers_to_goes_on(app: OldmanServer):
+    # The garbage collector ended it in the middle.
+    seen = []
+
+    @app.signal("shop.order.paid")
+    async def handler():
+        await Lonely(seen).run()
+
+    app.signal_router.finalize()
+    await app.dispatch("shop.order.paid")
+    gc.collect()
+    await asyncio.sleep(0)
+    assert not seen and [task.get_name() for task in app.tasks] == ["signal shop.order.paid"]
+
+    await app.tasks._end(0.1, finish=0)
+    assert seen == ["cancelled", "ended"] and not list(app.tasks)
+
+
 @pytest.mark.asyncio
 async def test_a_stop_leaves_a_task_that_does_not_end(caplog):
     released = asyncio.Event()

@@ -91,7 +91,8 @@ class TaskManager:
     long as the server does. The manager holds every task until it ends, logs
     the failures (and dispatches `server.exception.report`), and ends the tasks
     when the server stops: after the last request, before the
-    `after_server_stop` listeners. Those of `spawn()` may finish first, within
+    `after_server_stop` listeners. Those of `spawn()`, and the signal handlers
+    that `app.dispatch()` runs in the background, may finish first, within
     `GRACEFUL_SHUTDOWN_TIMEOUT`; the others are cancelled.
 
     Each worker process has its own tasks. All methods belong to the event
@@ -108,6 +109,7 @@ class TaskManager:
         self._report = report
         self._persistent: dict[str, _Persistent] = {}
         self._once: dict[str, Task] = {}
+        self._dispatched: set[Task] = set()  # app.dispatch()'s
         # app.add_task()'s: those that run, and by name.
         self._added: set[Task] = set()
         self._named: dict[str, Task] = {}
@@ -134,6 +136,7 @@ class TaskManager:
                     *self._named.values(),
                     *self._added,
                     *self._once.values(),
+                    *self._dispatched,
                     *(
                         record.task
                         for record in self._persistent.values()
@@ -387,8 +390,14 @@ class TaskManager:
             raise
 
     # -------------------------------------------------------------------- #
-    # Sanic's app.add_task()
+    # Those of app.dispatch() and app.add_task()
     # -------------------------------------------------------------------- #
+
+    def _hold_dispatched(self, task: Task) -> None:
+        """The handlers of a signal: held while they run, and when the server
+        stops they may finish, as a task of spawn()."""
+        self._dispatched.add(task)
+        task.add_done_callback(self._dispatched.discard)
 
     def _hold(self, task: Task, name: str | None) -> None:
         """A task of app.add_task(): held while it runs, cancelled when the
@@ -434,6 +443,7 @@ class TaskManager:
         self._serving = self._stopping = False
         gone = {task for task in self if task.get_loop().is_closed()}
         self._added -= gone
+        self._dispatched -= gone
         for name in [n for n, task in self._once.items() if task in gone]:
             del self._once[name]
         for drained in list(self._shared):
@@ -486,9 +496,9 @@ class TaskManager:
         with those they start meanwhile: the app stops, or its start has
         failed.
 
-        Those of spawn() may go on for `finish` seconds (`timeout` by default),
-        the others are cancelled at once. Those still running after `timeout`
-        seconds are left behind, with a warning."""
+        Those of spawn() and dispatch() may go on for `finish` seconds
+        (`timeout` by default), the others are cancelled at once. Those still
+        running after `timeout` seconds are left behind, with a warning."""
         loop = get_running_loop()
         if loop is self._ended:
             return
@@ -529,7 +539,7 @@ class TaskManager:
             ]
 
         def finishing() -> set[Task]:
-            return set(self._once.values()).intersection(running())
+            return self._dispatched.union(self._once.values()).intersection(running())
 
         async def settle(until: float, all_of_them: bool) -> None:
             while tasks := running():

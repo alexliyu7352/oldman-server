@@ -308,7 +308,8 @@ class SignalRouter(BaseRouter):
         if inline:
             return await dispatch
 
-        task = asyncio.get_running_loop().create_task(dispatch)
+        task = asyncio.get_running_loop().create_task(dispatch, name=f"signal {event}")
+        self.ctx.app.tasks._hold_dispatched(task)
         await asyncio.sleep(0)
         return task
 

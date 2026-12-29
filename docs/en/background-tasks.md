@@ -64,8 +64,8 @@ An exception that a task raises is logged with its traceback, and dispatched as 
 ## When the server stops
 
 1. After the `before_server_stop` listeners, the server accepts no more connections and finishes the requests in progress. The tasks go on, and the requests can still start new ones.
-2. Tasks of `spawn()` may finish. Tasks of `add()` are cancelled, and the server waits for their `finally` blocks.
-3. When `GRACEFUL_SHUTDOWN_TIMEOUT` (15 seconds by default), counted from step 1, is over, the tasks of `spawn()` that still run are cancelled as well. The log names them.
+2. Tasks of `spawn()` may finish, and so may the signal handlers that `await app.dispatch(...)` runs in the background. Tasks of `add()` are cancelled, and the server waits for their `finally` blocks.
+3. When `GRACEFUL_SHUTDOWN_TIMEOUT` (15 seconds by default), counted from step 1, is over, the tasks of `spawn()` and the signal handlers that still run are cancelled as well. The log names them.
 4. The `after_server_stop` listeners run. No task uses what they close.
 
 A task that must not be lost when the process is killed belongs in a queue outside it, such as a database table or a message broker.
