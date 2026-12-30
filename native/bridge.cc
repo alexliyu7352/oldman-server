@@ -482,7 +482,7 @@ struct SanicTypes {
     Py_ssize_t extra = 0, response_middleware = 0, known_credentials = 0;
     // What a Middleware needs to be called, and types.SimpleNamespace.
     PyTypeObject *middleware = nullptr, *plain_context = nullptr;
-    Py_ssize_t needs_cookie = 0, needs_ctx = 0;
+    Py_ssize_t func = 0, needs_cookie = 0, needs_ctx = 0;
     struct {
         Py_ssize_t body, content_type, status, headers, stream, cookies;
     } h;  // a JSONResponse's too, but its body
@@ -574,6 +574,7 @@ void set_sanic_types(py::handle request, py::handle exchange, py::handle unset, 
     sanic.response_middleware = slot_offset(sanic.app, "response_middleware");
     sanic.known_credentials = slot_offset(sanic.app, "known_credentials");
     sanic.middleware = reinterpret_cast<PyTypeObject*>(keep(middleware));
+    sanic.func = slot_offset(sanic.middleware, "func");
     sanic.needs_cookie = slot_offset(sanic.middleware, "needs_cookie");
     sanic.needs_ctx = slot_offset(sanic.middleware, "needs_ctx");
     sanic.plain_context = reinterpret_cast<PyTypeObject*>(keep(py::module_::import("types").attr("SimpleNamespace")));
@@ -1233,12 +1234,13 @@ int cors_code(PyObject* request) {
     return value < 0 || value > INT_MAX >> 8 ? -1 : static_cast<int>(value);
 }
 
-// Whether one of a collection of middleware is called: not if each needs something
-// (the name in its slot `needs`) that `finds` does not find. Also when it cannot be
-// told here: the Python path then asks each, and raises where it raises.
+// The first of a collection of middleware that is called, by its position, or -1 for
+// none: not those that need something (the name in their slot `needs`) that `finds`
+// does not find. When it cannot be told here, the one where it cannot: the Python
+// path then asks, and raises where it raises.
 // Everything is held: Python code that runs meanwhile can replace it.
 template <typename Finds>
-bool calls_one(PyObject* collection, Py_ssize_t needs, const Finds& finds) {
+Py_ssize_t first_called(PyObject* collection, Py_ssize_t needs, const Finds& finds) {
     const auto middleware = py::reinterpret_borrow<py::object>(collection);
     const Py_ssize_t count = PySequence_Size(middleware.ptr());
     for (Py_ssize_t i = 0; i < count; ++i) {
@@ -1247,10 +1249,11 @@ bool calls_one(PyObject* collection, Py_ssize_t needs, const Finds& finds) {
             item && Py_TYPE(item.ptr()) == sanic.middleware ? slot(item.ptr(), needs) : nullptr);
         if (name && !name.is_none() && !finds(name.ptr())) continue;
         PyErr_Clear();
-        return true;
+        return i;
     }
-    if (count < 0) PyErr_Clear();
-    return count < 0;
+    if (count >= 0) return -1;
+    PyErr_Clear();
+    return 0;
 }
 
 // Whether a request's context has a name, or may have it: Middleware.finds_ctx(),
@@ -1279,9 +1282,9 @@ bool has_response_middleware(PyObject* request) {
         auto own = py::reinterpret_steal<py::object>(extra && name ? PyObject_GetAttr(extra, name) : nullptr);
         const int some = own ? PyObject_IsTrue(own.ptr()) : -1;
         if (some < 0) PyErr_Clear();
-        if (some) return some < 0 || calls_one(own.ptr(), sanic.needs_ctx, finds);
+        if (some) return some < 0 || first_called(own.ptr(), sanic.needs_ctx, finds) >= 0;
     }
-    return calls_one(slot(app.ptr(), sanic.response_middleware), sanic.needs_ctx, finds);
+    return first_called(slot(app.ptr(), sanic.response_middleware), sanic.needs_ctx, finds) >= 0;
 }
 
 // CredentialGuard(handler, check, table_of, admits, refuse): the callable that
@@ -1565,9 +1568,11 @@ void add_credential_guard(py::module_& m) {
     m.add_object("CredentialGuard", type);
 }
 
-// request.sanic_calls(request, middleware): whether one of these request middleware
-// is called. Middleware.finds_cookie() (as many instructions again), while nobody
-// has changed the headers or read the cookies, which may have been changed since.
+// request.sanic_calls(request, middleware): those of these request middleware that are
+// left to go through, the ones before the first that is called being skipped. That one
+// is its function where its cookie was found here, so that it is not looked for again.
+// What Middleware.finds_cookie() says, while nobody has changed the headers or read the
+// cookies, which may have been changed since: those after the first are asked by it.
 PyObject* request_sanic_calls(PyObject* self, PyObject* const* args, Py_ssize_t nargs) {
     if (nargs != 2 || !sanic.request || !PyObject_TypeCheck(args[0], sanic.request)) {
         PyErr_SetString(PyExc_TypeError, "sanic_calls(request, middleware)");
@@ -1575,13 +1580,27 @@ PyObject* request_sanic_calls(PyObject* self, PyObject* const* args, Py_ssize_t 
     }
     const bool as_sent = headers_sent(args[0]) == &request_of(self)
         && slot(args[0], sanic.r.parsed_cookies) == Py_None;
-    return PyBool_FromLong(calls_one(args[1], sanic.needs_cookie, [&](PyObject* needed) {
+    bool found = false;
+    const auto first = first_called(args[1], sanic.needs_cookie, [&](PyObject* needed) {
         if (!as_sent || !PyUnicode_Check(needed) || !PyUnicode_IS_ASCII(needed)) return true;
         const auto name = ascii_view(needed);
         static PyObject* const header = PyUnicode_InternFromString("cookie");
         const auto cookies = request_of(self).find_header(header);  // the first, as get_cookies()
-        return cookies && cookies->find(name) != std::string_view::npos;
-    }));
+        return found = cookies && cookies->find(name) != std::string_view::npos;
+    });
+    if (first < 0) return PyTuple_New(0);
+    if (!first && !found) return Py_NewRef(args[1]);
+    const Py_ssize_t size = PySequence_Size(args[1]), count = std::max<Py_ssize_t>(size - first, 0);
+    auto left = py::reinterpret_steal<py::object>(size < 0 ? nullptr : PyTuple_New(count));
+    for (Py_ssize_t i = 0; left && i < count; ++i) {
+        PyObject* item = PySequence_GetItem(args[1], first + i);
+        if (!item) return nullptr;
+        if (PyObject* func = !i && found && Py_IS_TYPE(item, sanic.middleware) ? slot(item, sanic.func) : nullptr;
+                func && !Py_IS_TYPE(func, sanic.middleware))
+            Py_SETREF(item, Py_NewRef(func));
+        PyTuple_SET_ITEM(left.ptr(), i, item);
+    }
+    return left.release().ptr();
 }
 
 // request.sanic_finish(request, exchange, response, engine=None): the flat path's

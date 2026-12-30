@@ -126,6 +126,26 @@ def test_a_cookie_that_other_middleware_removes_is_not_found(app):
     assert calls == []
 
 
+def test_what_the_first_that_is_called_does_with_the_cookies_counts(app):
+    calls = []
+
+    @app.on_request(needs_cookie="missing", priority=9)
+    def skipped(request):
+        calls.append("skipped")
+
+    @app.on_request(needs_cookie="first", priority=8)
+    def first(request):
+        calls.append("first")
+        del request.cookies["removed"]
+        request.cookies["brought"] = ["1"]
+
+    for name in ("removed", "brought", "kept", "missing"):
+        app.on_request(lambda request, name=name: calls.append(name), needs_cookie=name)
+    app.get("/")(lambda request: text(""))
+    app.test_client.get("/", headers={"cookie": "removed=1; first=1; kept=1"})
+    assert calls == ["first", "brought", "kept"]
+
+
 @pytest.mark.parametrize("on", ("on_request", "on_response"))
 def test_those_that_need_nothing_are_called_after_one_that_is_not(app, on):
     needs = {"on_request": "needs_cookie", "on_response": "needs_ctx"}[on]

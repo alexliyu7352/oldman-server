@@ -1127,8 +1127,8 @@ class NativeApplication:
                     if middleware:
                         # ---- OldmanServer._run_request_middleware ----
                         request._request_middleware_started = True
-                        if extra.needs_cookie and not native.sanic_calls(request, middleware):
-                            middleware = ()  # each needs a cookie that is not there
+                        if extra.needs_cookie:  # without those before the first that is called
+                            middleware = native.sanic_calls(request, middleware)
                         for item in middleware:
                             if type(item) is Middleware:
                                 if item.needs_cookie is not None and not item.finds_cookie(request):

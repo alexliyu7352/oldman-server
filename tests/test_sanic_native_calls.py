@@ -480,8 +480,9 @@ def test_sanic_finish_while_python_code_changes_what_it_reads(change):
     assert set(compared) <= {str} and bool(compared) == (change != "collection")
 
 
-def test_sanic_calls_asks_which_request_middleware_is_called():
-    """As the Python path asks each in turn, with Middleware.finds_cookie."""
+def test_sanic_calls_leaves_the_request_middleware_that_is_called():
+    """The Python path asks each in turn, with Middleware.finds_cookie. Here those before
+    the first that is called are gone, and that one is not asked again."""
     choose = random.Random(20261227)
     names = "a", "session_id", "ession", "日", None
     parts = (b"a", b"session_id", b"ession", "日".encode(), b"=", b"=", b";", b"; ", b" ", b"__Host-", b"\xe6", b"1")
@@ -495,39 +496,59 @@ def test_sanic_calls_asks_which_request_middleware_is_called():
     for _ in range(20000):
         headers = [(choose.choice([b"Cookie", b"cookie", b"X-Cookie"]), b"".join(choose.choices(parts, k=choose.randrange(6))))
                    for _ in range(choose.randrange(4))]
-        request = ApplicationRequest("GET", b"/", tuple(headers), b"", http_version="1.1",
-                                     client=("127.0.0.1", 40000), server=("127.0.0.1", 8000))
+        request = native("GET", b"/", headers=tuple(headers))
         made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
         middleware = deque(item(choose.choice(names[:4] * 5 + names)) for _ in range(choose.randrange(3)))
-        calls = request.sanic_calls(made_request, middleware)
+        held = list(middleware)
+        left = request.sanic_calls(made_request, middleware)
         assert made_request._headers is host._NATIVE_UNSET  # asked without making anything
-        asked = any(type(each) is not Middleware or each.needs_cookie is None or each.finds_cookie(made_request)
-                    for each in middleware)
-        ascii_only = all(getattr(each, "needs_cookie", None) != "日" for each in middleware)
-        assert calls == asked or (calls and not ascii_only), headers
+        assert list(middleware) == held
+        calls = bool(left)
+
+        def told(each):  # whether the cookie of `each` is there; None: Python has to be asked
+            if type(each) is not Middleware or each.needs_cookie in (None, "日"):
+                return None
+            return each.finds_cookie(made_request)
+        first = next((i for i, each in enumerate(held) if told(each) is not False), len(held))
+        expected = held[first:]
+        if expected and told(expected[0]):
+            expected[0] = leave
+        assert list(left) == expected, headers
         seen[calls] += 1
         # Reading the headers changes nothing; once they are changed, or are those
         # of another request, each is to be asked.
         made_request.headers.get("cookie")
-        assert request.sanic_calls(made_request, middleware) == calls
+        assert list(request.sanic_calls(made_request, middleware)) == expected
         if choose.random() < .5:
             made_request.headers["x"] = "1"
         else:
-            other = ApplicationRequest("GET", b"/", (), b"", http_version="1.1",
-                                       client=("127.0.0.1", 40000), server=("127.0.0.1", 8000))
+            other = native("GET", b"/", headers=())
             made_request.headers = python_prepare(other, FINISHED_FOR, 1 << 20, float("inf"))[0].headers
-        assert request.sanic_calls(made_request, middleware) == bool(middleware)
+        left = request.sanic_calls(made_request, middleware)
+        assert left is middleware if middleware else not left
     assert min(seen.values()) > 2000
     for collection in (5, None, Refuses(), {leave}):
-        assert request.sanic_calls(made_request, collection)
+        assert request.sanic_calls(made_request, collection) is collection
     # Cookies that other middleware has put there, while the headers are unread.
     made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
     needs = [Middleware(leave, REQUEST, needs_cookie="brought")]
     assert not request.sanic_calls(made_request, needs)
     made_request.parsed_cookies = {"brought": "1"}
-    assert request.sanic_calls(made_request, needs)
+    assert request.sanic_calls(made_request, needs) is needs
     with pytest.raises(TypeError):
         request.sanic_calls(object(), ())
+
+
+def test_sanic_calls_leaves_a_middleware_whose_function_cannot_stand_for_it():
+    """A Middleware as the function would be asked for its own cookie, and one that is
+    missing raises in the Python path."""
+    request = native("GET", b"/", headers=((b"Cookie", b"a=1"),))
+    made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
+    nested = Middleware(Middleware(leaves, REQUEST, needs_cookie="other"), REQUEST, needs_cookie="a")
+    without = Middleware(leaves, REQUEST, needs_cookie="a")
+    del without.func
+    for item in (nested, without):
+        assert request.sanic_calls(made_request, (item,)) == (item,)
 
 
 def assigned(headers):
