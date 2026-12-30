@@ -5,6 +5,7 @@ import ctypes
 import importlib.util
 import itertools
 import random
+import subprocess
 import sys
 from types import SimpleNamespace
 
@@ -915,6 +916,105 @@ def test_the_cookies_of_a_request_are_parsed_natively(monkeypatch):
     made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
     assert made_request.cookies.get("a") == "2" and made_request.cookies["b"] == ["x y"]
     assert len(parsed) == 1 and parsed[0] is made_request.cookies
+
+
+class Name(str):
+    __slots__ = ()
+
+
+class AnyCase(str):
+    __slots__ = ()
+
+    def __hash__(self):
+        return hash(str(self).lower())
+
+    def __eq__(self, other):
+        return str(self).lower() == str(other).lower()
+
+
+class Broken(str):
+    __slots__ = ()
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        raise ValueError(str(self))
+
+
+class Values(list):
+    def __getitem__(self, index):
+        return "the first"
+
+
+def looked_up(parameters, *args, **keywords):
+    try:
+        return parameters.get(*args, **keywords)
+    except Exception as error:
+        return type(error), error.args
+
+
+def test_the_lookup_of_a_cookie_is_the_one_in_python():
+    natively, python = cookies.CookieRequestParameters, python_cookies().CookieRequestParameters
+    assert type(natively.__dict__["get"]) is type(str.join) and python.get.__code__.co_filename == cookies.__file__
+    choose = random.Random(20261230)
+    bare = ["a", "b", "ab", "", "é", "日", "日a", "😀", "\udce6", "_", "__", "__Host", "session_id"]
+    names = [prefix + name for name in bare
+             for prefix in ("", "__Host-", "__Secure-", "__host-", "x_Host-", "__Host-__Host-", "__Secure")]
+    asked = names + [Name("a"), AnyCase("a"), AnyCase("__HOST-A"), None, 5, b"a", ("a",)]
+    odd = [Name("a"), Name("__Host-a"), AnyCase("a"), AnyCase("__host-a"), AnyCase("__secure-a"), None, 5, b"a",
+           Broken("a"), Broken("__Host-a"), Broken("__Secure-a")]
+    values = [["1"], ["2", "3"], ["4"], [5], [None]]
+    odd_values = [[], None, ("6",), "78", (), "", 9, {0: "10"}, Values(["11"]), Values()]
+    none = object()
+    for number in range(20000):
+        sent = {name: choose.choice(values) for name in choose.sample(names, 60 if number % 100 == 0 else choose.randrange(6))}
+        if number % 5 == 1 and sent:
+            sent[choose.choice(list(sent))] = choose.choice(odd_values)
+        if number % 3 == 0 and str(key := choose.choice(odd)) not in sent:
+            sent[key] = choose.choice(values)
+        for name in choose.sample(asked, 8) + [name.removeprefix("__Host-") for name in sent if type(name) is str]:
+            for args, keywords in ((name,), {}), ((name, none), {}), ((name,), {"default": none}):
+                found = looked_up(natively(sent), *args, **keywords)
+                assert found == looked_up(python(sent), *args, **keywords), (sent, name)
+
+    def hidden(base):
+        return type("Hidden", (base,), {"__contains__": lambda self, name: False})({"__Host-a": ["1"], "a": ["2"]})
+    assert hidden(natively).get("a") == hidden(python).get("a") == "2"  # a subclass has the one in Python
+    one = {"a": ["1"]}
+    for args, keywords in [((), {}), (("a", 1, 2), {}), (("b", 1, 2), {}), ((), {"name": "a"}), ((), {"default": 1}),
+                           ((), {"name": "b", "default": 1}), (("b", 1), {"default": 1}), (("a",), {"other": 1}),
+                           (("b",), {"defaults": 1}), (("a",), {"name": "a"}), (([],), {})]:
+        assert looked_up(natively(one), *args, **keywords) == looked_up(python(one), *args, **keywords)
+
+
+def test_the_lookup_of_a_cookie_keeps_no_references():
+    value, none, name = object(), object(), "".join(["na", "me"])
+    parameters = cookies.CookieRequestParameters({"__Secure-name": [value]})
+    parameters.get(name)  # the names with prefixes are remembered
+    counted = (value, none, name, parameters, cookies._known_with_prefixes[name])
+    before = [sys.getrefcount(each) for each in counted]
+    kept = [parameters.get(name) for _ in range(100)] + [parameters.get("other", none) for _ in range(100)]
+    assert kept == [value] * 100 + [none] * 100
+    assert [sys.getrefcount(each) for each in counted] == [before[0] + 100, before[1] + 100, *before[2:]]
+    del kept
+    parameters.get(name, default=none), parameters.get("other", default=none), looked_up(parameters, "a", 1, 2)
+    assert [sys.getrefcount(each) for each in counted] == before
+
+
+def test_the_names_remembered_with_prefixes_do_not_grow_without_end():
+    for module in (cookies, python_cookies()):
+        sent = module.CookieRequestParameters({"__Host-n5": ["1"], "n700": ["2"]})
+        assert [n for n in range(1000) if sent.get(f"n{n}")] == [5, 700]
+        assert sent.get("n5") == "1" and sent.get("n700") == "2"
+        assert 0 < len(module._known_with_prefixes) <= 256
+
+
+def test_a_get_that_the_program_has_put_in_place_stays():
+    subprocess.run([sys.executable, "-W", "ignore", "-c", """if True:
+        from oldman_server.cookies.request import CookieRequestParameters
+        CookieRequestParameters.get = mine = lambda self, name, default=None: "mine"
+        import oldman_server.native.host
+        assert CookieRequestParameters.get is mine and CookieRequestParameters({"a": ["1"]}).get("a") == "mine"
+        """], check=True)
 
 
 def encoded(encode, text):

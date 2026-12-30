@@ -1,6 +1,5 @@
 import re
 
-from functools import lru_cache
 from typing import Any
 
 from oldman_server.cookies.response import Cookie
@@ -18,15 +17,28 @@ def _with_prefixes(name: str) -> tuple[str, str]:
     return f"{_HOST_PREFIX}{name}", f"{_SECURE_PREFIX}{name}"
 
 
-# Programs ask for few names, again and again.
-_known_with_prefixes = lru_cache(maxsize=256)(_with_prefixes)
+class _KnownWithPrefixes(dict):
+    """_with_prefixes() of the names that were asked for before: programs ask
+    for few, again and again. The native host reads it too: with an lru_cache,
+    which it would have to call, a lookup takes a quarter longer."""
+
+    def __missing__(self, name: str) -> tuple[str, str]:
+        if len(self) >= 256:
+            self.clear()
+        made = self[name] = _with_prefixes(name)
+        return made
+
+
+_known_with_prefixes = _KnownWithPrefixes()
 
 
 def sent_name(cookies: dict, name: str) -> str:
     """The name that a cookie was sent with: with a prefix, if it was."""
     # Names that are equal may be written differently, as members of enums are.
-    prefixes = _known_with_prefixes if type(name) is str else _with_prefixes
-    host, secure = prefixes(name)
+    host, secure = (
+        _known_with_prefixes[name] if type(name) is str
+        else _with_prefixes(name)
+    )
     return host if host in cookies else secure if secure in cookies else name
 
 
@@ -136,6 +148,8 @@ class CookieRequestParameters(RequestParameters):
         key = key.rstrip("_").replace("_", "-")
         return str(self.get(key, ""))
 
+    # The native host answers most of these itself (cookies_get in
+    # native/bridge.cc) and calls this for the rest.
     def get(self, name: str, default: Any | None = None) -> Any | None:
         # Without cookies, as most requests are, nothing is looked for.
         values = dict.get(self, sent_name(self, name)) if self else None
@@ -145,3 +159,7 @@ class CookieRequestParameters(RequestParameters):
         self, name: str, default: list[Any] | None = None
     ) -> list[Any]:
         return super().getlist(sent_name(self, name), default)
+
+
+# By which the native host knows that the program has put no other in its place.
+get_in_python = CookieRequestParameters.get

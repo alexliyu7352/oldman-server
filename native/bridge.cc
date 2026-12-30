@@ -632,14 +632,28 @@ bool looked_up(PyObject* self, PyObject* key, std::optional<std::string_view>& v
     return true;
 }
 
+// self.function(...), for a method in Python that a native one is in the place of.
+PyObject* in_python(PyObject* function, PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* keywords) {
+    PyObject* method = PyMethod_New(function, self);
+    PyObject* result = method ? PyObject_Vectorcall(method, args, static_cast<size_t>(count), keywords) : nullptr;
+    Py_XDECREF(method);
+    return result;
+}
+
+// Puts a native method in the place of the one in Python, which it returns.
+PyObject* take_place(PyTypeObject* type, PyMethodDef& method) {
+    const py::handle owner(reinterpret_cast<PyObject*>(type));
+    py::object function = owner.attr(method.ml_name);
+    auto native = py::reinterpret_steal<py::object>(PyDescr_NewMethod(type, &method));
+    if (!native) throw py::error_already_set();
+    owner.attr(method.ml_name) = native;
+    return function.release().ptr();
+}
+
 PyObject* headers_get(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* keywords) {
     std::optional<std::string_view> value;
-    if (keywords || count < 1 || count > 2 || !looked_up(self, args[0], value)) {
-        PyObject* method = PyMethod_New(lookups.get, self);
-        PyObject* result = method ? PyObject_Vectorcall(method, args, static_cast<size_t>(count), keywords) : nullptr;
-        Py_XDECREF(method);
-        return result;
-    }
+    if (keywords || count < 1 || count > 2 || !looked_up(self, args[0], value))
+        return in_python(lookups.get, self, args, count, keywords);
     if (value) return guarded([&] { return ApplicationRequest::sanic_value(*value); });
     return Py_NewRef(count == 2 ? args[1] : Py_None);
 }
@@ -675,11 +689,7 @@ void set_header_lookups(py::handle type) {
     auto* headers = reinterpret_cast<PyTypeObject*>(Py_NewRef(type.ptr()));
     lookups = {headers, slot_offset(headers, "_native"), slot_offset(headers, "_header")};
     PyObject** const kept[] = {&lookups.get, &lookups.getitem, &lookups.contains, &lookups.truth};
-    for (size_t i = 0; i < std::size(header_methods); ++i) {
-        const char* name = header_methods[i].ml_name;
-        *kept[i] = py::object(type.attr(name)).release().ptr();
-        type.attr(name) = py::reinterpret_steal<py::object>(PyDescr_NewMethod(headers, &header_methods[i]));
-    }
+    for (size_t i = 0; i < std::size(header_methods); ++i) *kept[i] = take_place(headers, header_methods[i]);
 }
 
 // The getter of Request.headers (request/types.py).
@@ -695,6 +705,40 @@ PyObject* request_headers(PyObject*, PyObject* request) {
     fill(headers, lookups.header, Py_None);
     replace(request, sanic.r.headers, headers);
     return headers;
+}
+
+// CookieRequestParameters.get() (oldman_server.cookies.request).
+struct CookieLookup {
+    PyTypeObject* type = nullptr;
+    PyObject *get = nullptr, *with_prefixes = nullptr;  // the one in Python, and _known_with_prefixes
+} cookie_lookup;
+
+PyObject* cookies_get(PyObject* self, PyObject* const* args, Py_ssize_t count, PyObject* keywords) {
+    const auto python = [&] { return in_python(cookie_lookup.get, self, args, count, keywords); };
+    if (keywords ? count != 1 || PyTuple_GET_SIZE(keywords) != 1
+                       || PyUnicode_CompareWithASCIIString(PyTuple_GET_ITEM(keywords, 0), "default")
+                 : count < 1 || count > 2) return python();
+    if (!Py_IS_TYPE(self, cookie_lookup.type) || !PyUnicode_CheckExact(args[0])) return python();
+    PyObject* values = nullptr;
+    if (PyDict_GET_SIZE(self)) {
+        const auto prefixed = py::reinterpret_steal<py::object>(PyObject_GetItem(cookie_lookup.with_prefixes, args[0]));
+        if (!prefixed) return nullptr;
+        for (auto* name : {PyTuple_GET_ITEM(prefixed.ptr(), 0), PyTuple_GET_ITEM(prefixed.ptr(), 1), args[0]}) {
+            values = PyDict_GetItemWithError(self, name);
+            if (values) break;
+            if (PyErr_Occurred()) return nullptr;
+        }
+    }
+    if (!values) return Py_NewRef(count == 2 || keywords ? args[1] : Py_None);
+    if (!PyList_CheckExact(values) || !PyList_GET_SIZE(values)) return python();
+    return Py_NewRef(PyList_GET_ITEM(values, 0));
+}
+
+PyMethodDef cookie_get = {"get", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(cookies_get)), lookup_flags, nullptr};
+
+void set_cookie_lookup(py::type type, py::object with_prefixes) {
+    auto* parameters = reinterpret_cast<PyTypeObject*>(type.release().ptr());
+    cookie_lookup = {parameters, take_place(parameters, cookie_get), with_prefixes.release().ptr()};
 }
 
 // parse_cookie_as(raw, kind) (oldman_server.cookies.request), or None for what it is left
@@ -2318,6 +2362,7 @@ PYBIND11_MODULE(_native, m) {
     add_credential_guard(m);
     m.def("set_sanic_types", &set_sanic_types);
     m.def("set_header_lookups", &set_header_lookups);
+    m.def("set_cookie_lookup", &set_cookie_lookup);
     m.def("set_response_headers", &set_response_headers);
     m.def("set_cors_codes", [](bool on) { cors_codes = on; });
     if (PyModule_AddFunctions(m.ptr(), header_functions) < 0) throw py::error_already_set();

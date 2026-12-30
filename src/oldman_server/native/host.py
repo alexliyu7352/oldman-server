@@ -1777,6 +1777,9 @@ _native.set_sanic_types(Request, _BufferedExchange, _NATIVE_UNSET, Stage.HANDLER
                         _sent_content_type, parse_url, json_dumps, NotFound, Route, OldmanServer, Middleware)
 # The lookups in request.headers that a program makes most are native too.
 _native.set_header_lookups(NativeHeaders)
+# So is request.cookies.get(), unless the program has put its own in that place.
+if _cookies.CookieRequestParameters.get is _cookies.get_in_python:
+    _native.set_cookie_lookup(_cookies.CookieRequestParameters, _cookies._known_with_prefixes)
 Request.headers = Request.headers.getter(_native.request_headers)
 _native.set_response_headers(Header, _ENCODED_HEADERS, _cached_header, _encode_header,
                              _BufferedExchange._encode_headers)
