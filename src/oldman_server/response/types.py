@@ -34,6 +34,9 @@ HEADER_TRANSLATION_TABLE = str.maketrans("", "", "\r\n\x00")
 # native host sets a function that builds no Header for a plain dict.
 keep_headers: Callable[[Mapping[str, str]], Header | tuple] = Header
 
+# For text to be sent; the native host sets one that is faster with long text.
+encode_text: Callable[[str], bytes] = str.encode
+
 
 class BaseHTTPResponse:
     """The base class for all HTTP Responses"""
@@ -73,6 +76,8 @@ class BaseHTTPResponse:
     def _encode_body(self, data: str | bytes | None):
         if data is None:
             return b""
+        if type(data) is str:
+            return encode_text(data)
         return data.encode() if hasattr(data, "encode") else data  # type: ignore
 
     @property
@@ -151,7 +156,10 @@ class BaseHTTPResponse:
                 "Response stream was ended, no more response data is "
                 "allowed to be sent."
             )
-        data = data.encode() if hasattr(data, "encode") else data or b""  # type: ignore
+        if type(data) is str:
+            data = encode_text(data)
+        else:
+            data = data.encode() if hasattr(data, "encode") else data or b""  # type: ignore
         await self.stream.send(
             data,  # type: ignore
             end_stream=end_stream or False,
@@ -286,7 +294,7 @@ class HTTPResponse(BaseHTTPResponse):
         # str encoded.
         kind = type(body)
         if type(self) is HTTPResponse and (kind is bytes or kind is str):
-            self.body = body if kind is bytes else body.encode()
+            self.body = body if kind is bytes else encode_text(body)
         else:
             self.body = self._encode_body(body)
         self.status = status

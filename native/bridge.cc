@@ -8,6 +8,7 @@
 #include <cstring>
 #include <pybind11/pybind11.h>
 #include "routes.hh"
+#include "utf8.hh"
 #include <pybind11/stl.h>
 #include <limits>
 #include <mutex>
@@ -1748,7 +1749,7 @@ PyObject* plain_response(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
         return nullptr;
     }
     auto body = py::reinterpret_steal<py::object>(PyBytes_CheckExact(args[0]) ? Py_NewRef(args[0])
-                                                                            : PyUnicode_AsUTF8String(args[0]));
+                                                                            : probe::utf8::encode(args[0]));
     PyObject* response = body ? new_response(sanic.http_response, args[1], args[2], args[3]) : nullptr;
     if (response) fill(response, sanic.h.body, body.ptr());
     return response;
@@ -1775,7 +1776,11 @@ PyObject* json_response(PyObject*, PyObject* const* args, Py_ssize_t nargs) {
     return response;
 }
 
+// encode_text(text): str.encode(text)
+PyObject* encode_text(PyObject*, PyObject* text) { return probe::utf8::encode(text); }
+
 PyMethodDef response_functions[] = {
+    {"encode_text", encode_text, METH_O, nullptr},
     {"plain_response", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(plain_response)), METH_FASTCALL,
      nullptr},
     {"json_response", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(json_response)), METH_FASTCALL,

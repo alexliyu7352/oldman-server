@@ -1781,5 +1781,6 @@ Request.headers = Request.headers.getter(_native.request_headers)
 _native.set_response_headers(Header, _ENCODED_HEADERS, _cached_header, _encode_header,
                              _BufferedExchange._encode_headers)
 _response_types.keep_headers = _native.keep_headers
+_response_types.encode_text = _native.encode_text
 # json(), text(), raw() and html() make their responses natively.
 _convenience.native_plain, _convenience.native_json = _native.plain_response, _native.json_response

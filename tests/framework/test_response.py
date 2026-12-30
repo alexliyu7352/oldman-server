@@ -28,10 +28,12 @@ from oldman_server.response import (
     empty,
     file,
     file_stream,
+    html,
     json,
     raw,
     text,
 )
+from oldman_server.response import types as response_types
 
 
 JSON_DATA = {"ok": True}
@@ -540,6 +542,77 @@ def test_raw_response(app):
     request, response = app.test_client.get("/test")
     assert response.content_type == DEFAULT_HTTP_CONTENT_TYPE
     assert response.body == b"raw_response"
+
+
+@pytest.mark.parametrize("words", ("系統維護 とシステム", "Описание функций", "café — naïve", "great 😀 thanks", "plain"))
+def test_text_of_every_script_is_sent_as_utf_8(app: OldmanServer, words, monkeypatch):
+    page = "".join(f'<li class="item"><a href="/{i}">{words}</a></li>\n' for i in range(50))
+
+    @app.get("/html")
+    async def html_page(request):
+        return html(page)
+
+    @app.get("/response")
+    async def response_page(request):
+        return HTTPResponse(page, content_type="text/html; charset=utf-8")
+
+    @app.get("/stream")
+    async def stream(request):
+        response = await request.respond(content_type="text/plain; charset=utf-8")
+        await response.send(page)
+        await response.send(words)
+        await response.eof()
+
+    @app.websocket("/ws")
+    async def socket(request, ws):
+        await ws.send(page)
+
+    _, response = app.test_client.get("/html")
+    assert response.status == 200 and response.body == page.encode()
+    # The native host has set its function by now.
+    encoded, encode_text = [], response_types.encode_text
+    monkeypatch.setattr(response_types, "encode_text", lambda data: encoded.append(data) or encode_text(data))
+    for path, expected in (("/response", page), ("/stream", page + words)):
+        _, response = app.test_client.get(path)
+        assert response.status == 200 and response.body == expected.encode()
+
+    async def mimic(ws):
+        await ws.recv()
+        await ws.recv()  # the server closes: ConnectionClosedOK
+
+    _, proxy = app.test_client.websocket("/ws", mimic=mimic)
+    assert proxy.client_received == [page]
+    assert [*filter(None, encoded)] == [page, page, words, page]  # eof() sends ""
+
+
+def test_the_encode_of_a_str_subclass_is_called(app: OldmanServer):
+    class Marked(str):
+        def encode(self, *args):
+            return b"<" + super().encode(*args) + b">"
+
+    @app.get("/response")
+    async def response_page(request):
+        return HTTPResponse(Marked("\u4e2d" * 100))
+
+    @app.get("/stream")
+    async def stream(request):
+        response = await request.respond()
+        await response.send(Marked("\u4e2d" * 100), True)
+
+    @app.websocket("/ws")
+    async def socket(request, ws):
+        await ws.send(Marked("\u4e2d" * 100))
+
+    for path in ("/response", "/stream"):
+        _, response = app.test_client.get(path)
+        assert response.text == "<" + "\u4e2d" * 100 + ">"
+
+    async def mimic(ws):
+        await ws.recv()
+        await ws.recv()  # the server closes: ConnectionClosedOK
+
+    _, proxy = app.test_client.websocket("/ws", mimic=mimic)
+    assert proxy.client_received == ["<" + "\u4e2d" * 100 + ">"]
 
 
 def test_empty_response(app):

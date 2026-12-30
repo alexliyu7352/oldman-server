@@ -14,6 +14,7 @@ from oldman_server.log import websockets_logger
 from oldman_server.server.protocols.base_protocol import ConnectionProtocol
 
 from ...exceptions import ServerError, WebsocketClosed
+from ...response import types as _response_types
 from .frame import WebsocketFrameAssembler
 
 
@@ -747,7 +748,11 @@ class WebsocketImplProtocol:
             # strings and bytes-like objects are iterable.
 
             if isinstance(message, str):
-                self.ws_proto.send_text(message.encode("utf-8"))
+                self.ws_proto.send_text(
+                    _response_types.encode_text(message)
+                    if type(message) is str
+                    else message.encode("utf-8")
+                )
                 await self.send_data(self.ws_proto.data_to_send())
 
             elif isinstance(message, (bytes, bytearray, memoryview)):

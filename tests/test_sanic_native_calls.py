@@ -1,6 +1,8 @@
 """The flat path's native calls must leave the same state as the Python they replace."""
 import asyncio
 from collections import deque
+import ctypes
+import itertools
 import random
 from types import SimpleNamespace
 
@@ -13,7 +15,7 @@ from oldman_server.cookies import request as cookies
 from oldman_server.exceptions import BadURL, URITooLong
 from oldman_server.http.constants import Stage
 from oldman_server.middleware import Middleware, MiddlewareLocation
-from oldman_server.response import HTTPResponse, empty, html, json, raw, redirect, text
+from oldman_server.response import HTTPResponse, empty, html, json, raw, redirect, text, types as response_types
 import uvloop
 
 from oldman_server.native import _native, host
@@ -868,3 +870,58 @@ def test_the_cookies_of_a_request_are_parsed_natively(monkeypatch):
     made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
     assert made_request.cookies.get("a") == "2" and made_request.cookies["b"] == ["x y"]
     assert parsed == [made_request.cookies]
+
+
+def encoded(encode, text):
+    try:
+        return encode(text)
+    except UnicodeEncodeError as error:
+        return str(error), error.object, error.start, error.end
+
+
+def test_encode_text_is_str_encode():
+    """Each code point; characters of one to three bytes in every order; one among others of each length, at every place
+    of a block and of what is left after the last one."""
+    choose = random.Random(20261230)
+    every = [chr(c) for c in range(0x110000)]
+    # Each is in the first block of one, and in what is left of another; surrogates too.
+    texts = ["".join(every[i:i + 64]) for i in range(0, len(every), 32)]
+    texts += ["abc" + "".join(eight) + "d" * 60 for eight in itertools.product("e\u0430\u4e2d", repeat=8)]
+    kinds = [("a", "\xe9"), ("a", "\u4e2d"), ("a", "\U0001f600"), ("\xe9", "\u4e2d"), ("\u4e2d", "a"), ("\u4e2d", "\xe9"),
+             ("\u4e2d", "\U0001f600"), ("\U0001f600", "a"), ("a", "\ud800"), ("\u4e2d", "\udfff"), ("\U0001f600", "\ud83d"), ("\U0001f600", "\udfff"),
+             ("\xe9", "\U0001f600"), ("\u0430", "\U0001f600")]
+    texts += [one * i + other + one * (length - i - 1) for one, other in kinds for length in range(1, 132) for i in range(length)]
+    pools = ["a" * 60 + "\u4e2d", "a\xe9", "a\u0430\u4e2d", "a\u4e2d\U0001f600", "\x7f\x80\u07ff\u0800\ud7ff\ue000\uffff\U00010000\U0010ffff\0"]
+    texts += ["".join(choose.choices(choose.choice(pools), k=choose.randrange(400))) for _ in range(20000)]
+    for text_ in texts:
+        assert encoded(_native.encode_text, text_) == encoded(str.encode, text_), ascii(text_)
+
+    class Text(str):
+        pass
+    kept = "\u4e2d" * 100
+    ctypes.pythonapi.PyUnicode_AsUTF8AndSize(ctypes.py_object(kept), None)  # the str keeps its UTF-8 from now on
+    for text_ in (kept, Text("\u4e2d" * 100), Text("a")):
+        assert _native.encode_text(text_) == text_.encode()
+    for other in (None, b"a" * 100, 5):
+        with pytest.raises(TypeError):
+            _native.encode_text(other)
+    with pytest.raises(TypeError):
+        _native.plain_response(bytearray(100), 200, "text/plain", None)
+
+
+def test_the_text_of_a_response_is_encoded_natively(monkeypatch):
+    assert response_types.encode_text is _native.encode_text
+    calls = []
+
+    def encode(text):
+        calls.append(text)
+        return _native.encode_text(text)
+    monkeypatch.setattr(response_types, "encode_text", encode)
+
+    class Page(HTTPResponse):
+        pass
+    page = "<p>\u4e2d\u6587 \xe9 \u0430</p>"
+    # html(), text() and raw() call the C++ function themselves.
+    responses = [html(page), text(page), raw(page), HTTPResponse(page), Page(page), json(None, dumps=lambda value: page)]
+    assert [response.body for response in responses] == [page.encode()] * 6
+    assert calls == [page] * 3
