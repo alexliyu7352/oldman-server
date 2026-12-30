@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from http.cookies import SimpleCookie
+from time import process_time
 from unittest.mock import Mock
 
 import pytest
@@ -25,6 +26,21 @@ def test_request_cookies():
     assert c.getlist("abc") == ["xyz"]
     assert c.getlist("") == ["bare", "bare2"]
     assert c.getlist("bare") == []
+
+
+@pytest.mark.parametrize("sent, value", [
+    ('"a b"', "a b"), ('"a\\073b\\054"', "a;b,"), (r'"\"x\""', '"x"'), (r'"\\"', "\\"),
+    (r'"\377\400\08"', "\xff40008"), (r'"\"', "\\"), ('"\\\n"', "\\\n"), (r'"\\073"', r"\073"),
+    ('""', '""'), ('"', '"'), (r'a\073', r"a\073"), (r'"a\073', r'"a\073')])
+def test_the_escapes_of_a_value_in_quotes(sent, value):
+    assert parse_cookie(f"a={sent}") == {"a": [value]}
+
+
+def test_a_value_of_many_escapes_takes_time_by_its_length():
+    """Not by the square of it: this took half a minute of CPU."""
+    started = process_time()
+    parse_cookie('a="' + "\\" * 100_000 + '"')
+    assert process_time() - started < 5
 
 
 # ------------------------------------------------------------ #

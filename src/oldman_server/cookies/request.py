@@ -9,43 +9,12 @@ from oldman_server.request.parameters import RequestParameters
 COOKIE_NAME_RESERVED_CHARS = re.compile(
     '[\x00-\x1f\x7f-\xff()<>@,;:\\\\"/[\\]?={} \x09]'
 )
-OCTAL_PATTERN = re.compile(r"\\[0-3][0-7][0-7]")
-QUOTE_PATTERN = re.compile(r"[\\].")
+ESCAPE_PATTERN = re.compile(r"\\(?:([0-3][0-7][0-7])|(.))")
 _HOST_PREFIX, _SECURE_PREFIX = Cookie.HOST_PREFIX, Cookie.SECURE_PREFIX
 
 
-def _unquote(str):  # no cov
-    if str is None or len(str) < 2:
-        return str
-    if str[0] != '"' or str[-1] != '"':
-        return str
-
-    str = str[1:-1]
-
-    i = 0
-    n = len(str)
-    res = []
-    while 0 <= i < n:
-        o_match = OCTAL_PATTERN.search(str, i)
-        q_match = QUOTE_PATTERN.search(str, i)
-        if not o_match and not q_match:
-            res.append(str[i:])
-            break
-        # else:
-        j = k = -1
-        if o_match:
-            j = o_match.start(0)
-        if q_match:
-            k = q_match.start(0)
-        if q_match and (not o_match or k < j):
-            res.append(str[i:k])
-            res.append(str[k + 1])
-            i = k + 2
-        else:
-            res.append(str[i:j])
-            res.append(chr(int(str[j + 1 : j + 4], 8)))  # noqa: E203
-            i = j + 4
-    return "".join(res)
+def _unescape(escape: re.Match) -> str:
+    return chr(int(escape[1], 8)) if escape[1] else escape[2]
 
 
 def parse_cookie(raw: str) -> dict[str, list[str]]:
@@ -88,8 +57,8 @@ def parse_cookie(raw: str) -> dict[str, list[str]]:
         if COOKIE_NAME_RESERVED_CHARS.search(name):  # no cov
             continue
 
-        if len(value) > 2 and value[0] == '"' and value[-1] == '"':  # no cov
-            value = _unquote(value)
+        if len(value) > 2 and value[0] == '"' and value[-1] == '"':
+            value = ESCAPE_PATTERN.sub(_unescape, value[1:-1])
 
         if name in cookies:
             cookies[name].append(value)
