@@ -9,6 +9,7 @@ from httptools.parser.errors import HttpParserInvalidURLError
 import pytest
 from oldman_server import Blueprint, OldmanServer
 from oldman_server.compat import Header
+from oldman_server.cookies import request as cookies
 from oldman_server.exceptions import BadURL, URITooLong
 from oldman_server.http.constants import Stage
 from oldman_server.middleware import Middleware, MiddlewareLocation
@@ -26,8 +27,9 @@ _UNSET = object()
 REQUEST, RESPONSE = MiddlewareLocation
 
 
-def native(method, target, body=b"", http_version="1.1"):
-    headers = ((b"Host", b"127.0.0.1"), (b"Content-Length", str(len(body)).encode()))
+def native(method, target, body=b"", http_version="1.1", headers=None):
+    if headers is None:
+        headers = ((b"Host", b"127.0.0.1"), (b"Content-Length", str(len(body)).encode()))
     return ApplicationRequest(method, target, headers, body, http_version=http_version,
                               client=("127.0.0.1", 40000), server=("127.0.0.1", 8000))
 
@@ -795,3 +797,53 @@ def test_json_response_without_headers():
         _native.json_response({}, b"{}", 200)
     with pytest.raises(TypeError):
         _native.json_response({}, b"{}", 200, "a/b", None, None)
+
+
+COOKIE_PARTS = ("a", "a", "session_id", "__Host-a", "b c", "=", "=", "=", ";", ";", "; ", " ", '"', '"', '"a"', '""', '"""',
+                "\\", '\\"', "\\073", "\\4", ",", "@", "[", "{", "~", "|", "\t", "\n", "\v", "\x0c", "\r", "\x1c", "\x1d",
+                "\x1e", "\x1f", "\x00", "\x7f", "é", "\x85", "\xa0", "日", "\udce6")
+
+
+def python_parse_cookie(raw, monkeypatch):
+    with monkeypatch.context() as patch:
+        patch.setattr(cookies, "native_parse_cookie", None)
+        return cookies.parse_cookie(raw)
+
+
+def test_parse_cookie_is_the_one_in_python(monkeypatch):
+    """The native one leaves to it what is not ASCII and quotes with escapes, and nothing else."""
+    assert cookies.native_parse_cookie is _native.parse_cookie
+    choose = random.Random(20261230)
+    characters = [chr(c) for c in range(128)]
+    strings = [form.replace("?", c) for c in characters
+               for form in ("?", "a?", "?a", "a?=1", "?a=1", "a?b=1", "a=?", "a=?1", "a=1?", "a=1?2", 'a="?"', 'a="1?2"', "a=1;?;b=2")]
+    strings += ["".join(choose.choices(COOKIE_PARTS, k=choose.randrange(1, 12))) for _ in range(60000)]
+    strings += ["".join(choose.choices(characters, k=choose.randrange(1, 9))) for _ in range(20000)]
+    strings += ["", ";" * 1000, "a=1;" * 1000, "=" * 1000, "; ".join(f"n{i}=v{i}" for i in range(500))]
+    left = 0
+    for raw_cookies in strings:
+        expected = python_parse_cookie(raw_cookies, monkeypatch)
+        found = _native.parse_cookie(raw_cookies)
+        if found is None:
+            assert not raw_cookies.isascii() or ("\\" in raw_cookies and raw_cookies.count('"') > 1), raw_cookies
+            left += 1
+        else:
+            assert list(found.items()) == list(expected.items()), raw_cookies
+            assert type(found) is dict and all(type(values) is list for values in found.values())
+        assert list(cookies.parse_cookie(raw_cookies).items()) == list(expected.items()), raw_cookies
+    assert 10000 < left < len(strings) / 2
+    for other in (None, b"a=1", 5):
+        assert _native.parse_cookie(other) is None
+
+
+def test_the_cookies_of_a_request_are_parsed_natively(monkeypatch):
+    parsed = []
+
+    def parse(text):
+        parsed.append(_native.parse_cookie(text))
+        return parsed[-1]
+    monkeypatch.setattr(cookies, "native_parse_cookie", parse)
+    request = native("GET", b"/", headers=((b"Cookie", b"a=1; __Host-a=2; b=\"x y\""),))
+    made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
+    assert made_request.cookies.get("a") == "2" and made_request.cookies["b"] == ["x y"]
+    assert parsed == [made_request.cookies]

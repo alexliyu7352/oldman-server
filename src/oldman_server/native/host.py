@@ -21,6 +21,7 @@ from oldman_server.application.constants import ServerStage
 from oldman_server.application.state import ApplicationServerInfo
 from oldman_server import compat as _compat
 from oldman_server.compat import Header, NativeHeaders
+from oldman_server.cookies import request as _cookies
 from oldman_server.cors import compile as cors_compile
 from oldman_server.exceptions import (BadRequest, ExpectationFailed, NotFound, PayloadTooLarge, RequestCancelled,
                               OldmanServerException, RequestTimeout, ServerError, ServiceUnavailable)
@@ -58,6 +59,8 @@ from websockets.typing import Subprotocol
 # Multipart forms are parsed natively when the result is the same (see
 # native/multipart.hh); otherwise the Python parser runs.
 _form.native_multipart = _native.parse_multipart
+# So is the Cookie header (parse_cookie in native/bridge.cc).
+_cookies.native_parse_cookie = _native.parse_cookie
 
 # The native host's current Engine; at most one serves at a time. Streamed
 # responses queue their pieces through it.

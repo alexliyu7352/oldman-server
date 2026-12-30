@@ -1,5 +1,6 @@
 import re
 
+from functools import lru_cache
 from typing import Any
 
 from oldman_server.cookies.response import Cookie
@@ -13,8 +14,30 @@ ESCAPE_PATTERN = re.compile(r"\\(?:([0-3][0-7][0-7])|(.))")
 _HOST_PREFIX, _SECURE_PREFIX = Cookie.HOST_PREFIX, Cookie.SECURE_PREFIX
 
 
+def _with_prefixes(name: str) -> tuple[str, str]:
+    return f"{_HOST_PREFIX}{name}", f"{_SECURE_PREFIX}{name}"
+
+
+# Programs ask for few names, again and again.
+_known_with_prefixes = lru_cache(maxsize=256)(_with_prefixes)
+
+
+def sent_name(cookies: dict, name: str) -> str:
+    """The name that a cookie was sent with: with a prefix, if it was."""
+    # Names that are equal may be written differently, as members of enums are.
+    prefixes = _known_with_prefixes if type(name) is str else _with_prefixes
+    host, secure = prefixes(name)
+    return host if host in cookies else secure if secure in cookies else name
+
+
 def _unescape(escape: re.Match) -> str:
     return chr(int(escape[1], 8)) if escape[1] else escape[2]
+
+
+# Set by the native host (oldman_server.native.host): native_parse_cookie(raw) returns
+# this function's result for the strings it parses natively, or None to parse
+# them below.
+native_parse_cookie = None
 
 
 def parse_cookie(raw: str) -> dict[str, list[str]]:
@@ -39,6 +62,11 @@ def parse_cookie(raw: str) -> dict[str, list[str]]:
         # cookies will be {'name1': ['value1'], 'name2': ['value2'], 'name3': ['value3']}
         ```
     """  # noqa: E501
+    if native_parse_cookie is not None:
+        parsed = native_parse_cookie(raw)
+        if parsed is not None:
+            return parsed
+
     cookies: dict[str, list[str]] = {}
 
     for token in raw.split(";"):
@@ -95,7 +123,7 @@ class CookieRequestParameters(RequestParameters):
     """  # noqa: E501
 
     def __getitem__(self, key: str) -> list[str]:
-        return super().__getitem__(self._sent_name(key))
+        return super().__getitem__(sent_name(self, key))
 
     def __getattr__(self, key: str) -> str:
         if key.startswith("_"):
@@ -105,15 +133,10 @@ class CookieRequestParameters(RequestParameters):
 
     def get(self, name: str, default: Any | None = None) -> Any | None:
         # Without cookies, as most requests are, nothing is looked for.
-        return super().get(self._sent_name(name), default) if self else default
+        values = dict.get(self, sent_name(self, name)) if self else None
+        return default if values is None else values[0]
 
     def getlist(
         self, name: str, default: list[Any] | None = None
     ) -> list[Any]:
-        return super().getlist(self._sent_name(name), default)
-
-    def _sent_name(self, name: str) -> str:
-        """The name that the cookie was sent with: with a prefix, if it was."""
-        if (sent := f"{_HOST_PREFIX}{name}") in self or (sent := f"{_SECURE_PREFIX}{name}") in self:
-            return sent
-        return name
+        return super().getlist(sent_name(self, name), default)

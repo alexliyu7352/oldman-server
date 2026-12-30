@@ -23,6 +23,11 @@ py::str decode_latin1(std::string_view value) {
     return py::reinterpret_steal<py::str>(result);
 }
 
+// The characters of a str that is ASCII.
+std::string_view ascii_view(PyObject* text) {
+    return {reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(text)), static_cast<size_t>(PyUnicode_GET_LENGTH(text))};
+}
+
 struct ApplicationRequest {
     // These are ordinary owned allocations, never reactor objects or a RequestEvent
     // reservation. Python bytes/tuples are created only when a property is read.
@@ -146,8 +151,7 @@ struct ApplicationRequest {
             Py_XDECREF(PyUnicode_AsASCIIString(name.ptr()));
             throw py::error_already_set();
         }
-        return {reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(name.ptr())),
-                static_cast<size_t>(PyUnicode_GET_LENGTH(name.ptr()))};
+        return ascii_view(name.ptr());
     }
 
     std::optional<std::string_view> find_header(py::handle name) const {
@@ -691,7 +695,48 @@ PyObject* request_headers(PyObject*, PyObject* request) {
     return headers;
 }
 
-PyMethodDef header_functions[] = {{"request_headers", request_headers, METH_O, nullptr}, {}};
+// parse_cookie(raw) (oldman_server.cookies.request), or None for what it is left to
+// parse itself: a str that is not ASCII, and a value in quotes with a backslash.
+PyObject* parse_cookie(PyObject*, PyObject* raw) {
+    using probe::multipart::detail::strip, probe::multipart::detail::token;
+    if (!PyUnicode_Check(raw) || !PyUnicode_IS_ASCII(raw)) Py_RETURN_NONE;
+    return guarded([&]() -> py::object {
+        const auto all = ascii_view(raw);
+        const auto piece = [&](std::string_view text) {
+            const auto start = text.data() - all.data();
+            auto made = py::reinterpret_steal<py::object>(
+                PyUnicode_Substring(raw, start, start + static_cast<Py_ssize_t>(text.size())));
+            if (!made) throw py::error_already_set();
+            return made;
+        };
+        py::dict cookies;
+        for (size_t at = 0; at <= all.size();) {
+            const auto end = std::min(all.find(';', at), all.size());
+            const auto part = all.substr(at, end - at);
+            at = end + 1;
+            const auto equals = part.find('=');
+            auto name = strip(part.substr(0, equals)), value = part.substr(0, 0);
+            if (equals != std::string_view::npos) value = strip(part.substr(equals + 1));
+            else if (name.empty()) continue;
+            else std::swap(name, value);  // a value without a name
+            if (!std::ranges::all_of(name, token)) continue;
+            if (value.size() > 2 && value.front() == '"' && value.back() == '"') {
+                if (value.find('\\') != std::string_view::npos) return py::none();
+                value = value.substr(1, value.size() - 2);
+            }
+            const auto key = piece(name), text = piece(value);
+            py::list values(1);
+            values[0] = text;
+            PyObject* others = PyDict_SetDefault(cookies.ptr(), key.ptr(), values.ptr());
+            if (!others || (others != values.ptr() && PyList_Append(others, text.ptr()) < 0))
+                throw py::error_already_set();
+        }
+        return cookies;
+    });
+}
+
+PyMethodDef header_functions[] = {
+    {"request_headers", request_headers, METH_O, nullptr}, {"parse_cookie", parse_cookie, METH_O, nullptr}, {}};
 
 // A target that Request keeps as it came (_plain_target in request/types.py):
 // a path, and perhaps a query, which parse_url() would find to end where the
@@ -1532,8 +1577,7 @@ PyObject* request_sanic_calls(PyObject* self, PyObject* const* args, Py_ssize_t 
         && slot(args[0], sanic.r.parsed_cookies) == Py_None;
     return PyBool_FromLong(calls_one(args[1], sanic.needs_cookie, [&](PyObject* needed) {
         if (!as_sent || !PyUnicode_Check(needed) || !PyUnicode_IS_ASCII(needed)) return true;
-        const std::string_view name(reinterpret_cast<const char*>(PyUnicode_1BYTE_DATA(needed)),
-                                    static_cast<size_t>(PyUnicode_GET_LENGTH(needed)));
+        const auto name = ascii_view(needed);
         static PyObject* const header = PyUnicode_InternFromString("cookie");
         const auto cookies = request_of(self).find_header(header);  // the first, as get_cookies()
         return cookies && cookies->find(name) != std::string_view::npos;

@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from oldman_server.cookies.request import (
     COOKIE_NAME_RESERVED_CHARS,
-    CookieRequestParameters,
+    sent_name,
 )
 from oldman_server.models.handler_types import MiddlewareType
 
@@ -100,9 +100,7 @@ class Middleware:
         value.
         """
         if (cookies := request.parsed_cookies) is not None:
-            # (Called this way, as it may have become an ordinary dict.)
-            sent = CookieRequestParameters._sent_name(cookies, self.needs_cookie)
-            return sent in cookies
+            return sent_name(cookies, self.needs_cookie) in cookies
         return self.needs_cookie in request.headers.get("cookie", "")
 
     def finds_ctx(self, request) -> bool:

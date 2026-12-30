@@ -22,8 +22,13 @@ struct Part {
 namespace detail {
 // re.ASCII \s, the whitespace `;\s*` skips.
 inline bool regex_space(char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
-// str.isspace() for ASCII, the whitespace str.strip() removes.
+// str.isspace() and str.strip() for ASCII.
 inline bool python_space(char c) { return regex_space(c) || (c >= '\x1c' && c <= '\x1f'); }
+inline std::string_view strip(std::string_view text) {
+    while (!text.empty() && python_space(text.front())) text.remove_prefix(1);
+    while (!text.empty() && python_space(text.back())) text.remove_suffix(1);
+    return text;
+}
 // [\w!#$%&'*+\-.^_`|~] with re.ASCII.
 inline bool token(char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
@@ -89,10 +94,7 @@ inline Header content_header(std::string_view text) {
         }
         text = text.substr(0, pos);
     }
-    size_t first = 0, last = text.size();
-    while (first < last && python_space(text[first])) ++first;
-    while (last > first && python_space(text[last - 1])) --last;
-    header.value = lower(text.substr(first, last - first));
+    header.value = lower(strip(text));
     return header;
 }
 // Python's codec lookup normalizes these names to UTF-8.

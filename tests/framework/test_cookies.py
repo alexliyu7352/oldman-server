@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from enum import Enum, StrEnum
 from http.cookies import SimpleCookie
 from time import process_time
 from unittest.mock import Mock
@@ -592,6 +593,23 @@ def test_a_cookie_sent_with_a_prefix_comes_first():
         assert cookies.getlist("a") == [] and cookies.getlist("a", ["none"]) == ["none"]
         with pytest.raises(KeyError, match="^'a'$"):
             cookies["a"]
+
+
+class Written(str, Enum):  # as "Written.A"
+    A = "a"
+
+
+class Value(StrEnum):  # as "a"
+    A = "a"
+
+
+@pytest.mark.parametrize("names", [
+    [(Written.A, None), (Value.A, "1"), ("a", "1")], [("a", "1"), (Value.A, "1"), (Written.A, None)],
+    [(1, "2"), (1.0, None), (True, "3")], [(True, "3"), (1.0, None), (1, "2")]])
+def test_names_that_are_equal_and_written_differently(names):
+    cookies = CookieRequestParameters({"__Host-a": ["1"], "__Host-1": ["2"], "__Host-True": ["3"]})
+    for name, value in names:
+        assert cookies.get(name) == value
 
 
 @pytest.mark.parametrize("headers", [{}, {"cookie": ""}, {"cookie": ";"}])
