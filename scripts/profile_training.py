@@ -62,6 +62,10 @@ def serve(mode, port):
         response.add_cookie("session", request.cookies.get("session", "new"))
         return response
 
+    @app.get("/articles/<number:int>")
+    async def articles(request, number):
+        return html(ARTICLES[number])
+
     @app.get("/wait")
     async def wait(request):
         await asyncio.sleep(0)
@@ -121,6 +125,11 @@ BROWSER = "".join(f"{name}: {value}\r\n" for name, value in {
     "Upgrade-Insecure-Requests": "1", "X-Forwarded-For": "203.0.113.17", "X-Forwarded-Proto": "https",
     "X-Request-Id": "7f8a2c"}.items())
 KEY = "0123456789abcdef0123456789abcdef"
+# Pages whose characters have up to two, three and four bytes, and one that is ASCII but for a single character.
+ARTICLES = ["".join(f'<li class="item"><a href="/articles/{i}">{title}</a> <span>2026-12-30</span></li>\n' for i in range(40))
+            for title in ("Naïve café", "Описание новых функций", "系統維護與新功能的說明", "Mô tả các tính năng mới",
+                          "Great 👍 see you 🎉")]
+ARTICLES.append("<p>" + "text " * 2000 + "…</p>")
 JSON = '{"name": "item", "price": 12.5, "tags": ["new", "sale"]}'
 
 
@@ -139,7 +148,8 @@ REQUESTS = [(request("GET /"), 200), (request("GET /user/12"), 200), (request("G
             (request("GET /docs/guide/7", BROWSER), 200), (request("GET /images/7.png", BROWSER), 200),
             (request("GET /caller", BROWSER + f"X-API-Key: {KEY}\r\n"), 200), (request("GET /caller"), 401),
             (request("GET /caller", BROWSER + f"Authorization: Bearer {KEY * 8}\r\n"), 200),
-            (request("GET /missing"), 404)]
+            (request("GET /missing"), 404),
+            *((request(f"GET /articles/{number}", BROWSER), 200) for number in range(len(ARTICLES)))]
 
 
 def connect(port):
