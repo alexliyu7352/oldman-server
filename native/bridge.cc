@@ -697,21 +697,32 @@ PyObject* request_headers(PyObject*, PyObject* request) {
     return headers;
 }
 
-// parse_cookie(raw) (oldman_server.cookies.request), or None for what it is left to
-// parse itself: a str that is not ASCII, and a value in quotes with a backslash.
-PyObject* parse_cookie(PyObject*, PyObject* raw) {
+// parse_cookie_as(raw, kind) (oldman_server.cookies.request), or None for what it is left
+// to parse itself: a str that is not ASCII, a value in quotes with a backslash, and a
+// kind that makes its objects in another way than dict.
+PyObject* parse_cookie(PyObject*, PyObject* const* args, Py_ssize_t count) {
     using probe::multipart::detail::strip, probe::multipart::detail::token;
-    if (!PyUnicode_Check(raw) || !PyUnicode_IS_ASCII(raw)) Py_RETURN_NONE;
+    if (count != 2) {
+        PyErr_SetString(PyExc_TypeError, "parse_cookie(raw, kind)");
+        return nullptr;
+    }
+    PyObject* const raw = args[0];
+    auto* const kind = reinterpret_cast<PyTypeObject*>(args[1]);
+    if (!PyUnicode_Check(raw) || !PyUnicode_IS_ASCII(raw) || !PyType_Check(args[1])
+        || kind->tp_new != PyDict_Type.tp_new || kind->tp_init != PyDict_Type.tp_init) Py_RETURN_NONE;
     return guarded([&]() -> py::object {
         const auto all = ascii_view(raw);
-        const auto piece = [&](std::string_view text) {
-            const auto start = text.data() - all.data();
+        const auto str = [](std::string_view text) {
+            // Python has the strings of one character already.
             auto made = py::reinterpret_steal<py::object>(
-                PyUnicode_Substring(raw, start, start + static_cast<Py_ssize_t>(text.size())));
+                text.size() == 1 ? PyUnicode_FromOrdinal(static_cast<unsigned char>(text[0]))
+                                 : PyUnicode_New(static_cast<Py_ssize_t>(text.size()), 127));
             if (!made) throw py::error_already_set();
+            if (text.size() > 1) std::memcpy(PyUnicode_1BYTE_DATA(made.ptr()), text.data(), text.size());
             return made;
         };
-        py::dict cookies;
+        auto cookies = py::reinterpret_steal<py::object>(kind->tp_new(kind, py::tuple().ptr(), nullptr));
+        if (!cookies) throw py::error_already_set();
         for (size_t at = 0; at <= all.size();) {
             const auto end = std::min(all.find(';', at), all.size());
             const auto part = all.substr(at, end - at);
@@ -726,9 +737,9 @@ PyObject* parse_cookie(PyObject*, PyObject* raw) {
                 if (value.find('\\') != std::string_view::npos) return py::none();
                 value = value.substr(1, value.size() - 2);
             }
-            const auto key = piece(name), text = piece(value);
+            const auto key = str(name), text = str(value);
             py::list values(1);
-            values[0] = text;
+            PyList_SET_ITEM(values.ptr(), 0, Py_NewRef(text.ptr()));
             PyObject* others = PyDict_SetDefault(cookies.ptr(), key.ptr(), values.ptr());
             if (!others || (others != values.ptr() && PyList_Append(others, text.ptr()) < 0))
                 throw py::error_already_set();
@@ -738,7 +749,9 @@ PyObject* parse_cookie(PyObject*, PyObject* raw) {
 }
 
 PyMethodDef header_functions[] = {
-    {"request_headers", request_headers, METH_O, nullptr}, {"parse_cookie", parse_cookie, METH_O, nullptr}, {}};
+    {"request_headers", request_headers, METH_O, nullptr},
+    {"parse_cookie", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)()>(parse_cookie)), METH_FASTCALL, nullptr},
+    {}};
 
 // A target that Request keeps as it came (_plain_target in request/types.py):
 // a path, and perhaps a query, which parse_url() would find to end where the

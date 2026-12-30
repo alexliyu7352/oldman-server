@@ -612,6 +612,22 @@ def test_names_that_are_equal_and_written_differently(names):
         assert cookies.get(name) == value
 
 
+@pytest.mark.parametrize("quoted", ["x", '"x"', '"\\x"'])  # the last is parsed in Python on every server
+def test_a_cookie_sent_with_and_without_a_prefix(app, quoted):
+    @app.get("/")
+    def handler(request):
+        cookies = request.cookies
+        assert type(cookies) is CookieRequestParameters
+        assert dict(cookies) == {"__Host-a": ["1", "2"], "a": ["3", "4"], "b": ["x"]}
+        del cookies["__Host-a"]
+        after = cookies.get("a")
+        cookies["__Secure-a"] = ["5"]
+        return json([after, cookies.get("a"), cookies.getlist("a"), cookies.get("b")])
+
+    _, response = app.test_client.get("/", headers={"cookie": f"__Host-a=1; a=3; __Host-a=2; a=4; b={quoted}"})
+    assert response.json == ["3", "5", ["5"], "x"]
+
+
 @pytest.mark.parametrize("headers", [{}, {"cookie": ""}, {"cookie": ";"}])
 def test_a_request_without_cookies(app, headers):
     @app.get("/")

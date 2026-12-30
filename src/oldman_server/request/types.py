@@ -40,7 +40,10 @@ from oldman_server.constants import (
     IDEMPOTENT_HTTP_METHODS,
     SAFE_HTTP_METHODS,
 )
-from oldman_server.cookies.request import CookieRequestParameters, parse_cookie
+from oldman_server.cookies.request import (
+    CookieRequestParameters,
+    parse_cookie_as,
+)
 from oldman_server.exceptions import BadRequest, BadURL, ServerError, URITooLong
 from oldman_server.headers import (
     AcceptList,
@@ -1024,8 +1027,10 @@ class Request(Generic[sanic_type, ctx_type]):
 
     def get_cookies(self) -> RequestParameters:
         cookie = self.headers.get("cookie")
-        self.parsed_cookies = CookieRequestParameters(
-            parse_cookie(cookie) if cookie else ()
+        self.parsed_cookies = (
+            parse_cookie_as(cookie, CookieRequestParameters)
+            if cookie
+            else CookieRequestParameters()
         )
         return self.parsed_cookies
 

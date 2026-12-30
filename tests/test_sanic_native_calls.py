@@ -1,9 +1,11 @@
 """The flat path's native calls must leave the same state as the Python they replace."""
 import asyncio
-from collections import deque
+from collections import OrderedDict, deque
 import ctypes
+import importlib.util
 import itertools
 import random
+import sys
 from types import SimpleNamespace
 
 from httptools import parse_url
@@ -827,15 +829,18 @@ COOKIE_PARTS = ("a", "a", "session_id", "__Host-a", "b c", "=", "=", "=", ";", "
                 "\x1e", "\x1f", "\x00", "\x7f", "é", "\x85", "\xa0", "日", "\udce6")
 
 
-def python_parse_cookie(raw, monkeypatch):
-    with monkeypatch.context() as patch:
-        patch.setattr(cookies, "native_parse_cookie", None)
-        return cookies.parse_cookie(raw)
+def python_cookies():
+    """oldman_server.cookies.request once more, as it is without the native host."""
+    spec = importlib.util.spec_from_file_location("python_cookies", cookies.__file__)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def test_parse_cookie_is_the_one_in_python(monkeypatch):
+def test_parse_cookie_is_the_one_in_python():
     """The native one leaves to it what is not ASCII and quotes with escapes, and nothing else."""
-    assert cookies.native_parse_cookie is _native.parse_cookie
+    python = python_cookies()
+    assert cookies.native_parse_cookie is _native.parse_cookie and python.native_parse_cookie is None
     choose = random.Random(20261230)
     characters = [chr(c) for c in range(128)]
     strings = [form.replace("?", c) for c in characters
@@ -845,31 +850,71 @@ def test_parse_cookie_is_the_one_in_python(monkeypatch):
     strings += ["", ";" * 1000, "a=1;" * 1000, "=" * 1000, "; ".join(f"n{i}=v{i}" for i in range(500))]
     left = 0
     for raw_cookies in strings:
-        expected = python_parse_cookie(raw_cookies, monkeypatch)
-        found = _native.parse_cookie(raw_cookies)
+        expected = python.parse_cookie(raw_cookies)
+        found = _native.parse_cookie(raw_cookies, dict)
         if found is None:
             assert not raw_cookies.isascii() or ("\\" in raw_cookies and raw_cookies.count('"') > 1), raw_cookies
             left += 1
         else:
             assert list(found.items()) == list(expected.items()), raw_cookies
             assert type(found) is dict and all(type(values) is list for values in found.values())
-        assert list(cookies.parse_cookie(raw_cookies).items()) == list(expected.items()), raw_cookies
+            assert all(text.isascii() for name, values in found.items() for text in (name, *values))
+        found = cookies.parse_cookie_as(raw_cookies, cookies.CookieRequestParameters)
+        assert type(found) is cookies.CookieRequestParameters
+        assert list(found.items()) == list(expected.items()), raw_cookies
+        found = cookies.parse_cookie(raw_cookies)
+        assert type(found) is dict and list(found.items()) == list(expected.items()), raw_cookies
     assert 10000 < left < len(strings) / 2
     for other in (None, b"a=1", 5):
-        assert _native.parse_cookie(other) is None
+        assert _native.parse_cookie(other, dict) is None
+    for wrong in ((), ("a=1",), ("a=1", dict, 1)):
+        with pytest.raises(TypeError):
+            _native.parse_cookie(*wrong)
+
+
+def test_parsed_cookies_keep_no_references():
+    def counted(found):
+        return [(name, sys.getrefcount(name), sys.getrefcount(values), *map(sys.getrefcount, values))
+                for name, values in found.items()]
+    sent = 'name=value; name=more; quoted="yes"; =bare; a=1'
+    expected = counted(python_cookies().parse_cookie(sent))
+    for kind in (dict, cookies.CookieRequestParameters):
+        before = sys.getrefcount(kind)
+        assert counted(_native.parse_cookie(sent, kind)) == expected
+        assert sys.getrefcount(kind) == before
+
+
+class CookiesMade(cookies.CookieRequestParameters):
+    def __init__(self, *args):
+        super().__init__(*args)
+        self["made"] = ["1"]
+
+
+class CookiesNew(cookies.CookieRequestParameters):
+    def __new__(cls, *args):
+        made = super().__new__(cls)
+        made["made"] = ["1"]
+        return made
+
+
+@pytest.mark.parametrize("kind", [CookiesMade, CookiesNew, OrderedDict, list, 5])
+def test_a_class_that_makes_its_cookies_in_its_own_way_is_called(kind):
+    assert _native.parse_cookie("a=2", kind) is None
+    if kind != 5:
+        assert cookies.parse_cookie_as("a=2", kind) == kind({"a": ["2"]})
 
 
 def test_the_cookies_of_a_request_are_parsed_natively(monkeypatch):
     parsed = []
 
-    def parse(text):
-        parsed.append(_native.parse_cookie(text))
+    def parse(text, kind):
+        parsed.append(_native.parse_cookie(text, kind))
         return parsed[-1]
     monkeypatch.setattr(cookies, "native_parse_cookie", parse)
     request = native("GET", b"/", headers=((b"Cookie", b"a=1; __Host-a=2; b=\"x y\""),))
     made_request, _ = python_prepare(request, FINISHED_FOR, 1 << 20, float("inf"))
     assert made_request.cookies.get("a") == "2" and made_request.cookies["b"] == ["x y"]
-    assert parsed == [made_request.cookies]
+    assert len(parsed) == 1 and parsed[0] is made_request.cookies
 
 
 def encoded(encode, text):

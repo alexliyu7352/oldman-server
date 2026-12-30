@@ -34,9 +34,9 @@ def _unescape(escape: re.Match) -> str:
     return chr(int(escape[1], 8)) if escape[1] else escape[2]
 
 
-# Set by the native host (oldman_server.native.host): native_parse_cookie(raw) returns
-# this function's result for the strings it parses natively, or None to parse
-# them below.
+# Set by the native host (oldman_server.native.host): native_parse_cookie(raw, kind)
+# returns parse_cookie_as()'s result for the strings it parses natively, or None
+# to parse them there.
 native_parse_cookie = None
 
 
@@ -62,8 +62,13 @@ def parse_cookie(raw: str) -> dict[str, list[str]]:
         # cookies will be {'name1': ['value1'], 'name2': ['value2'], 'name3': ['value3']}
         ```
     """  # noqa: E501
+    return parse_cookie_as(raw, dict)
+
+
+def parse_cookie_as(raw: str, kind: type[dict]) -> dict[str, list[str]]:
+    """parse_cookie(), with the cookies in a `kind`, a class of dict."""
     if native_parse_cookie is not None:
-        parsed = native_parse_cookie(raw)
+        parsed = native_parse_cookie(raw, kind)
         if parsed is not None:
             return parsed
 
@@ -93,7 +98,7 @@ def parse_cookie(raw: str) -> dict[str, list[str]]:
         else:
             cookies[name] = [value]
 
-    return cookies
+    return cookies if kind is dict else kind(cookies)
 
 
 class CookieRequestParameters(RequestParameters):
