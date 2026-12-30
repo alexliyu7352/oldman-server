@@ -59,9 +59,7 @@ bool valid_http_response(int status,
         std::string lower;
         lower.reserve(name.size());
         for (unsigned char c : name) {
-            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                  (c >= '0' && c <= '9') || std::string_view("!#$%&'*+-.^_`|~").find(c) != std::string_view::npos))
-                return false;
+            if (!http1::token_characters[c]) return false;
             lower.push_back(c >= 'A' && c <= 'Z' ? c + ('a' - 'A') : c);
         }
         if (!no_body_statuses && (lower == "content-length" || lower == "transfer-encoding" || lower == "connection" ||

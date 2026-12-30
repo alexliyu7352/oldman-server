@@ -4,6 +4,7 @@
 // headers, UTF-8 field values, names present, no RFC 2231 filename*. Anything
 // else, including the malformed input the Python parser raises on, is declined
 // and the caller runs the Python parser, so the result is the same either way.
+#include "http1.hh"
 #include <cstring>
 #include <optional>
 #include <string>
@@ -31,8 +32,7 @@ inline std::string_view strip(std::string_view text) {
 }
 // [\w!#$%&'*+\-.^_`|~] with re.ASCII.
 inline bool token(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-           (c != '\0' && std::strchr("_!#$%&'*+-.^`|~", c) != nullptr);
+    return http1::token_characters[static_cast<unsigned char>(c)];
 }
 inline std::string lower(std::string_view s) {
     std::string out(s);

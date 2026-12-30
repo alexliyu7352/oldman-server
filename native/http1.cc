@@ -11,14 +11,6 @@
 namespace probe::http1 {
 namespace {
 
-// The characters of a token (RFC 9110 5.6.2), by their byte.
-constexpr auto token_characters = [] {
-    std::array<bool, 256> table{};
-    for (unsigned char c : std::string_view("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"))
-        table[c] = true;
-    return table;
-}();
-
 bool is_token(std::string_view value) {
     if (value.empty()) return false;
     for (unsigned char c : value)

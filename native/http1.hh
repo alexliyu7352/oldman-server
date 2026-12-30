@@ -1,6 +1,7 @@
 #pragma once
 // Minimal HTTP/1.1 request-head parser and response writer for the framework
 // application host. Pure functions over byte buffers; no Seastar types.
+#include <array>
 #include <cstddef>
 #include <ctime>
 #include <string>
@@ -9,6 +10,14 @@
 #include <vector>
 
 namespace probe::http1 {
+
+// The characters of a token (RFC 9110 5.6.2), by their byte.
+inline constexpr auto token_characters = [] {
+    std::array<bool, 256> table{};
+    for (unsigned char c : std::string_view("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"))
+        table[c] = true;
+    return table;
+}();
 
 enum class Parse { complete, incomplete, bad_request, too_large };
 
