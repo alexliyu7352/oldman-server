@@ -143,6 +143,26 @@ def test_reloader_triggers_start_stop_listeners(
 
 
 @needs_alarm
+def test_a_failing_reload_process_stop_does_not_skip_the_others(
+    app: OldmanServer, app_loader: AppLoader
+):
+    results = []
+
+    @app.reload_process_stop
+    def first(_):
+        results.append("first")
+        raise ValueError("of the first")
+
+    @app.reload_process_stop
+    def second(_):
+        results.append("second")
+
+    with pytest.raises(ValueError, match="of the first"):
+        run_reloader(Reloader(Mock(), 0.1, set(), app_loader))
+    assert results == ["first", "second"]
+
+
+@needs_alarm
 def test_not_triggered(app_loader):
     reload_dir = Path(__file__).parent.parent / "fake"
     publisher = Mock()

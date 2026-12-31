@@ -1,11 +1,15 @@
+import asyncio
 import logging
 import multiprocessing
+import os
 import pickle
 import random
 import signal
 import sys
+import tempfile
 
 from asyncio import sleep
+from pathlib import Path
 
 import pytest
 
@@ -203,3 +207,51 @@ def test_main_process_stop_runs_in_reverse_order(app, port, workers):
         app.run(HOST, port, workers=workers)
 
     assert order == ["second", "first"]
+
+
+@pytest.mark.skipif(
+    sys.platform not in ("linux", "darwin"),
+    reason="This test requires fork context",
+)
+@pytest.mark.parametrize("workers", (1, 2))
+def test_a_failing_main_process_stop_does_not_skip_the_others(app, tmp_path, caplog, workers):
+    order = []
+    # A unix socket's path is short (108 characters, on macOS 104).
+    directory = tempfile.TemporaryDirectory(dir="/tmp")
+    unix = Path(directory.name, "s")
+
+    @app.main_process_stop
+    async def last(app):
+        order.append("last")
+
+    @app.main_process_stop
+    async def first(app):
+        order.append("first")
+        raise ValueError("of the first")
+
+    @app.main_process_stop
+    async def cancelled(app):
+        order.append("cancelled")
+        raise asyncio.CancelledError
+
+    @app.main_process_stop
+    async def second(app):
+        order.append("second")
+        raise ValueError("of the second")
+
+    @app.after_server_start
+    async def stop(app):
+        tmp_path.joinpath("served").touch()
+        app.stop()
+
+    with directory, use_context("fork"):
+        with pytest.raises(ValueError, match="of the second"):
+            app.run(unix=str(unix), workers=workers)
+        assert not unix.exists()
+
+    assert tmp_path.joinpath("served").exists()
+    assert order == ["second", "cancelled", "first", "last"]
+    assert "ValueError: of the first" in caplog.text
+    # Nor what the main process does after them
+    assert "OLDMAN_SERVER_STARTUP_LOGGED" not in os.environ
+    assert not multiprocessing.active_children()

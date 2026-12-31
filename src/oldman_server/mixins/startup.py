@@ -60,7 +60,7 @@ from oldman_server.server import Signal as ServerSignal
 from oldman_server.server import try_use_uvloop
 from oldman_server.server.loop import try_windows_loop
 from oldman_server.server.async_server import AsyncioServer
-from oldman_server.server.events import trigger_events
+from oldman_server.server.events import trigger_events, trigger_stop_events
 from oldman_server.server.goodbye import get_goodbye
 from oldman_server.server.protocols.http_protocol import HttpProtocol
 from oldman_server.server.protocols.websocket_protocol import WebSocketProtocol
@@ -1123,29 +1123,32 @@ class StartupMixin(metaclass=AppMeta):
             socks = []
 
             signal_taken()
-            trigger_events(main_stop, loop, primary)
+            try:
+                trigger_stop_events(
+                    "main_process_stop", main_stop, loop, primary
+                )
+            finally:
+                loop.close()
+                cls._cleanup_env_vars()
+                cls._cleanup_apps()
 
-            loop.close()
-            cls._cleanup_env_vars()
-            cls._cleanup_apps()
-
-            # Killed workers (ServerKilled) never report a final state.
-            if workers_started and not exit_code:
-                limit = 100
-                while cls._get_process_states(worker_state):
-                    sleep(0.1)
-                    limit -= 1
-                    if limit <= 0:
-                        error_logger.warning(
-                            "Worker shutdown timed out. "
-                            "Some processes may still be running."
-                        )
-                        break
-            sync_manager.shutdown()
-            unix = kwargs.get("unix")
-            if unix:
-                remove_unix_socket(unix)
-            logger.debug(get_goodbye())
+                # Killed workers (ServerKilled) never report a final state.
+                if workers_started and not exit_code:
+                    limit = 100
+                    while cls._get_process_states(worker_state):
+                        sleep(0.1)
+                        limit -= 1
+                        if limit <= 0:
+                            error_logger.warning(
+                                "Worker shutdown timed out. "
+                                "Some processes may still be running."
+                            )
+                            break
+                sync_manager.shutdown()
+                unix = kwargs.get("unix")
+                if unix:
+                    remove_unix_socket(unix)
+                logger.debug(get_goodbye())
         if exit_code:
             os._exit(exit_code)
 
@@ -1296,13 +1299,20 @@ class StartupMixin(metaclass=AppMeta):
                 # with shared): bound here, so removed here.
                 remove_unix_socket(kwargs.get("unix"))
 
-            if main_loop is not None:
-                primary.state.native_main_process = False
-                trigger_events(_main_process_stop(primary), main_loop, primary)
-                main_loop.close()
-
-            cls._cleanup_env_vars()
-            cls._cleanup_apps()
+            try:
+                if main_loop is not None:
+                    primary.state.native_main_process = False
+                    trigger_stop_events(
+                        "main_process_stop",
+                        _main_process_stop(primary),
+                        main_loop,
+                        primary,
+                    )
+            finally:
+                if main_loop is not None:
+                    main_loop.close()
+                cls._cleanup_env_vars()
+                cls._cleanup_apps()
 
     async def _start_run_servers(self, primary: OldmanServer) -> None:
         """before_server_start of a serve_single() run: the servers of the

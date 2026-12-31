@@ -10,7 +10,7 @@ from pathlib import Path
 from signal import SIGINT, SIGTERM
 from time import sleep
 
-from oldman_server.server.events import trigger_events
+from oldman_server.server.events import trigger_events, trigger_stop_events
 from oldman_server.worker.loader import AppLoader
 from oldman_server.worker.state import signal_here
 
@@ -66,7 +66,9 @@ class Reloader:
             sleep(self.interval)
         else:
             if reloader_stop:
-                trigger_events(reloader_stop, loop, app)
+                trigger_stop_events(
+                    "reload_process_stop", reloader_stop, loop, app
+                )
 
     def stop(self, *_):
         self.run = False
