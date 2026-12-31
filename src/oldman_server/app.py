@@ -60,6 +60,7 @@ from oldman_server.exceptions import (
     MethodNotAllowed,
     OldmanServerException,
     ServerError,
+    ServiceUnavailable,
     URLBuildError,
     WebsocketClosed,
 )
@@ -1580,6 +1581,9 @@ class OldmanServer(
     async def _websocket_handler(
         self, handler, request, *args, subprotocols=None, **kwargs
     ):
+        if self.state.websockets_ended:
+            # The client connects again, to a process that goes on.
+            raise ServiceUnavailable("The server is stopping")
         protocol = request.transport.get_protocol()
         ws = await protocol.websocket_handshake(request, subprotocols)
 
@@ -1594,6 +1598,8 @@ class OldmanServer(
         # needs to be cancelled due to the server being stopped
         fut = ensure_future(handler(request, ws, *args, **kwargs))
         self.websocket_tasks.add(fut)
+        if self.state.websockets_ended:  # since the handshake
+            fut.cancel()
         # The WebSocket ends it when the client leaves.
         ws.handler_started(fut, self.config.WEBSOCKET_HANDLER_GRACE)
         cancelled = False
@@ -1769,6 +1775,7 @@ class OldmanServer(
 
     @classmethod
     def _cancel_websocket_tasks(cls, app):
+        app.state.websockets_ended = True
         for task in app.websocket_tasks:
             task.cancel()
 
@@ -2438,6 +2445,9 @@ class OldmanServer(
         reverse = concern == "shutdown"
         if concern == "init":
             self.state.after_start_began = action == "after"
+            # Of an earlier run, or of an earlier create_server() (_startup()
+            # runs once for all of them).
+            self.state.websockets_ended = False
             if action == "after":
                 self.tasks._serve()
         elif action == "after":

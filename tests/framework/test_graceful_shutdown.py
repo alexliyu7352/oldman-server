@@ -17,6 +17,12 @@ from oldman_server.server import serve
 from oldman_server.server.websockets.impl import WebsocketImplProtocol
 
 
+UPGRADE = (
+    b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+    b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n"
+)
+
+
 def response_head(sock) -> bytes:
     """The head of the next response, in lower case; b"" at the end of the
     connection."""
@@ -362,10 +368,7 @@ def test_a_websocket_is_asked_to_close_once(app, port, monkeypatch):
     @app.listener("after_server_start")
     async def _request(app, loop):
         app.ctx.client = socket.create_connection(("127.0.0.1", port))
-        app.ctx.client.sendall(
-            b"GET / HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
-            b"Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n"
-        )
+        app.ctx.client.sendall(UPGRADE)
 
     app.run(host="127.0.0.1", single_process=True, port=port)
     app.ctx.client.close()
@@ -429,3 +432,99 @@ async def test_a_server_after_a_stopped_one_keeps_its_connections(app, port):
         await server.close()
     assert all(head.startswith(b"http/1.1 204") for head in heads)
     assert not any(b"connection: close" in head for head in heads)
+
+
+def test_a_websocket_opened_during_the_stop_is_refused(app, port):
+    """The stop cancels the WebSocket handlers once; one that began after that
+    held it up for all of GRACEFUL_SHUTDOWN_TIMEOUT. A later run accepts them
+    again."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 6
+    heads = []
+
+    async def upgrade():
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(UPGRADE)
+        heads.append(await reader.readuntil(b"\r\n\r\n"))
+        app.ctx.writers.append(writer)
+
+    # Of the stop's listeners the ones added last run first: this one runs
+    # once the handlers have been cancelled, while the server still accepts.
+    @app.before_server_stop
+    async def stopping(app):
+        await upgrade()
+
+    @app.websocket("/")
+    async def handler(request, ws):
+        await ws.recv()
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.writers = []
+        await upgrade()
+        app.stop()
+
+    started = time.monotonic()
+    for _ in range(2):
+        app.run(host="127.0.0.1", single_process=True, port=port)
+    assert [head.split()[1] for head in heads] == [b"101", b"503"] * 2
+    assert time.monotonic() - started < 5
+
+
+@pytest.mark.asyncio
+async def test_a_server_made_after_a_stopped_one_accepts_websockets(app, port):
+    """Of the same application, by a program that manages its servers itself
+    and has no second startup() to call: that is the application's."""
+    heads = []
+
+    @app.websocket("/")
+    async def handler(request, ws):
+        await ws.recv()
+
+    for run in range(2):
+        server = await app.create_server(
+            "127.0.0.1", port, return_asyncio_server=True
+        )
+        if run == 0:
+            await server.startup()
+        await server.before_start()
+        await server.after_start()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(UPGRADE)
+        heads.append(await reader.readuntil(b"\r\n\r\n"))
+        writer.close()
+        await server.before_stop()
+        await server.close()
+        await server.after_stop()
+    assert [head.split()[1] for head in heads] == [b"101"] * 2
+
+
+def test_a_websocket_handler_that_the_stop_overtakes_is_cancelled(app, port):
+    """Its client was accepted before the stop, and a signal handler took
+    until after it: the handler is cancelled as those that ran are."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 6
+    ended = []
+
+    @app.before_server_stop
+    async def stopping(app):  # after the cancellation, as above
+        app.ctx.go_on.set()
+
+    @app.websocket("/")
+    async def handler(request, ws):
+        await ws.recv()
+        ended.append("received")
+
+    @app.signal("websocket.handler.before")
+    async def before(request, websocket):
+        app.loop.call_later(0.2, app.stop)
+        await app.ctx.go_on.wait()
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.go_on = asyncio.Event()
+        _, app.ctx.writer = await asyncio.open_connection("127.0.0.1", port)
+        app.ctx.writer.write(UPGRADE)
+
+    started = time.monotonic()
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    assert time.monotonic() - started < 4
+    assert ended == []
