@@ -28,12 +28,19 @@ random.seed("Pack my box with five dozen liquor jugs.")
 OldmanServer.test_mode = True
 
 
+_given: set[int] = set()  # by get_port()
+
+
 def get_port():
-    sock = socket.socket()
-    sock.bind(
-        ("", 0)
-    )  # Bind to 0 port, so os will pick available port for us.
-    return sock.getsockname()[1]
+    """A port that nothing listens on, never the same twice in a test session:
+    the system may well give one again that a test has not opened yet."""
+    while True:
+        with socket.socket() as sock:
+            sock.bind(("", 0))
+            port = sock.getsockname()[1]
+        if port not in _given:
+            _given.add(port)
+            return port
 
 
 @pytest.fixture(scope="function")
