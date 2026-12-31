@@ -22,7 +22,7 @@ jobs:
         include: &platforms
           - arch: x86_64
             runner: ubuntu-24.04
-            image: quay.io/pypa/manylinux_2_28_x86_64:2026.10.22-0@sha256:076b19ef6e698f28649fa817c49d14443201e01da85240e8e52f93e8daa49bff
+            image: &x86_64 quay.io/pypa/manylinux_2_28_x86_64:2026.10.22-0@sha256:076b19ef6e698f28649fa817c49d14443201e01da85240e8e52f93e8daa49bff
           - arch: aarch64
             runner: ubuntu-24.04-arm
             image: quay.io/pypa/manylinux_2_28_aarch64:2026.10.22-0@sha256:270a5e59af09f02dfc07fe4bb2cb2c5625c76d085cfa47f87dd93d9026eacc75
@@ -67,6 +67,26 @@ jobs:
           path: dist
       - name: Test the wheel
         run: scripts/test_wheels.sh dist/*-${{ matrix.python }}-*.whl
+
+  # The framework suites once more, with NATIVE_REACTOR_BACKEND=io_uring. The
+  # runner's kernel is 6.x, for which the io_uring build asks for more than for
+  # an older one.
+  io-uring:
+    name: io_uring (x86_64, cp314)
+    needs: build
+    runs-on: ubuntu-24.04
+    container:
+      image: *x86_64
+      options: --security-opt seccomp=unconfined
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          name: wheels-x86_64
+          path: dist
+      - name: Test the wheel on io_uring
+        run: scripts/test_wheels.sh --io-uring dist/*-cp314-*.whl
 
   # The wheels on the distributions users run them on: manylinux allows the
   # wheels to need a few system libraries (libstdc++, libgcc_s, libz,

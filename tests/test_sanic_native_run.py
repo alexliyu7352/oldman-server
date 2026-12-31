@@ -1251,12 +1251,13 @@ def test_a_child_forked_after_the_native_host_started_uses_asyncio():
     assert json.loads(lines["PARENT"]) == [200, True]
 
 
-def io_uring_available():
-    """Whether this system lets a process set up io_uring (container seccomp
-    profiles commonly refuse io_uring_setup)."""
+def io_uring_available(flags=0):
+    """Whether this system lets a process set up io_uring, with these flags of
+    the ring (container seccomp profiles commonly refuse io_uring_setup)."""
     import ctypes
     libc = ctypes.CDLL(None, use_errno=True)
-    params = (ctypes.c_byte * 120)()  # struct io_uring_params
+    params = (ctypes.c_uint32 * 30)()  # struct io_uring_params
+    params[2] = flags
     fd = libc.syscall(425, 1, params)  # io_uring_setup: 425 on x86_64 and aarch64
     if fd < 0:
         return False

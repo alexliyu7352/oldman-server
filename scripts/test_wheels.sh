@@ -7,8 +7,11 @@
 # (workers, unix sockets, reactor backends). Runs from the source tree, whose
 # src/ is not on the path, so the installed package is what is tested.
 #
-#   scripts/test_wheels.sh WHEEL...      (in the manylinux container)
+#   scripts/test_wheels.sh WHEEL...               (in the manylinux container)
+#   scripts/test_wheels.sh --io-uring WHEEL...    the framework suites on io_uring, in place of those
 set -euo pipefail
+io_uring=false
+if [[ "${1:-}" == --io-uring ]]; then io_uring=true; shift; fi
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -33,6 +36,21 @@ for wheel in "$@"; do
   # Not the tree's package: the installed one.
   "$venv/bin/python" -I -c "import oldman_server.native._native as n; assert '/site-packages/' in n.__file__, n.__file__" \
     || failed+=("$tag: import")
+  if $io_uring; then
+    # Where the system refuses io_uring the server takes epoll, and the suites
+    # would pass without having used it; without the flags (Linux 5.19:
+    # COOP_TASKRUN, TASKRUN_FLAG) they would use it as on an older kernel only.
+    PYTHONPATH=tests "$venv/bin/python" -c "from test_sanic_native_run import io_uring_available as a; assert a(0x300), 'no io_uring here, or not with its flags'" \
+      || failed+=("$tag: io_uring is not available")
+    "$venv/bin/python" -m pytest -q -p no:cacheprovider -rf tests/test_sanic_native_run.py -k "reactor_backend_setting and io_uring" \
+      || failed+=("$tag: the native host does not take io_uring")
+    for layout in OLDMAN_SERVER_NATIVE_SHARDS=1 OLDMAN_SERVER_NATIVE_SAME_THREAD=true; do
+      env OLDMAN_SERVER_NATIVE_SERVER=true OLDMAN_SERVER_NATIVE_REACTOR_BACKEND=io_uring "$layout" \
+        "$venv/bin/python" -m pytest -q -p no:cacheprovider -rf tests/framework \
+        || failed+=("$tag: framework suites (native host on io_uring, $layout)")
+    done
+    continue
+  fi
   OLDMAN_SERVER_NATIVE_SERVER=false \
     "$venv/bin/python" -m pytest -q -p no:cacheprovider -rf tests/framework \
     || failed+=("$tag: framework suites (asyncio server)")
