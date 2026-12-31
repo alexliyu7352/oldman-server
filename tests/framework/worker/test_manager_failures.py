@@ -47,10 +47,25 @@ APP = textwrap.dedent(
 )
 
 
+_given: set[int] = set()  # by free_ports()
+
+
+def free_ports(count: int) -> list[int]:
+    """Ports that nothing listens on, and none twice in a test session: the
+    system may well give one again that a test has not opened yet."""
+    ports: list[int] = []
+    while len(ports) < count:
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        if port not in _given:
+            _given.add(port)
+            ports.append(port)
+    return ports
+
+
 def start(directory: Path, body: str, options: str = "") -> subprocess.Popen:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port, = free_ports(1)
     path = directory / "app.py"
     path.write_text(
         APP
@@ -386,9 +401,7 @@ def test_a_worker_stuck_starting_is_killed_after_the_stop_timeout(tmp_path):
 
 
 def single_process(directory: Path, body: str) -> subprocess.Popen:
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port, = free_ports(1)
     (directory / "app.py").write_text(APP + textwrap.dedent(body) + textwrap.dedent(
         f"""
         @app.before_server_stop
@@ -685,9 +698,7 @@ def test_a_task_that_exits_does_not_hide_a_start_that_does_not_end(tmp_path, how
 
 def test_a_task_that_ignores_its_cancellation_is_left_behind(tmp_path):
     # Also by the next run in the process, which has its own to wait for.
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port, = free_ports(1)
     began = time.monotonic()
     code, text = stop_single(tmp_path, f"""
         import signal
@@ -725,17 +736,6 @@ def test_a_task_that_ignores_its_cancellation_is_left_behind(tmp_path):
     assert "polite ended" in first and "polite ended" in second and "run 2 is over" in second, text
     assert "still running" not in second and code == 0, text
     assert time.monotonic() - began < 10, text
-
-
-def free_ports(count: int) -> list[int]:
-    probes = [socket.socket() for _ in range(count)]
-    try:
-        for probe in probes:
-            probe.bind(("127.0.0.1", 0))
-        return [probe.getsockname()[1] for probe in probes]
-    finally:
-        for probe in probes:
-            probe.close()
 
 
 # A second application, served beside the first.
@@ -1455,9 +1455,7 @@ def test_a_restarted_worker_that_fails_to_start_leaves_the_others(tmp_path):
             """
         )
     )
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        port = probe.getsockname()[1]
+    port, = free_ports(1)
     # Each worker loads the module by name (as oldman's runner does), so the
     # restarted one imports the broken file again.
     (tmp_path / "run.py").write_text(textwrap.dedent(
