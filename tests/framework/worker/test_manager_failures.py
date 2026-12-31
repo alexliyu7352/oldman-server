@@ -485,7 +485,7 @@ def test_a_single_process_start_that_does_not_await(tmp_path, signals):
     assert process.returncode == 0, text
 
 
-def stop_single(directory: Path, body: str, marker: bytes | None = b"up") -> tuple[int, str]:
+def stop_single(directory: Path, body: str, marker: bytes | None = b"now up") -> tuple[int, str]:
     """The exit code and output of a process that serves alone, stopped once it
     has printed `marker` (None: it ends by itself)."""
     process = single_process(directory, body)
@@ -541,7 +541,7 @@ def test_a_stop_during_the_stop_ends_nothing_early(tmp_path):
                 client.setblocking(False)
                 await loop.sock_connect(client, ("127.0.0.1", app.state.server_info[0].settings["port"]))
                 await loop.sock_sendall(client, b"GET /slow HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n")
-                loop.call_later(0.2, lambda: print("up", flush=True))
+                loop.call_later(0.2, lambda: print("now up", flush=True))
                 answer = b""
                 while data := await loop.sock_recv(client, 4096):
                     answer += data
@@ -560,7 +560,7 @@ def test_a_stop_during_the_stop_ends_nothing_early(tmp_path):
             for turn in range(5):  # while the request is still being answered
                 asyncio.get_running_loop().call_later(0.1 + turn / 100, app.stop, False)
         """)
-    order = [text.find(mark) for mark in ("up", "listener ended", "answered", "stopped")]
+    order = [text.find(mark) for mark in ("now up", "listener ended", "answered", "stopped")]
     assert -1 not in order and order == sorted(order), text
     assert "Traceback" not in text and code == 0, text
 
@@ -579,7 +579,7 @@ BACKGROUND = """
             app.add_task(background, name="background")
 
         def up():
-            asyncio.get_running_loop().call_later(0.2, lambda: print("up", flush=True))
+            asyncio.get_running_loop().call_later(0.2, lambda: print("now up", flush=True))
 """
 
 
@@ -596,7 +596,7 @@ def test_a_start_that_does_not_end_ends_its_tasks(tmp_path, listener, how):
                 raise RuntimeError("no database")
             up()
             await asyncio.Event().wait()
-        """, None if how == "fails" else b"up")
+        """, None if how == "fails" else b"now up")
     assert text.index("background ended") < text.index("stopped"), text
     if how == "fails":
         assert "RuntimeError: no database" in text and code, text
@@ -691,7 +691,7 @@ def test_a_task_that_exits_does_not_hide_a_start_that_does_not_end(tmp_path, how
                 raise RuntimeError("no database")
             up()
             await asyncio.Event().wait()
-        """, None if how == "fails" else b"up")
+        """, None if how == "fails" else b"now up")
     assert "background ended" in text and "stopped" in text, text
     assert ("RuntimeError: no database" in text and code == 1) if how == "fails" else code == 0, text
 
@@ -763,7 +763,7 @@ def test_the_workers_share_the_addresses_that_they_prepare_again(tmp_path, how):
         from oldman_server.worker.loader import AppLoader
 
         async def up(app):
-            print("up", flush=True)
+            print("now up", flush=True)
 
         def make():
             first, second = OldmanServer("first"), OldmanServer("second")
@@ -782,8 +782,8 @@ def test_the_workers_share_the_addresses_that_they_prepare_again(tmp_path, how):
     process = subprocess.Popen([sys.executable, "app.py"], cwd=tmp_path, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        output = read_until(process, b"up", count=4)
-        assert output.count(b"up") >= 4 and b"in use" not in output, output.decode(errors="replace")
+        output = read_until(process, b"now up", count=4)
+        assert output.count(b"now up") >= 4 and b"in use" not in output, output.decode(errors="replace")
         assert [get(port) for port in ports] == ["first", "first", "second"]
         process.terminate()
         output += finish(process).encode()
@@ -817,7 +817,7 @@ def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, metho
 
             @app.after_server_start
             async def up(app):
-                print("up", flush=True)
+                print("now up", flush=True)
 
             return app
 
@@ -827,8 +827,8 @@ def test_a_worker_makes_other_applications_than_the_main_process(tmp_path, metho
     process = subprocess.Popen([sys.executable, "app.py"], cwd=tmp_path, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        output = read_until(process, b"up", count=workers)
-        assert output.count(b"up") >= workers and b"in use" not in output, output.decode(errors="replace")
+        output = read_until(process, b"now up", count=workers)
+        assert output.count(b"now up") >= workers and b"in use" not in output, output.decode(errors="replace")
         assert [get(port) for port in ports] == ["served", "served"]
         process.terminate()
         output += finish(process).encode()
@@ -859,7 +859,7 @@ def test_a_worker_has_an_address_of_its_own(tmp_path, how, workers):
 
             @app.after_server_start
             async def up(app):
-                print("up", flush=True)
+                print("now up", flush=True)
 
             return app
 
@@ -871,8 +871,8 @@ def test_a_worker_has_an_address_of_its_own(tmp_path, how, workers):
     process = subprocess.Popen([sys.executable, "app.py"], cwd=tmp_path, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        output = read_until(process, b"up", count=workers)
-        assert output.count(b"up") >= workers and b"in use" not in output, output.decode(errors="replace")
+        output = read_until(process, b"now up", count=workers)
+        assert output.count(b"now up") >= workers and b"in use" not in output, output.decode(errors="replace")
         assert [get(each) for each in (port, *own)] == ["served"] * (1 + workers)
         process.terminate()
         output += finish(process).encode()
@@ -915,7 +915,7 @@ def test_every_address_and_application_is_stopped(tmp_path, how):
             up()
             if {how == "is interrupted"}:
                 await asyncio.Event().wait()
-        """, None if how == "fails" else b"up")
+        """, None if how == "fails" else b"now up")
     assert "ManagerFailures background ended" in text and "Third ended" in text, text
     assert text.index("ManagerFailures background ended") < text.index("stopped"), text
     assert text.index("Second background ended") < text.index("Second ended"), text
@@ -985,11 +985,11 @@ def test_a_client_of_another_address_does_not_hold_the_stop(tmp_path, uvloop, pa
             other = app.state.server_info[1].settings["port"]
             reader, app.ctx.writer = await asyncio.open_connection("127.0.0.1", other)
             app.ctx.writer.write(b"GET {path} HTTP/1.1\\r\\nHost: x\\r\\n\\r\\n")
-            print("up", await reader.readline(), flush=True)
+            print("now up", await reader.readline(), flush=True)
 
         @app.get("/slow")
         async def slow(request):
-            print("up", flush=True)
+            print("now up", flush=True)
             await asyncio.Event().wait()
 
         @app.after_server_start
@@ -1037,7 +1037,7 @@ def test_the_native_host_of_a_second_application_ends_its_requests(tmp_path):
 
         @second.get("/slow")
         async def slow(request):
-            print("up", flush=True)
+            print("now up", flush=True)
             try:
                 await asyncio.Event().wait()
             finally:
@@ -1083,7 +1083,7 @@ def test_a_second_application_whose_start_takes_the_cancellation_is_stopped(tmp_
             if {fails}:
                 raise RuntimeError("no database")
             up()
-        """, None if fails else b"up")
+        """, None if fails else b"now up")
     assert ("Second stopping" in text) is (listener == "after_server_start"), text
     assert ("Second started" in text) is (listener == "after_server_start" and taken == "pass"), text
     assert text.count("Second stopped") == text.count("background ended") == 1, text
@@ -1141,9 +1141,9 @@ def test_a_start_that_does_not_end_stops_two_addresses_once(tmp_path, how):
             await asyncio.sleep(0.1)
             if {how == "fails"}:
                 raise RuntimeError("no database")
-            print("up", flush=True)
+            print("now up", flush=True)
             await asyncio.Event().wait()
-        """, None if how == "fails" else b"up")
+        """, None if how == "fails" else b"now up")
     assert "stopping" not in text and text.count("stopped") == 1, text
     assert ("RuntimeError: no database" in text and code) if how == "fails" else code == 0, text
 
