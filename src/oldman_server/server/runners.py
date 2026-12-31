@@ -56,7 +56,7 @@ def serve(
     run_multiple: bool = False,
     run_async: bool = False,
     connections=None,
-    signal=Signal(),
+    signal: Signal | None = None,
     state=None,
     asyncio_server_kwargs=None,
 ):
@@ -107,7 +107,8 @@ def serve(
         run_async (bool, optional): Return an AsyncServer object.
             Defaults to `False`.
         connections: Connections. Defaults to `None`.
-        signal (Signal, optional): Signal. Defaults to `Signal()`.
+        signal (Signal, optional): Tells the connections of this server that
+            it stops. Defaults to a new one.
         state: State. Defaults to `None`.
         asyncio_server_kwargs (Optional[Dict[str, Union[int, float]]], optional):
             key-value args for asyncio/uvloop create_server method. Defaults
@@ -663,6 +664,7 @@ def _serve_http_1(
     asyncio_server_kwargs,
 ):
     connections = connections if connections is not None else set()
+    signal = signal if signal is not None else Signal()
     # Each worker process of the worker manager (run_multiple) serves
     # through its own native host, on the CPUs the main process gave it.
     if native_server(app.config):
@@ -728,6 +730,7 @@ def _serve_http_1(
             loop=loop,
             serve_coro=server_coroutine,
             connections=connections,
+            signal=signal,
         )
 
     pid = os.getpid()
@@ -756,10 +759,9 @@ def _serve_http_1(
         raise  # a failed start: app.run() raises, a worker reports it
 
     def _cleanup():
-        # Stop accepting, then let the connections drain
+        # Stop accepting, then let the connections drain: each response from
+        # here on closes its own.
         http_server.close()
-
-        # Complete all tasks on the loop
         signal.stopped = True
 
         # Gracefully shutdown timeout.

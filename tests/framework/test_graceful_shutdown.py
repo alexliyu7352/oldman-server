@@ -13,7 +13,28 @@ from pytest import LogCaptureFixture
 from oldman_server.config import Config
 from oldman_server.native import native_server
 from oldman_server.response import empty, raw
+from oldman_server.server import serve
 from oldman_server.server.websockets.impl import WebsocketImplProtocol
+
+
+def response_head(sock) -> bytes:
+    """The head of the next response, in lower case; b"" at the end of the
+    connection."""
+    data = b""
+    while b"\r\n\r\n" not in data and (chunk := sock.recv(4096)):
+        data += chunk
+    return data.partition(b"\r\n\r\n")[0].lower()
+
+
+def serve_at(app, port, address):
+    """Run `app` at `port`, its first address or a further one (which on a
+    native server is the asyncio server's)."""
+    if address == "a further":
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            first = probe.getsockname()[1]
+        app.prepare(host="127.0.0.1", port=first, single_process=True)
+    app.run(host="127.0.0.1", single_process=True, port=port)
 
 
 def test_no_exceptions_when_cancel_pending_request(
@@ -122,8 +143,7 @@ def test_a_request_cut_off_after_the_grace_period_gets_no_answer(app, port, atte
 @pytest.mark.parametrize("address", ("the first", "a further"))
 def test_a_stream_cut_off_after_the_grace_period_can_still_end(app, port, address):
     """The handler is cancelled while its connection is there: what it sends
-    in its `finally` arrives, on both servers (a further address of a native
-    server is the asyncio server's)."""
+    in its `finally` arrives, on both servers."""
     app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.3
     received, errors = [], []
 
@@ -158,12 +178,7 @@ def test_a_stream_cut_off_after_the_grace_period_can_still_end(app, port, addres
         await app.ctx.handling.wait()
         app.stop()
 
-    if address == "a further":
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            first = probe.getsockname()[1]
-        app.prepare(host="127.0.0.1", port=first, single_process=True)
-    app.run(host="127.0.0.1", single_process=True, port=port)
+    serve_at(app, port, address)
     app.ctx.client.join(timeout=10)
     assert errors == []
     assert received[0].endswith(b"3\r\nbye\r\n0\r\n\r\n")
@@ -355,3 +370,62 @@ def test_a_websocket_is_asked_to_close_once(app, port, monkeypatch):
     app.run(host="127.0.0.1", single_process=True, port=port)
     app.ctx.client.close()
     assert asked.count(1001) == 1
+
+
+@pytest.mark.parametrize("address", ("the first", "a further"))
+def test_a_response_during_the_stop_says_that_its_connection_closes(app, port, address):
+    """Else the client sends its next request on a connection that the server
+    is about to close, on both servers."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 8
+    heads = []
+
+    @app.get("/")
+    async def handler(request):
+        request.app.ctx.handling.set()
+        await request.app.ctx.stopping.wait()
+        await asyncio.sleep(0.3)
+        return empty()
+
+    def client():
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            heads.append(response_head(sock))
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.handling, app.ctx.stopping = asyncio.Event(), asyncio.Event()
+        app.ctx.client = threading.Thread(target=client)
+        app.ctx.client.start()
+        await app.ctx.handling.wait()
+        app.stop()
+
+    @app.before_server_stop
+    async def stopping(app):
+        app.ctx.stopping.set()
+
+    serve_at(app, port, address)
+    app.ctx.client.join(timeout=10)
+    assert b"\r\nconnection: close" in heads[0]
+
+
+@pytest.mark.asyncio
+async def test_a_server_after_a_stopped_one_keeps_its_connections(app, port):
+    """In the same process: the stop of the first is not that of the second."""
+    heads = []
+
+    @app.get("/")
+    async def handler(request):
+        return empty()
+
+    for _ in range(2):
+        server = await serve(
+            "127.0.0.1", port, app, run_async=True, loop=asyncio.get_running_loop()
+        )
+        await server.startup()
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+        heads.append((await reader.readuntil(b"\r\n\r\n")).lower())
+        writer.close()
+        await server.close()
+    assert all(head.startswith(b"http/1.1 204") for head in heads)
+    assert not any(b"connection: close" in head for head in heads)

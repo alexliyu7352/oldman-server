@@ -44,7 +44,7 @@ def worker_serve(
     run_multiple: bool = False,
     run_async: bool = False,
     connections=None,
-    signal=Signal(),
+    signal: Signal | None = None,
     state=None,
     asyncio_server_kwargs=None,
     config: bytes | str | dict[str, Any] | Any | None = None,

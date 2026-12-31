@@ -13,7 +13,7 @@ if TYPE_CHECKING:
 class AsyncioServer:
     """Wraps an asyncio server with functionality that might be useful to a user who needs to manage the server lifecycle manually."""  # noqa: E501
 
-    __slots__ = ("app", "connections", "loop", "serve_coro", "server")
+    __slots__ = ("app", "connections", "loop", "serve_coro", "server", "signal")
 
     def __init__(
         self,
@@ -21,6 +21,7 @@ class AsyncioServer:
         loop,
         serve_coro,
         connections,
+        signal=None,
     ):
         # Note, the application already called "before_server_start" events
         # before this helper was even created. So we don't need it here.
@@ -29,6 +30,8 @@ class AsyncioServer:
         self.loop = loop
         self.serve_coro = serve_coro
         self.server = None
+        # Of its connections; None on the native host, which has its own.
+        self.signal = signal
 
     def startup(self):
         """Trigger "startup" operations on the app"""
@@ -72,6 +75,8 @@ class AsyncioServer:
         """Close the server"""
         if self.server:
             self.server.close()
+            if self.signal is not None:
+                self.signal.stopped = True
             coro = self.wait_closed()
             task = self.loop.create_task(coro)
             return task

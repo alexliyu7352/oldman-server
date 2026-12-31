@@ -432,6 +432,11 @@ class Http(Stream, metaclass=TouchUpMeta):
             data = b""
             self.response_func = self.head_response_ignored
 
+        if self.protocol.signal.stopped and not self.recv_buffer:
+            # The last response before the server stops, as the native host's:
+            # the client sends its next request on another connection. (With
+            # the rest of this one's body in the buffer it is not told so.)
+            self.keep_alive = False
         headers["connection"] = "keep-alive" if self.keep_alive else "close"
 
         ret = format_http1_response(status, res.processed_headers)
