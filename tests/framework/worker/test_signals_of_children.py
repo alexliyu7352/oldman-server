@@ -286,13 +286,15 @@ def test_a_pool_takes_the_signal_twice(tmp_path, made, sig):
 
 @pytest.mark.parametrize("sig", [signal.SIGINT, signal.SIGTERM])
 def test_a_daemon_process_of_the_start_ends_when_all_get_the_signal(tmp_path, sig):
-    # Without the extension by the second signal, the server's as it exits.
+    # Without the extension by the second signal, the server's as it exits. One
+    # that comes just before the process sleeps would be the same to its Python
+    # (signal_taken()): it sleeps when they come.
     process = run(single_process, tmp_path, """
         @app.before_server_start
         async def begin(app):
             multiprocessing.get_context("fork").Process(target=own, daemon=True).start()
         """)
-    stop(process, ("serving now", 1), ("own runs", 1), sig=sig, group=True)
+    stop(process, ("serving now", 1), ("own runs", 1), sig=sig, group=True, meanwhile=lambda text: time.sleep(0.25))
 
 
 @reads_proc
@@ -321,6 +323,7 @@ def test_a_daemon_process_that_takes_the_signal_late_ends_with_the_server(
 
     def held_up(text):
         pid = int(text.split("own runs")[1].split()[0])
+        time.sleep(0.25)  # it sleeps by then, as above
         os.kill(pid, signal.SIGSTOP)
         threading.Timer(held, os.kill, (pid, signal.SIGCONT)).start()
 

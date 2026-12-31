@@ -162,7 +162,9 @@ def signal_taken(limit: float = 1.0) -> None:
     Taken by the process is not yet seen by its Python, where two that come
     together are one as well: only the native extension still tells then that
     one was its parent's. Without it such a process can, rarely, keep a stop
-    waiting on a machine that is very busy."""
+    waiting: on a machine that is very busy, or if the signal comes in the
+    moment before the process sleeps, which its Python sees with the next one.
+    """
     if not sys.platform.startswith("linux"):
         return
     deadline = monotonic() + limit
