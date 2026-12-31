@@ -8,7 +8,7 @@ import pytest
 
 from oldman_server.testing.testing import HOST
 
-from oldman_server import Blueprint
+from oldman_server import Blueprint, OldmanServer
 from oldman_server.exceptions import BadRequest, OldmanServerException
 
 from .conftest import get_port
@@ -355,3 +355,41 @@ def test_stop_listeners_run_by_priority(app):
     # The stop events run in the reverse of the start order: the highest
     # priority, the first set up, is released last.
     assert output == ["plain", "outer"]
+
+
+def new_loop(kind):
+    if kind == "asyncio":
+        return asyncio.SelectorEventLoop
+    return pytest.importorskip("uvloop").new_event_loop
+
+
+@pytest.mark.parametrize("kind", ("asyncio", "uvloop"))
+@pytest.mark.parametrize("event, caller", (
+    ("before_server_start", "this"), ("after_server_start", "this"), ("after_server_start", "another"),
+))
+def test_app_stop_as_a_step_of_the_start_ends(app, port, monkeypatch, event, caller, kind):
+    """In the very turn of the event loop in which the listeners of the start
+    end, that is, from a request or a task: the server stops, as if it had been
+    called a turn earlier or later. The same loop serves the other application."""
+    monkeypatch.setattr(asyncio, "new_event_loop", new_loop(kind))
+    app.add_fixed_response("/", "")
+    app.prepare(host="127.0.0.1", port=port, single_process=True)
+    other = OldmanServer("other")
+    other.add_fixed_response("/", "")
+    if caller == "another":
+        other.prepare(host="127.0.0.1", port=get_port(), single_process=True)
+    late = []
+
+    def too_late():
+        late.append(event)
+        app.stop()
+
+    @app.listener(event)
+    async def soon(app):
+        loop = asyncio.get_running_loop()
+        assert type(loop).__module__.startswith(kind)
+        loop.call_soon((app if caller == "this" else other).stop)
+        loop.call_later(2, too_late)
+
+    OldmanServer.serve_single(primary=app)
+    assert not late

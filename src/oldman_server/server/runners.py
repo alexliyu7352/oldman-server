@@ -20,6 +20,7 @@ import sys
 from functools import partial
 from signal import SIG_IGN, SIGINT, SIGTERM
 from signal import signal as signal_func
+from weakref import WeakSet
 
 from oldman_server.log import error_logger, logger, server_logger
 from oldman_server.logging.setup import setup_logging
@@ -147,6 +148,19 @@ def serve(
     )
 
 
+# The loops that app.stop() has stopped. While a server starts, its loop runs
+# once for each step, and loop.stop() in the turn in which a step ends anyway
+# leaves no trace.
+_stopped: WeakSet[asyncio.AbstractEventLoop] = WeakSet()
+
+
+def stop_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """For app.stop(): the server of this loop stops, once started if it is
+    still starting."""
+    _stopped.add(loop)
+    loop.stop()
+
+
 class _Stop:
     """SIGINT and SIGTERM in a serving process: app.stop() once the server
     serves, so the stop phases run.
@@ -185,9 +199,9 @@ class _Stop:
         # Whether it handles the signals (register_sys_signals): if not, they
         # are the program's while it starts, serves and stops.
         self.registered = False
-        # requested: a stop, from a signal or app.stop(); signalled: from a
-        # signal, which cancels the startup.
-        self.requested = self.serving = self.signalled = False
+        # signalled: a stop from a signal, which cancels the startup (for one
+        # from app.stop(), see _stopped).
+        self.serving = self.signalled = False
         # The startup listener step running (a Task), which a stop cancels;
         # cancelled: a stop did; forced: a second signal ended it at once.
         self.startup: asyncio.Task | None = None
@@ -201,7 +215,7 @@ class _Stop:
         if self.signalled and not self.escalates:
             return
         first = not self.signalled
-        self.requested = self.signalled = True
+        self.signalled = True
         if self.serving:
             self.loop.call_soon_threadsafe(
                 partial(self.app.stop, terminate=False)
@@ -235,6 +249,7 @@ def _setup_system_signals(
     loop: asyncio.AbstractEventLoop,
 ) -> _Stop:  # no cov
     stop = _Stop(app, loop, escalates=not run_multiple)
+    _stopped.discard(loop)  # of a start that failed: its loop stays open
     os.environ["OLDMAN_SERVER_WORKER_PROCESS"] = "true"
     if not register_sys_signals:
         return stop
@@ -281,7 +296,7 @@ def _run_shutdown_coro(loop, coro):
                 raise
 
 
-def _run_starting(loop, coro, stop):
+def _run_starting(loop, coro):
     """Run a startup step to its end. app.stop() meanwhile (from a listener;
     the loop stops after its current iteration) does not abort the step,
     which would look like a failed start: the server stops once started."""
@@ -292,7 +307,7 @@ def _run_starting(loop, coro, stop):
         except RuntimeError:
             if task.done():
                 raise
-            stop.requested = True
+            _stopped.add(loop)
 
 
 def _run_startup_step(loop, coro, stop) -> bool:
@@ -314,7 +329,7 @@ def _run_startup_step(loop, coro, stop) -> bool:
             except RuntimeError:
                 if task.done():
                     raise
-                stop.requested = True
+                _stopped.add(loop)
     except asyncio.CancelledError:
         if stop.cancelled and task.cancelled():
             return False
@@ -414,7 +429,7 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
             server_logger.info("Worker ready [%s]", pid)
             if stop is not None:
                 stop.serving = True
-            if stop is None or not stop.requested:
+            if loop not in _stopped and not (stop is not None and stop.signalled):
                 loop.run_forever()
     except BaseException as error:
         errors.append(error)
@@ -578,7 +593,7 @@ def _serve_native(
     group = worker_group(app.config)
     try:
         engine = _run_starting(
-            loop, open_engine(app, config, python_cpus=group.python if group else ()), stop
+            loop, open_engine(app, config, python_cpus=group.python if group else ())
         )
     except BaseException:
         close_sockets()
@@ -754,7 +769,7 @@ def _serve_http_1(
     heartbeat = Heartbeat.start(loop, app)
 
     try:
-        http_server = _run_starting(loop, server_coroutine, stop)
+        http_server = _run_starting(loop, server_coroutine)
     except BaseException:
         error_logger.exception("Unable to start server", exc_info=True)
         _release_unstarted(loop, app)

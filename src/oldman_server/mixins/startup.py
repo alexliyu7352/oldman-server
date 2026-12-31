@@ -64,7 +64,7 @@ from oldman_server.server.events import trigger_events
 from oldman_server.server.goodbye import get_goodbye
 from oldman_server.server.protocols.http_protocol import HttpProtocol
 from oldman_server.server.protocols.websocket_protocol import WebSocketProtocol
-from oldman_server.server.runners import cut_connections, serve
+from oldman_server.server.runners import cut_connections, serve, stop_loop
 from oldman_server.server.socket import (
     configure_socket,
     remove_unix_socket,
@@ -615,7 +615,7 @@ class StartupMixin(metaclass=AppMeta):
                 with suppress(AttributeError):
                     if task.get_name() == "RunServer":
                         cancel_once(task)
-            get_event_loop().stop()
+            stop_loop(get_event_loop())
 
         if unregister:
             self.__class__.unregister_app(self)  # type: ignore
