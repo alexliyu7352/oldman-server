@@ -219,8 +219,12 @@ class _Stop:
 
 
 def _keep_waking(loop: asyncio.AbstractEventLoop) -> None:
-    """Windows' selector loop does not wake for a signal, whose handler runs
-    only once the loop has."""
+    """asyncio's own loops do not always wake for a signal, whose handler runs
+    only once the loop has: never on Windows, and elsewhere not for one that
+    comes just before the loop waits, or that another thread takes. An idle
+    server then did not stop. (uvloop has a descriptor that wakes it. For
+    these loops, signal.set_wakeup_fd() would have to be undone however the
+    run ends, before the descriptor is closed and its number used again.)"""
     loop.call_later(0.1, _keep_waking, loop)
 
 
@@ -237,7 +241,7 @@ def _setup_system_signals(
     stop.registered = True
     # Register signals for graceful termination
     signal_here(stop, SIGINT, SIGTERM)
-    if OS_IS_WINDOWS:
+    if OS_IS_WINDOWS or isinstance(loop, asyncio.BaseEventLoop):  # not uvloop's
         _keep_waking(loop)
     if run_multiple:
         # As app.stop(): it would keep serving, and holding its socket, with

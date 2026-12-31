@@ -488,6 +488,29 @@ def stop_single(directory: Path, body: str, marker: bytes | None = b"up") -> tup
     return process.returncode, text
 
 
+@pytest.mark.parametrize("uvloop", [True, False], ids=("uvloop", "asyncio"))
+@pytest.mark.parametrize("listener", ["before_server_start", "after_server_start"])
+def test_a_stop_signal_wakes_an_idle_loop(tmp_path, listener, uvloop):
+    # Python runs the handler once the loop's wait ends, and a signal does not
+    # always end it: not when it comes just before the wait, nor when another
+    # thread takes it, as here. An idle server then did not stop.
+    code, text = stop_single(tmp_path, f"""
+        import signal, threading, time
+        app.config.USE_UVLOOP = {uvloop}
+
+        def take():
+            time.sleep(0.5)
+            signal.pthread_kill(threading.get_ident(), signal.SIGTERM)
+
+        @app.{listener}
+        async def begin(app):
+            threading.Thread(target=take).start()
+            if {listener == "before_server_start"}:
+                await asyncio.Event().wait()
+        """, None)
+    assert code == 0 and "stopped" in text, text
+
+
 def test_a_stop_during_the_stop_ends_nothing_early(tmp_path):
     # Each app.stop() ends the run of the loop it comes in: after three a step
     # was left halfway, and while a connection drained, one was an error.
