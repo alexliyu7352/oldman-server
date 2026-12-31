@@ -134,3 +134,41 @@ def test_check_timeouts_write_timeout(protocol: HttpProtocol, mock_transport):
     protocol.check_timeouts()
     mock_transport.abort.assert_called_once()
     assert protocol._http.exception is None
+
+
+def test_a_connection_is_idle_a_second_after_it_was_made(app, mock_transport):
+    """Before its task has begun as well: the server may stop in the same turn
+    of the loop."""
+    loop = asyncio.new_event_loop()
+    protocol = HttpProtocol(loop=loop, app=app)
+    protocol.connection_made(mock_transport)
+    mock_transport.is_closing.return_value = False
+    mock_transport.get_write_buffer_size.return_value = 0
+    assert protocol.close_if_idle() is False
+    mock_transport.close.assert_not_called()
+    protocol._time -= 1
+    assert protocol.close_if_idle() is True
+    mock_transport.close.assert_called_once()
+    protocol._task.cancel()
+    loop.run_until_complete(asyncio.wait([protocol._task]))
+    loop.close()
+
+
+def test_a_protocol_with_a_connection_made_of_its_own_is_not_overdue(app, mock_transport):
+    """One that does not call HttpProtocol's has no time but that of its
+    creation."""
+
+    class Own(HttpProtocol):
+        def connection_made(self, transport):
+            self.transport = transport
+            self.recv_buffer = bytearray()
+            self._task = Mock(spec=asyncio.Task)
+
+    loop = asyncio.new_event_loop()
+    protocol = Own(loop=loop, app=app)
+    protocol.connection_made(mock_transport)
+    protocol._setup_connection()
+    protocol.check_timeouts()
+    protocol._task.cancel.assert_not_called()
+    protocol._callback_check_timeouts.cancel()
+    loop.close()

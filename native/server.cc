@@ -645,6 +645,7 @@ class Service {
         // Armed while a write waits for the peer to take it (write_timeout_ms):
         // a peer that stops reading has the connection shut, failing the write.
         WheelEntry write_timer;
+        WheelEntry read_timer;  // of the read that waits (serve_application's begin_read)
         bool idle = false;  // waiting for a request, nothing of it received
         uint64_t idle_since_ms = 0;  // while idle
         bool body_arriving = false;  // forward_body reads the connection
@@ -1298,7 +1299,7 @@ public:
         // down, which ends the pending read; `expired` says which deadline it was.
         enum class Wait { none, idle, request, response } expired = Wait::none, waiting = Wait::none;
         uint64_t request_started = 0;  // 0: no time runs for one yet
-        WheelEntry deadline;
+        auto& deadline = connection.read_timer;
         deadline.fire = [&] {
             expired = waiting;
             connection.shut_input();
@@ -1319,14 +1320,18 @@ public:
         enum class Reading { next, request, body, rest };
         bool idle = false;
         // Arms the deadline and says what the connection waits for; false when
-        // an idle connection is to close instead.
+        // the server stops and nothing more of a request's body has come.
         auto begin_read = [&](Reading reading) {
             idle = reading == Reading::rest || (reading == Reading::next && buffer.size() == consumed);
-            if (idle && draining && !connection.input_pending()) return false;  // the asyncio server's close_if_idle
+            auto idle_timeout = config.keep_alive_timeout_ms;
+            if (idle && draining) {
+                if (reading == Reading::rest && !connection.input_pending()) return false;
+                if (!idle_timeout || idle_timeout > idle_enough_ms) idle_timeout = idle_enough_ms;
+            }
             const bool body = reading == Reading::body;
             waiting = idle ? Wait::idle : body ? Wait::response : Wait::request;
             const auto timeout = body ? config.decision_timeout_ms
-                                 : idle ? config.keep_alive_timeout_ms : config.request_timeout_ms;
+                                 : idle ? idle_timeout : config.request_timeout_ms;
             if (timeout) {
                 // (A part of a request that came with the one before it: its
                 // time starts here, once that one has been answered.)
@@ -2564,11 +2569,16 @@ public:
             stop_heartbeat();
         }
     }
+    // A connection opened or used within this time is in the middle of its
+    // client's requests: one may be on its way, and a client does not send a
+    // POST again when the connection closes instead.
+    static constexpr unsigned idle_enough_ms = 1000;
     // A graceful stop's first step (GRACEFUL_SHUTDOWN_TIMEOUT), as the asyncio server's
     // server.close() and close_if_idle(): no new connections (the ones queued
     // on this process's own listeners are taken first); idle ones close now
-    // (nothing of a request received, not even unread in the socket), the
-    // others after their response (sent with Connection: close).
+    // (nothing of a request received, not even unread in the socket), or once
+    // they have been idle for a second, the others after their response (sent
+    // with Connection: close).
     // Python waits for those to end, then stop() cuts off what is left.
     // A socket shared with other processes keeps its queue for them.
     void drain() {
@@ -2577,17 +2587,21 @@ public:
             if (listener->own) take_queued(*listener);
         draining = true;
         stop_accepting();
-        for (auto& [id, peer] : app_peers)
-            if (peer->idle && !peer->input_pending()) peer->shut_input();
+        const auto now = monotonic_ms();
+        for (auto& [id, peer] : app_peers) {
+            if (!peer->idle || peer->input_pending()) continue;
+            const auto until = peer->idle_since_ms + idle_enough_ms;
+            auto& timer = peer->read_timer;
+            if (until <= now) peer->shut_input();
+            else if (!timer.armed() || timer.due_ms > until) wheel.arm_at(timer, until);
+        }
     }
     // The process is nearly out of descriptors while connections wait to be
     // accepted: closes the connections of this shard that have been idle the
     // longest, as KEEP_ALIVE_TIMEOUT would later. Not one idle for less than a
-    // second: its client is in the middle of its requests. A 32nd of the
-    // shard's connections at a time, and 32 over all shards at least, so that
-    // looking through them all pays; when fewer were idle long enough, not
-    // again for a second.
-    static constexpr uint64_t idle_enough_ms = 1000;
+    // second (idle_enough_ms). A 32nd of the shard's connections at a time,
+    // and 32 over all shards at least, so that looking through them all pays;
+    // when fewer were idle long enough, not again for a second.
     uint64_t next_close_idle_ms = 0;
     void close_idle() {
         const auto now = monotonic_ms();

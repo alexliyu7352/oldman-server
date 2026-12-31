@@ -36,6 +36,11 @@ from oldman_server.server.protocols.base_protocol import ConnectionProtocol
 # native host has it for a complete body (write_large_body in native/server.cc).
 WRITE_PIECE = 1 << 20
 
+# Seconds since a connection was opened or used within which its client may be
+# about to send a request: a stop does not close it before (the native host's
+# idle_enough_ms).
+IDLE_ENOUGH = 1.0
+
 
 def response_timeout(config) -> float:
     """RESPONSE_TIMEOUT for either server: 0 and None are no limit (infinity)."""
@@ -59,7 +64,6 @@ class HttpProtocolMixin:
 
     def _setup_connection(self, *args, **kwargs):
         self._http = self.HTTP_CLASS(self, *args, **kwargs)
-        self._time = current_time()
         try:
             self.check_timeouts()
         except AttributeError:
@@ -334,11 +338,17 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
 
     def close_if_idle(self) -> bool:
         """
-        Close the connection if a request is not being sent or received
+        Close the connection if a request is not being sent or received, and
+        has not been for a second (IDLE_ENOUGH). The rest of a body whose
+        request has its response does not count, as in the native host.
 
         :return: boolean - True if closed, false if staying open
         """
         if self.http is None or self.http.stage is Stage.IDLE:
+            # (No attribute before the first request.)
+            rest = getattr(self.http, "request_body", None)
+            if not rest and current_time() - self._time < IDLE_ENOUGH:
+                return False
             self.close()
             return True
         return False
@@ -356,6 +366,7 @@ class HttpProtocol(HttpProtocolMixin, ConnectionProtocol, metaclass=TouchUpMeta)
             transport.set_write_buffer_limits(low=16384, high=65536)
             self.connections.add(self)
             self.transport = transport
+            self._time = current_time()  # (after the TLS handshake)
             self._task = self.loop.create_task(self.connection_task())
             self.recv_buffer = bytearray()
             self.conn_info = ConnInfo(self.transport, unix=self._unix)

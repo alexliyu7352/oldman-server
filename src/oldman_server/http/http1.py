@@ -435,7 +435,8 @@ class Http(Stream, metaclass=TouchUpMeta):
         if self.protocol.signal.stopped and not self.recv_buffer:
             # The last response before the server stops, as the native host's:
             # the client sends its next request on another connection. (With
-            # the rest of this one's body in the buffer it is not told so.)
+            # the rest of this one's body in the buffer it is not told so, and
+            # has a second for that request: see close_if_idle().)
             self.keep_alive = False
         headers["connection"] = "keep-alive" if self.keep_alive else "close"
 

@@ -760,7 +760,9 @@ def _serve_http_1(
 
     def _cleanup():
         # Stop accepting, then let the connections drain: each response from
-        # here on closes its own.
+        # here on closes its own. (Without uvloop, a connection accepted in
+        # the last turn of the loop is not in `connections` yet and gets no
+        # answer; closing the socket a turn later resets others instead.)
         http_server.close()
         signal.stopped = True
 

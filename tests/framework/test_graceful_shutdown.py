@@ -24,11 +24,12 @@ UPGRADE = (
 
 
 def response_head(sock) -> bytes:
-    """The head of the next response, in lower case; b"" at the end of the
-    connection."""
+    """The head of the next response, in lower case; b"" when the connection
+    is closed instead."""
     data = b""
-    while b"\r\n\r\n" not in data and (chunk := sock.recv(4096)):
-        data += chunk
+    with suppress(ConnectionError):
+        while b"\r\n\r\n" not in data and (chunk := sock.recv(4096)):
+            data += chunk
     return data.partition(b"\r\n\r\n")[0].lower()
 
 
@@ -528,3 +529,188 @@ def test_a_websocket_handler_that_the_stop_overtakes_is_cancelled(app, port):
     app.run(host="127.0.0.1", single_process=True, port=port)
     assert time.monotonic() - started < 4
     assert ended == []
+
+
+@pytest.mark.parametrize(
+    "address, keep_alive",
+    (("the first", 120), ("a further", 120), ("the first", float("inf"))),
+)
+def test_a_connection_used_in_the_last_second_is_not_idle_to_the_stop(app, port, address, keep_alive):
+    """Its client may be about to send a request, which a POST is not sent
+    again when the connection closes: it is answered. A connection on which
+    nothing comes is closed once it has been idle for a second; one that has
+    been already, at once. On both servers."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 8
+    app.config.KEEP_ALIVE_TIMEOUT = keep_alive
+    app.add_fixed_response("/fixed", "fixed")
+    heads, idle = [], []
+
+    @app.post("/")
+    async def handler(request):
+        return empty()
+
+    def connect():
+        return socket.create_connection(("127.0.0.1", port), timeout=10)
+
+    def send(sock, method=b"POST", path=b"/"):
+        sock.sendall(b"%b %b HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n" % (method, path))
+        return response_head(sock)
+
+    def client(loop):
+        with connect() as old:
+            time.sleep(1.2)
+            opened_at = time.monotonic()
+            with connect() as silent, connect() as opened, connect() as used, connect() as fixed:
+                send(used)
+                send(fixed, b"GET", b"/fixed")
+                time.sleep(0.1)
+                loop.call_soon_threadsafe(app.stop)
+                old.recv(1)  # closed: the server has looked at its connections
+                idle.append(time.monotonic() - opened_at)
+                heads.extend(send(sock) for sock in (opened, used, fixed))
+                silent.recv(1)
+                idle.append(time.monotonic() - opened_at)
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.client = threading.Thread(target=client, args=(asyncio.get_running_loop(),))
+        app.ctx.client.start()
+
+    serve_at(app, port, address)
+    app.ctx.client.join(timeout=10)
+    assert [head.partition(b"\r\n")[0] for head in heads] == [b"http/1.1 204 no content"] * 3
+    assert all(b"\r\nconnection: close" in head for head in heads)
+    assert idle[0] < 0.9 < idle[1] < 4
+
+
+@pytest.mark.parametrize("sends", (True, False), ids=("another request", "nothing more"))
+def test_after_a_response_that_said_keep_alive_before_the_stop(app, port, sends):
+    """The client is still taking it when the stop begins, and may then send
+    its next request, within a second."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 8
+    app.config.KEEP_ALIVE_TIMEOUT = float("inf")
+    size = 16 << 20
+    stopping, heads = threading.Event(), []
+
+    @app.get("/")
+    async def handler(request):
+        return raw(b"x" * size)
+
+    @app.get("/next")
+    async def following(request):
+        return empty()
+
+    def client(loop):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            data = bytearray(sock.recv(1024))
+            loop.call_soon_threadsafe(app.stop)
+            assert stopping.wait(10)
+            time.sleep(0.3)
+            size_with_head = data.index(b"\r\n\r\n") + 4 + size
+            while len(data) < size_with_head:
+                data += sock.recv(1 << 20)
+            if sends:
+                sock.sendall(b"GET /next HTTP/1.1\r\nHost: x\r\n\r\n")
+            heads.append(response_head(sock))
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.client = threading.Thread(target=client, args=(asyncio.get_running_loop(),))
+        app.loop.call_later(0.2, app.ctx.client.start)
+
+    @app.before_server_stop
+    async def stop(app):
+        stopping.set()
+
+    started = time.monotonic()
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    assert time.monotonic() - started < 5
+    app.ctx.client.join(timeout=10)
+    if sends:
+        assert heads[0].startswith(b"http/1.1 204") and b"\r\nconnection: close" in heads[0]
+    else:
+        assert heads == [b""]
+
+
+@pytest.mark.parametrize("address", ("the first", "a further"))
+def test_the_rest_of_a_body_after_its_response_does_not_hold_the_stop(app, port, address):
+    """The client goes on sending a large body after a response that did not
+    wait for it: such a connection is not one in use."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 6
+    heads = []
+
+    def client(loop):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            sock.sendall(b"POST /missing HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n\r\n")
+            heads.append(response_head(sock))
+            loop.call_soon_threadsafe(app.stop)
+            with suppress(ConnectionError):
+                for _ in range(80):
+                    sock.sendall(b"x" * 1000)
+                    time.sleep(0.1)
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.client = threading.Thread(target=client, args=(asyncio.get_running_loop(),))
+        app.loop.call_later(0.2, app.ctx.client.start)
+
+    @app.before_server_stop
+    async def stop(app):
+        app.ctx.stopped = time.monotonic()
+
+    serve_at(app, port, address)
+    assert time.monotonic() - app.ctx.stopped < 4
+    app.ctx.client.join(timeout=10)
+    assert heads[0].startswith(b"http/1.1 404")
+
+
+@pytest.mark.parametrize("address", ("the first", "a further"))
+def test_a_client_that_keeps_sending_does_not_hold_the_stop(app, port, address):
+    """Each of its requests is answered, the last with "Connection: close"."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 8
+    heads = []
+
+    @app.post("/")
+    async def handler(request):
+        return empty()
+
+    def client(loop):
+        with socket.create_connection(("127.0.0.1", port), timeout=10) as sock:
+            while not heads or heads[-1] and b"connection: close" not in heads[-1]:
+                sock.sendall(b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n")
+                heads.append(response_head(sock))
+                if len(heads) == 20:
+                    loop.call_soon_threadsafe(app.stop)
+                time.sleep(0.01)
+
+    @app.after_server_start
+    async def start(app):
+        app.ctx.client = threading.Thread(target=client, args=(asyncio.get_running_loop(),))
+        app.loop.call_later(0.2, app.ctx.client.start)
+
+    @app.before_server_stop
+    async def stop(app):
+        app.ctx.stopped = time.monotonic()
+
+    serve_at(app, port, address)
+    assert time.monotonic() - app.ctx.stopped < 4
+    app.ctx.client.join(timeout=10)
+    assert len(heads) >= 20
+    assert all(head.startswith(b"http/1.1 204") for head in heads)
+
+
+def test_a_connection_just_opened_does_not_outlast_the_grace_period(app, port):
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 0.2
+
+    @app.after_server_start
+    async def start(app):
+        _, app.ctx.writer = await asyncio.open_connection("127.0.0.1", port)
+        app.stop()
+
+    @app.before_server_stop
+    async def stop(app):
+        app.ctx.stopped = time.monotonic()
+
+    app.run(host="127.0.0.1", single_process=True, port=port)
+    assert time.monotonic() - app.ctx.stopped < 0.9

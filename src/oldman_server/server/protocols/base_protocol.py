@@ -53,7 +53,7 @@ class ConnectionProtocol(asyncio.Protocol):
         self._can_write = asyncio.Event()
         self._can_write.set()
         self._unix = unix
-        self._time = 0.0  # type: float
+        self._time = current_time()
         self._task: asyncio.Task | None = None
         self._data_received = asyncio.Event()
 
