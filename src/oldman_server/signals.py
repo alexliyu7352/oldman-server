@@ -46,6 +46,12 @@ class Event(Enum):
     WEBSOCKET_HANDLER_EXCEPTION = "websocket.handler.exception"
 
 
+# Of the server's stop: all their handlers run, even if one fails (_dispatch)
+STOP_EVENTS = (
+    Event.SERVER_SHUTDOWN_BEFORE.value,
+    Event.SERVER_SHUTDOWN_AFTER.value,
+)
+
 RESERVED_NAMESPACES = {
     "server": (
         Event.SERVER_EXCEPTION_REPORT.value,
@@ -234,6 +240,16 @@ class SignalRouter(BaseRouter):
             params.update(context)
         params.pop("__trigger__", None)
 
+        # Each listener of the stop releases something of its own: all of them
+        # run, whatever one returns or raises. Only a cancellation of the stop
+        # itself ends them, not a CancelledError that a listener lets out
+        # (`task.cancel(); await task`). Not told apart: a listener that makes
+        # another exception of the stop's cancellation (the others still run,
+        # past the limit of who cancelled); and on Python 3.12 one that handles
+        # a failed TaskGroup, then lets a CancelledError out (the others do not).
+        stopping = reverse and event in STOP_EVENTS
+        task = asyncio.current_task() if stopping else None
+        failure = None
         try:
             for signal in signals:
                 for waiter in signal.ctx.waiters:
@@ -247,25 +263,54 @@ class SignalRouter(BaseRouter):
                     or (condition is None and not requirements)
                     or (condition == requirements)
                 ) and (signal.ctx.trigger or event == signal.ctx.definition):
-                    maybe_coroutine = signal.handler(**params)
-                    if isawaitable(maybe_coroutine):
-                        retval = await maybe_coroutine
-                        if retval:
-                            return retval
-                    elif maybe_coroutine:
-                        return maybe_coroutine
-            return None
+                    if stopping:
+                        # Not once for all: a TaskGroup that failed in one of
+                        # them leaves its own counted (Python 3.12).
+                        cancelled = task.cancelling()
+                    try:
+                        maybe_coroutine = signal.handler(**params)
+                        if isawaitable(maybe_coroutine):
+                            retval = await maybe_coroutine
+                            if retval and not stopping:
+                                return retval
+                        elif maybe_coroutine and not stopping:
+                            return maybe_coroutine
+                    except (Exception, asyncio.CancelledError) as e:
+                        if not stopping or (
+                            isinstance(e, asyncio.CancelledError)
+                            and task.cancelling() > cancelled
+                        ):
+                            raise
+                        if failure is None:
+                            # Raised, with its traceback, once the others have
+                            # ended. One of them may take long, or exit.
+                            failure = e
+                            error_logger.error("%r in a listener of %s", e, event)
+                        else:
+                            error_logger.exception(
+                                "Exception in a listener of %s", event
+                            )
+                        try:
+                            await self._report(e)
+                        except asyncio.CancelledError:
+                            # Not counted: a TaskGroup that failed repeats the
+                            # cancellation that began the stop (Python 3.13).
+                            if task.cancelling() > cancelled:
+                                raise
+            if failure is None:
+                return None
         except Exception as e:
             if self.ctx.app.debug and self.ctx.app.state.verbosity >= 1:
                 error_logger.exception(e)
 
             if event != Event.SERVER_EXCEPTION_REPORT.value:
-                await self.dispatch(
-                    Event.SERVER_EXCEPTION_REPORT.value,
-                    context={"exception": e},
-                )
-                setattr(e, "__dispatched__", True)
+                await self._report(e)
             raise e
+        raise failure
+
+    async def _report(self, exception: BaseException) -> None:
+        await self.ctx.app._report_exception(exception)
+        setattr(exception, "__dispatched__", True)
 
     async def dispatch(
         self,

@@ -1826,7 +1826,7 @@ class OldmanServer(
             await self._report_exception(e)
             raise
 
-    async def _report_exception(self, exception: Exception) -> None:
+    async def _report_exception(self, exception: BaseException) -> None:
         await self.dispatch(
             "server.exception.report", context={"exception": exception}
         )

@@ -1446,6 +1446,10 @@ class StartupMixin(metaclass=AppMeta):
             # the connections without a limit, in Python 3.12 and 3.13.)
             if not await stopping():
                 await get_running_loop().create_future()
+        # Taken above. While it counts, a TaskGroup in a stop listener whose
+        # task fails cancels this one once more.
+        if (this := current_task()).cancelling():
+            this.uncancel()
         timeout = app.config.GRACEFUL_SHUTDOWN_TIMEOUT
         served = app.state.after_start_began
 

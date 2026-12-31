@@ -471,6 +471,33 @@ def test_a_websocket_opened_during_the_stop_is_refused(app, port):
     assert time.monotonic() - started < 5
 
 
+def test_a_failing_stop_listener_does_not_leave_the_websockets_open(app, port):
+    """Their handlers are cancelled after the listeners that were added later
+    than the first WebSocket route; skipped, that held the stop up for all of
+    GRACEFUL_SHUTDOWN_TIMEOUT."""
+    app.config.GRACEFUL_SHUTDOWN_TIMEOUT = 6
+
+    @app.websocket("/")
+    async def handler(request, ws):
+        await ws.recv()
+
+    @app.before_server_stop
+    async def fail(app):
+        raise ValueError("the listener's own")
+
+    @app.after_server_start
+    async def start(app):
+        reader, app.ctx.writer = await asyncio.open_connection("127.0.0.1", port)
+        app.ctx.writer.write(UPGRADE)
+        await reader.readuntil(b"\r\n\r\n")
+        app.stop()
+
+    started = time.monotonic()
+    with pytest.raises(ValueError, match="the listener's own"):
+        app.run(host="127.0.0.1", single_process=True, port=port)
+    assert time.monotonic() - started < 4
+
+
 @pytest.mark.asyncio
 async def test_a_server_made_after_a_stopped_one_accepts_websockets(app, port):
     """Of the same application, by a program that manages its servers itself

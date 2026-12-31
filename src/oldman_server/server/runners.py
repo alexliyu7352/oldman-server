@@ -366,7 +366,7 @@ def _release_unstarted(loop, app):
         _run_shutdown_coro(
             loop, partial(app._server_event, "shutdown", "after")
         )
-    except Exception:
+    except (Exception, asyncio.CancelledError):
         error_logger.exception(
             "Exception in after_server_stop of a server that did not start"
         )
@@ -473,6 +473,8 @@ def _run_server_forever(loop, start, before_stop, after_stop, cleanup, unix, pid
         for _signal in [SIGINT, SIGTERM]:
             signal_func(_signal, SIG_IGN)
     server_logger.info("Worker complete [%s]", pid)
+    for error in errors[1:]:
+        error_logger.error("Another exception of the stop", exc_info=error)
     if errors:
         raise errors[0]
 
