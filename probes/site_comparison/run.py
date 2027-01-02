@@ -9,7 +9,9 @@ DIR/NAME holds a service's packages (pip install --target DIR/NAME). A service i
 all services run from a new virtual environment with a copy of their packages, whose path is longer than that of the round before: where the files
 lie changes the speed by up to 5 %. --server and --client are physical cores, --sibling the distance to a core's second thread (0: none).
 --connections and --waiting are for each worker, the second for the 1 ms timer. Rounds that OUT already holds are not run again. The report gives the
-median of the rounds: the kernel now and then puts two workers on the two threads of one core, which slows a single window down."""
+median of the rounds: the kernel now and then puts two workers on the two threads of one core, which slows a single window down. The CPUs in use
+are approximate. In OUT they are averages over the whole run of wrk, its start included, and so too low; for the server the report multiplies the
+requests per second by the CPU time of a request, which includes opening and closing the connections, and so is up to 2% too high."""
 import argparse
 import collections
 import json
@@ -256,7 +258,7 @@ def report(args):
             rates = [row["rps"] for row in turns]
             print(
                 f"| {label} | {workers} / {cores} | {case} | {name} | {middle('rps'):,.0f} | {min(rates):,.0f}–{max(rates):,.0f} | {ratio} | {middle('cpu_us'):.1f} | {middle('p50'):.2f} | {middle('p99'):.2f} "
-                f"| {middle('server_used'):.1f} | {middle('client_used'):.1f} of {2 * turns[0]['client_cores']} | {max(row['others'] for row in turns):.2f} |{' BAD' if any(row['bad'] for row in turns) else ''}"
+                f"| {statistics.median(row['rps'] * row['cpu_us'] for row in turns) / 1e6:.1f} | {middle('client_used'):.1f} of {2 * turns[0]['client_cores']} | {max(row['others'] for row in turns):.2f} |{' BAD' if any(row['bad'] for row in turns) else ''}"
             )
 
 
