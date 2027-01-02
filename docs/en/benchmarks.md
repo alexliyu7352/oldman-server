@@ -2,11 +2,172 @@ English | [简体中文](../zh/benchmarks.md)
 
 # Benchmarks
 
-A full comparison of oldman-server with stock Sanic 25.12.1 on the same machine and the same CPUs, plus how oldman-server changed from stage to stage. The README numbers come from here. Higher throughput (RPS) is better; lower CPU per request and latency are better. Cells worse than stock Sanic are marked **↓**.
+oldman-server compared with stock Sanic 25.12.1 on the same machine and the same CPUs: version 0.2.4 on three machines, then version 0.1.3 in more kinds of tests and beside other Python frameworks, and how oldman-server changed from stage to stage. The README numbers come from here. Higher throughput (RPS) is better; lower CPU per request and latency are better. Cells worse than stock Sanic are marked **↓**.
 
-## At a glance
+## 0.2.4 on three machines
 
-The table was measured on 2026-12-24 with oldman-server 0.1.3, its native extension built like the released wheels: the static files at `630c89c`, everything else at `b84cd34`, which differs only in how files are served. The load client has every core that the server leaves free; up to 0.1.1 it had 3, which limited the fastest services, so absolute RPS cannot be compared with earlier versions of this page.
+Measured on 2027-01-01 with the released packages from PyPI. Requests per second of oldman-server 0.2.4, and in brackets how many times those of stock Sanic on the same CPUs:
+
+| Request | Ryzen 7 3800X: 4 workers, 4 cores | Two Xeon Gold 6138: 36 workers, 18 cores | Xeon E5-1650 v4: 4 workers, 2 cores |
+|---|---:|---:|---:|
+| Small JSON | 348,167 (3.13×) | 1,284,500 (3.14×) | 219,293 (4.16×) |
+| Echo a 1 KiB body | 340,783 (3.39×) | 1,266,802 (3.41×) | 220,717 (4.58×) |
+| A different URL in every request | 352,706 (3.33×) | 1,274,258 (3.20×) | 231,044 (4.49×) |
+| Chinese page, 3 KB | 295,873 (3.30×) | 976,176 (3.23×) | 176,578 (4.21×) |
+| Signed-in visitor, JSON | 230,121 (3.49×) | 715,723 (3.02×) | 104,056 (3.34×) |
+| Signed-in visitor, page of orders | 77,747 (1.59×) | 236,258 (1.52×) | 35,640 (1.70×) |
+| Static file, 4 KiB | 35,302 (4.74×) | 114,989 (4.32×) | 15,983 (2.87×) |
+| Handler waits 1 ms | 223,953 (1.98×) | 734,892 (2.10×) | 142,555 (2.89×) |
+
+Each machine gives the server another number of cores, so the requests per second cannot be compared between them. The ratios depend less on the machine, but they too change with the layout: they are lower when two workers share a core, and when wrk runs on another CPU than the server.
+
+What the requests do:
+
+- **Small JSON**, **echo**, **a different URL in every request** and **the 1 ms wait**: one short handler each. The handler that waits runs `await asyncio.sleep(0.001)`, which stands for a query to a database or another service.
+- **Chinese page**: an HTML page of 3.3 KB, most of it Chinese text.
+- **Signed-in visitor**: the request has the headers and the five cookies that a browser sends. One middleware finds the session by its cookie, another adds `Cache-Control: private` to the response. The JSON has four fields of the visitor; the page of orders waits twice for 1 ms, as for two queries, and builds a table of 20 rows in Python.
+- **Static file**: a file of 4 KiB from `app.static()`.
+
+All sides run the same program with the default settings, and every answer was compared before measuring. `json()` uses each side's own default: orjson for oldman-server, ujson for stock Sanic.
+
+The page of orders has the smallest ratio because its handler computes for about 21 µs itself, which costs the same under any server. On the Ryzen with 4 workers that is 40% of the CPU time per request with oldman-server and a quarter with stock Sanic; suspending the handler twice costs oldman-server about another 12 µs.
+
+### Ryzen 7 3800X (8 cores, Linux 5.15)
+
+The server has one core for 1 worker and four for 4 workers; wrk has the other four. In the last two columns oldman-server comes first and stock Sanic second, for 4 workers.
+
+| Request | 1 worker: RPS | Stock Sanic | Ratio | 4 workers: RPS | Stock Sanic | Ratio | CPU per request µs | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Small JSON | 91,256 | 30,309 | 3.01 | 348,167 | 111,131 | 3.13 | 11.3 / 35.8 | 1.2 / 4.4 |
+| Echo a 1 KiB body | 91,004 | 26,782 | 3.40 | 340,783 | 100,492 | 3.39 | 11.7 / 40.2 | 1.2 / 4.9 |
+| A different URL in every request | 94,673 | 28,793 | 3.29 | 352,706 | 105,847 | 3.33 | 11.3 / 37.7 | 1.1 / 4.7 |
+| Chinese page, 3 KB | 79,847 | 24,074 | 3.32 | 295,873 | 89,592 | 3.30 | 13.5 / 45.0 | 1.4 / 5.5 |
+| Signed-in visitor, JSON | 62,096 | 17,809 | 3.49 | 230,121 | 65,903 | 3.49 | 17.5 / 60.8 | 1.8 / 7.6 |
+| Signed-in visitor, page of orders | 23,211 | 13,957 | 1.66 | 77,747 | 48,777 | 1.59 | 50.7 / 81.9 | 10.2 / 15.4 |
+| Static file, 4 KiB | 9,696 | 2,470 | 3.93 | 35,302 | 7,455 | 4.74 | 128.9 / 625.4 | 10.9 / 43.7 |
+| Handler waits 1 ms | 69,335 | 33,362 | 2.08 | 223,953 | 113,108 | 1.98 | 17.4 / 34.6 | 6.7 / 16.6 |
+
+### Two Xeon Gold 6138 (40 cores, Linux 5.15)
+
+The server has 18 cores of one CPU: one for each of 18 workers, or one hardware thread for each of 36. wrk has 18 cores of the other CPU. The last two columns are for 36 workers.
+
+| Request | 18 workers: RPS | Stock Sanic | Ratio | 36 workers: RPS | Stock Sanic | Ratio | CPU per request µs | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Small JSON | 838,162 | 247,139 | 3.39 | 1,284,500 | 409,396 | 3.14 | 27.6 / 90.0 | 1.1 / 5.7 |
+| Echo a 1 KiB body | 860,691 | 227,444 | 3.78 | 1,266,802 | 371,907 | 3.41 | 28.0 / 99.2 | 1.1 / 6.2 |
+| A different URL in every request | 865,819 | 242,908 | 3.56 | 1,274,258 | 398,714 | 3.20 | 27.7 / 93.0 | 1.0 / 5.8 |
+| Chinese page, 3 KB | 712,137 | 183,906 | 3.87 | 976,176 | 302,392 | 3.23 | 36.2 / 122.3 | 1.2 / 7.7 |
+| Signed-in visitor, JSON | 452,208 | 139,983 | 3.23 | 715,723 | 237,088 | 3.02 | 49.8 / 156.7 | 2.5 / 24.5 |
+| Signed-in visitor, page of orders | 140,806 | 86,411 | 1.63 | 236,258 | 155,204 | 1.52 | 149.1 / 237.3 | 6.1 / 10.1 |
+| Static file, 4 KiB | 84,246 | 19,613 | 4.30 | 114,989 | 26,592 | 4.32 | 310.0 / 1324.0 | 15.9 / 54.3 |
+| Handler waits 1 ms | 512,166 | 212,691 | 2.41 | 734,892 | 349,394 | 2.10 | 46.9 / 102.2 | 7.6 / 291.0 |
+
+With the 1 ms wait and 36 workers, oldman-server leaves about 4% of its cores unused.
+
+Throughput grows with the number of workers. Up to 18 workers each has a core of its own:
+
+| Workers | Small JSON: RPS | Stock Sanic | Ratio | Signed-in JSON: RPS | Stock Sanic | Ratio | Page of orders: RPS | Stock Sanic | Ratio |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 46,438 | 13,461 | 3.45 | 24,831 | 7,547 | 3.29 | 7,985 | 4,789 | 1.67 |
+| 2 | 91,995 | 26,867 | 3.42 | 49,725 | 15,186 | 3.27 | 16,055 | 9,704 | 1.65 |
+| 4 | 185,042 | 53,686 | 3.45 | 97,996 | 30,534 | 3.21 | 30,653 | 18,913 | 1.62 |
+| 8 | 372,131 | 108,740 | 3.42 | 199,487 | 61,242 | 3.26 | 62,218 | 38,363 | 1.62 |
+| 12 | 558,128 | 163,085 | 3.42 | 301,756 | 92,951 | 3.25 | 92,451 | 57,261 | 1.61 |
+| 18 | 838,162 | 247,139 | 3.39 | 452,208 | 139,983 | 3.23 | 140,806 | 86,411 | 1.63 |
+| 36 | 1,284,500 | 409,396 | 3.14 | 715,723 | 237,088 | 3.02 | 236,258 | 155,204 | 1.52 |
+
+**The most requests that this machine answers**: 1,385,174 small JSON requests per second, with 40 workers on all 20 cores of one CPU. wrk then uses about 34 of its 36 hardware threads, so the limit of the server may be higher.
+
+**wrk runs on the other CPU for every row above**, so the data of each request crosses between the two CPUs. Earlier versions of this page had wrk on the same CPU for 1 and 2 workers, which gives higher numbers and ratios. Both ways, measured on the same day:
+
+| Small JSON | 0.2.4 RPS | 0.1.3 RPS | Stock Sanic RPS | 0.2.4 / stock |
+|---|---:|---:|---:|---:|
+| 1 worker, wrk on the same CPU | 55,183 | 55,377 | 14,055 | 3.93 |
+| 1 worker, wrk on the other CPU | 46,438 | 46,535 | 13,461 | 3.45 |
+| 2 workers, wrk on the same CPU | 109,963 | 110,916 | 28,155 | 3.91 |
+| 2 workers, wrk on the other CPU | 91,995 | 92,161 | 26,867 | 3.42 |
+
+### Xeon E5-1650 v4 (6 cores, Linux 6.8)
+
+With only six cores, the server has one or two of them and wrk three. The last two columns are for 4 workers, one on each hardware thread.
+
+| Request | 1 worker, 1 core: RPS | Stock Sanic | Ratio | 4 workers, 2 cores: RPS | Stock Sanic | Ratio | CPU per request µs | p99 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Small JSON | 94,281 | 21,553 | 4.37 | 219,293 | 52,680 | 4.16 | 18.2 / 75.7 | 0.9 / 4.1 |
+| Echo a 1 KiB body | 93,776 | 19,038 | 4.93 | 220,717 | 48,172 | 4.58 | 18.1 / 83.3 | 0.8 / 4.6 |
+| A different URL in every request | 98,788 | 20,524 | 4.81 | 231,044 | 51,459 | 4.49 | 17.3 / 77.8 | 0.8 / 3.9 |
+| Chinese page, 3 KB | 73,785 | 16,969 | 4.35 | 176,578 | 41,929 | 4.21 | 22.6 / 95.5 | 1.1 / 5.4 |
+| Signed-in visitor, JSON | 50,428 | 12,384 | 4.07 | 104,056 | 31,117 | 3.34 | 38.4 / 128.3 | 1.9 / 6.8 |
+| Signed-in visitor, page of orders | 17,297 | 9,385 | 1.84 | 35,640 | 20,919 | 1.70 | 111.6 / 189.6 | 4.4 / 7.8 |
+| Static file, 4 KiB | 6,856 | 1,862 | 3.68 | 15,983 | 5,568 | 2.87 | 249.8 / 716.6 | 10.2 / 26.8 |
+| Handler waits 1 ms | 63,766 | 24,251 | 2.63 | 142,555 | 49,336 | 2.89 | 27.9 / 80.5 | 4.7 / 15.2 |
+
+### A Sanic program with only the package changed
+
+[oldman-sanic](https://pypi.org/project/oldman-sanic/) lets a program written for Sanic run on oldman-server without changes: the program still has `from sanic import Sanic`, and only the installed package is another one. Throughput relative to stock Sanic, with oldman-sanic 0.2.6 and with oldman-server itself:
+
+| Request | Ryzen, 4 workers: oldman-sanic | oldman-server | Xeon Gold, 36 workers: oldman-sanic | oldman-server | E5, 4 workers: oldman-sanic | oldman-server |
+|---|---:|---:|---:|---:|---:|---:|
+| Small JSON | 3.09 | 3.13 | 3.10 | 3.14 | 4.00 | 4.16 |
+| Echo a 1 KiB body | 3.34 | 3.39 | 3.36 | 3.41 | 4.53 | 4.58 |
+| A different URL in every request | 3.37 | 3.33 | 3.18 | 3.20 | 4.35 | 4.49 |
+| Chinese page, 3 KB | 3.33 | 3.30 | 3.24 | 3.23 | 4.18 | 4.21 |
+| Signed-in visitor, JSON | 3.44 | 3.49 | 2.98 | 3.02 | 3.36 | 3.34 |
+| Signed-in visitor, page of orders | 1.60 | 1.59 | 1.51 | 1.52 | 1.71 | 1.70 |
+| Static file, 4 KiB | 4.77 | 4.74 | 4.31 | 4.32 | 2.88 | 2.87 |
+| Handler waits 1 ms | 1.99 | 1.98 | 2.05 | 2.10 | 2.84 | 2.89 |
+
+In all nine layouts that were measured the two differ by less than 4%.
+
+### Compared with earlier versions
+
+Throughput of 0.2.4 relative to 0.1.3, which the rest of this page is about. "—" means less than 5%, which this method cannot tell from chance:
+
+| Request, 1 worker | Ryzen 7 3800X | Xeon Gold 6138 | Xeon E5-1650 v4 |
+|---|---:|---:|---:|
+| Signed-in visitor, JSON | +62% | +65% | +78% |
+| Signed-in visitor, page of orders | +18% | +23% | +26% |
+| Chinese page, 3 KB | +13% | +22% | +13% |
+| Handler waits 1 ms | +12% | +15% | +23% |
+| Static file, 4 KiB | — | +11% | +7% |
+
+Small JSON, the echo and different URLs are as fast as with 0.1.3. What became faster:
+
+- **Cookies** are parsed in C++, and so is the lookup of one cookie.
+- **Text of every language** is encoded in C++ when the response is built.
+- **Handlers that wait** need fewer steps when they are suspended and continue, and response headers set by middleware cost less.
+
+All of this came with the releases up to 0.2.2. The two releases since then are about stopping a service, and about io_uring on Linux 5.19 and later; with epoll 0.2.4 is as fast as 0.2.2 and 0.2.3. The three versions took turns for six rounds, each round with new copies; the second number is the error. Three of the 32 differences are larger than their error, all of them in favour of 0.2.4 and all on the Xeon E5; the same requests show none on the Xeon Gold:
+
+| Request, 1 worker | Xeon Gold 6138: to 0.2.2 | to 0.2.3 | Xeon E5-1650 v4: to 0.2.2 | to 0.2.3 |
+|---|---:|---:|---:|---:|
+| Small JSON | −0.4% ±1.0% | 0.0% ±1.0% | +2.9% ±1.7% | +1.5% ±2.3% |
+| Echo a 1 KiB body | +0.1% ±1.0% | 0.0% ±1.0% | +0.9% ±1.4% | +2.2% ±4.7% |
+| A different URL in every request | −0.3% ±1.1% | −0.1% ±1.0% | +0.7% ±2.6% | +0.6% ±1.0% |
+| Chinese page, 3 KB | −0.7% ±1.0% | −0.5% ±1.0% | +1.4% ±1.8% | +1.5% ±1.2% |
+| Signed-in visitor, JSON | +0.8% ±1.0% | +0.6% ±1.0% | +0.7% ±2.3% | +2.2% ±2.6% |
+| Signed-in visitor, page of orders | +5.4% ±6.6% | +6.1% ±10.3% | +0.2% ±2.5% | +0.1% ±1.0% |
+| Static file, 4 KiB | −0.1% ±1.0% | +0.3% ±1.0% | +0.8% ±1.4% | +0.7% ±1.0% |
+| Handler waits 1 ms | +0.4% ±1.0% | +0.7% ±1.0% | +2.2% ±1.0% | +1.4% ±1.8% |
+
+With one worker on the Xeon Gold, the page of orders runs at one of two speeds in each window, about 8,000 or 6,900 requests per second, with all three versions. The cause was not found. 13 of 17 windows of 0.2.4 had the higher speed, and the tables above have the median of three, 7,985. At the lower speed it is 1.44 times stock Sanic instead of 1.67, and 6% faster than 0.1.3 instead of 23%. Stock Sanic and 0.1.3 had one speed in all of their 11 windows.
+
+### io_uring
+
+The same requests with `NATIVE_REACTOR_BACKEND = "io_uring"` were measured on all three machines. Of 44 comparisons with epoll, 40 differ by 5% or less. The others are the Chinese page on the Ryzen with 4 workers (−6%), the Chinese page and different URLs on the Xeon E5 with 1 worker (−6% and −5%), and the signed-in JSON on the Xeon Gold with 36 workers (+8%). Neither is faster in general, so epoll remains the default; to know which one suits an application, measure that application on its own machine.
+
+### How 0.2.4 was measured
+
+- **Tool**: `probes/site_comparison`, with wrk as the client. A window lasts 4 seconds. The numbers are medians of at least three rounds; two rounds on the Xeon Gold from 4 workers on, where the rounds differ by at most 2.5%.
+- **Installation**: every service has its own virtual environment with the released wheels, CPython 3.14.7 and uvloop 0.22.1. Each round uses a new copy at a path of another length, because the place of the files alone changes the speed by up to 5%.
+- **CPUs**: one service runs at a time, alone on the cores of the server. oldman-server chooses same-thread mode by itself in all these layouts (see [CPU allocation](native-host.md#cpu-allocation)); layouts with shard threads were not measured again.
+- **Other programs** used at most 0.3 CPUs of the server's cores, except in five windows (up to 1.1).
+- **Connections**: 64 for each worker; 32 on the Xeon Gold from 4 workers on, and for the 4 workers of the Xeon E5. The requests that wait need more before every service fills its cores. With the 1 ms wait it is 128 for each worker, and 256 on the Ryzen and for 1 worker on the Xeon E5; with the page of orders on the Ryzen it is 128.
+- **With too few connections the requests that wait give another picture.** On the Ryzen, 1 worker and 128 connections with the 1 ms wait, 0.2.4 uses about 78% of its core and answers 48,604 requests per second, 0.1.3 uses about 95% and answers 59,227. With the page of orders and 64 connections it is 17,441 against 19,155. Throughput then does not rise evenly with the number of connections; each version reaches its full speed at another number. From 144 connections on with the 1 ms wait, and from 80 on with the page of orders, 0.2.4 was faster with every number that was tried (one window of 2 seconds each).
+
+## 0.1.3: more kinds of tests
+
+These tests use other clients, layouts with shard threads, large files and new connections, and were not repeated with 0.2.4. The table was measured on 2026-12-24 with oldman-server 0.1.3, its native extension built like the released wheels: the static files at `630c89c`, everything else at `b84cd34`, which differs only in how files are served. The load client has every core that the server leaves free; up to 0.1.1 it had 3, which limited the fastest services, so absolute RPS cannot be compared with earlier versions of this page.
 
 | Scenario | oldman-server RPS | Stock Sanic RPS | Ratio |
 |---|---:|---:|---:|
@@ -22,8 +183,6 @@ The table was measured on 2026-12-24 with oldman-server 0.1.3, its native extens
 | wrk, a new connection per request, 256 concurrent | 56,871 | 19,686 | 2.89 |
 | wrk, static file 4 KiB | 32,415 | 11,766 | 2.75 |
 | wrk, static file 256 KiB | 10,787 | 6,819 | 1.58 |
-
-On a server with more cores, 36 workers on 18 cores answer 1,287,701 small JSON requests per second (stock Sanic 406,630): see [More cores](#more-cores-a-server-with-two-cpus-wrk).
 
 Server CPU per request is lower than stock Sanic's everywhere (0.30–0.64 times stock Sanic's). With a new connection per request neither side fills its cores, so that ratio also depends on the client; by CPU per request oldman-server needs half as much.
 
@@ -41,9 +200,11 @@ After that, `52d7090`–`16fd826`: the framework coroutine ends the request itse
 
 `0fffb4e`–`630c89c`, the 0.1.2 and 0.1.3 releases: the route of every ordinary request is found in C++, whatever the types of its parameters (regular expressions included), and so is the absence of a route. A request gets its route, its parameters and its body, if that has arrived, in one native call; plain responses are made natively; a request body is copied once instead of twice, into memory that is used again. The path of a static file is resolved once instead of twice, and its size and time are read on the way instead of by a file thread. Compared side by side with 0.1.1 (both builds taking turns every 0.2 seconds on the same CPUs), a same-thread worker uses 31% less CPU per request when every request asks for a different URL, 8% less for small JSON, 5% less for the echo and 8% less for the 1 ms timer. With a shard thread, the Python thread uses 24%, 8% and 5% less for the first three. A 4 KiB static file takes 21% less CPU per request, a 256 KiB one 15% less.
 
-The 0.1.4 to 0.1.6 releases did not change the speed of small JSON, of the echo, of different URLs or of the 1 ms timer (each compared side by side with the release before), so the table was not measured again. In 0.1.6, answers with headers of their own, applications with response middleware and routes with a CORS policy of their own are finished natively too, and middleware can be left out for the requests that it does not concern: see [0.1.6: headers, middleware and CORS](#016-headers-middleware-and-cors).
+The 0.1.4 to 0.1.6 releases did not change the speed of small JSON, of the echo, of different URLs or of the 1 ms timer (each compared side by side with the release before), so the table was not measured again. In 0.1.6, answers with headers of their own, applications with response middleware and routes with a CORS policy of their own are finished natively too, and middleware can be left out for the requests that it does not concern: see [0.1.6: headers, middleware and CORS](#016-headers-middleware-and-cors). What the releases up to 0.2.4 changed is in [Compared with earlier versions](#compared-with-earlier-versions).
 
 ## Environment
+
+Of the measurements of 0.1.3; for 0.2.4 see [How 0.2.4 was measured](#how-024-was-measured).
 
 - Machine: AMD Ryzen 7 3800X (8 cores, 16 threads), 32 GB of memory, Ubuntu 20.04.6, Linux 5.15.
 - CPython 3.14.7 (regular GIL build); both sides run on uvloop 0.22.1 (the comparison driver checks every window). oldman-server is as fast with uvloop 0.24.0, the current version: within 2% in same-thread mode and with shard threads, for handlers that answer directly, suspend once or wait a 1 ms timer.
@@ -158,31 +319,7 @@ Before `378f09e`, `file()` (which `app.static` also uses) read the whole file in
 
 ## More cores: a server with two CPUs (wrk)
 
-The machine above has 8 cores. This section was measured on 2026-12-24 on a server with two Intel Xeon Gold 6138 (20 cores and 40 threads each), Ubuntu 22.04, Linux 5.15, with the same CPython and uvloop. It compares the 0.1.3 wheel with 0.1.1 and with stock Sanic 25.12.1 (ujson 6.1.0).
-
-- 1, 2 and 18 workers have one physical core each; 36 workers share 18 cores, one on each hardware thread. In all four cases oldman-server chooses same-thread mode by itself (see [CPU allocation](native-host.md#cpu-allocation)).
-- wrk keeps 64 connections per worker for 1 and 2 workers and 32 for 18 and 36. Each window is 1 second of warm-up and 5 seconds of measurement. The numbers are averages of two rounds, which differ by at most 2%; 0.1.1 and stock Sanic with 36 workers were measured once.
-- Other programs used at most 0.08 CPUs of the server's cores.
-
-| Scenario | 0.1.3 RPS | 0.1.1 RPS | Stock Sanic RPS | 0.1.3 / stock | CPU per request µs, 0.1.3 / stock |
-|---|---:|---:|---:|---:|---:|
-| 1 worker, small JSON | 54,023 | 44,663 | 13,607 | 3.97 | 18.8 / 74.6 |
-| 1 worker, echo 1 KiB | 55,771 | 49,072 | 12,418 | 4.49 | 18.2 / 82.0 |
-| 1 worker, a different URL in every request | 55,941 | 31,389 | 13,325 | 4.20 | 18.1 / 76.4 |
-| 2 workers, small JSON | 107,512 | 89,227 | 27,531 | 3.91 | 18.8 / 73.9 |
-| 2 workers, echo 1 KiB | 112,095 | 98,655 | 25,611 | 4.38 | 18.2 / 80.5 |
-| 2 workers, a different URL in every request | 112,966 | 63,672 | 27,112 | 4.17 | 18.2 / 75.1 |
-| 18 workers, small JSON | 834,561 | 706,324 | 245,323 | 3.40 | 22.1 / 75.8 |
-| 18 workers, echo 1 KiB | 855,444 | 765,390 | 226,202 | 3.78 | 21.7 / 82.4 |
-| 18 workers, a different URL in every request | 869,089 | 522,164 | 240,643 | 3.61 | 21.3 / 77.1 |
-| 36 workers, small JSON | 1,287,701 | 1,056,572 | 406,630 | 3.17 | 27.5 / 90.0 |
-| 36 workers, echo 1 KiB | 1,247,443 | 1,108,356 | 367,880 | 3.39 | 28.4 / 99.8 |
-| 36 workers, a different URL in every request | 1,270,356 | 852,928 | 392,569 | 3.24 | 27.9 / 93.8 |
-
-- **Throughput grows with the cores**: small JSON reaches 183,385, 371,085, 558,174 and 834,561 RPS with 4, 8, 12 and 18 workers (4, 8 and 12 measured once).
-- **Latency at full load**: the p99 is 1.0–1.8 ms for oldman-server 0.1.3 and 4.7–10.3 ms for stock Sanic.
-- **The ratios with 1 and 2 workers cannot be compared with those with 18 and 36.** With 1 and 2 workers wrk runs on the same CPU as the server; with 18 and 36 it needs the other CPU, and the data of every request crosses between the two. That costs both servers 3–4 µs per request, which weighs more on the faster one: with 2 workers and small JSON, moving wrk to the other CPU changes the ratio from 3.98 to 3.42.
-- With 36 workers wrk uses 31–34 of its 36 hardware threads for oldman-server, so 1.29 million RPS is not necessarily the server's limit.
+This server has two Intel Xeon Gold 6138 (20 cores and 40 threads each), Ubuntu 22.04 and Linux 5.15. Its comparison with stock Sanic is [above](#two-xeon-gold-6138-40-cores-linux-515). The two measurements here are older.
 
 ### Same-thread mode and shard threads on the same 18 cores
 
@@ -399,13 +536,26 @@ Throughput went up in every cell. The marked rises in main thread µs are not sl
 ## Not covered
 
 - A reverse proxy such as nginx in front: the proxy's own cost is the same for both sides; for how requests are spread over multiple workers behind nginx see [Deployment](deployment.md#behind-nginx).
-- The other Python frameworks on more than 4 cores: on the 8-core machine the server gets at most 4 cores (the client has the other 4), and on the [server with two CPUs](#more-cores-a-server-with-two-cpus-wrk) only oldman-server and stock Sanic were measured.
+- The other Python frameworks beside 0.2.4, and on more than 4 cores: on the 8-core machine the server gets at most 4 cores (the client has the other 4), and on the [server with two CPUs](#more-cores-a-server-with-two-cpus-wrk) only oldman-server and stock Sanic were measured.
 - TLS, HTTP/2, HTTP/3: oldman-server serves only plain HTTP/1.1; TLS is terminated by a front proxy.
 - The cost of client libraries (Redis, MySQL, HTTP clients): the same for any framework, not counted.
 
 ## Reproducing
 
-First prepare the development environment as in [Development](development.md#development-environment) (`bash scripts/bootstrap.sh`, then `source scripts/env.sh`), and extract the archive in `upstream/sanic.json` to `build/sanic-upstream/`. The published numbers use an extension built like the wheels, with the `scripts/build_profiled.sh` command in [Development](development.md#development-environment). Before each set it is best to wait until the machine is quiet (desktop programs take cores):
+The comparison of 0.2.4 needs only CPython, wrk and the packages from PyPI. Each service gets a directory of its own:
+
+```sh
+pip install --target place/ours oldman-server==0.2.4 uvloop==0.22.1
+pip install --target place/stock sanic==25.12.1 uvloop==0.22.1
+pip install --target place/compat oldman-sanic==0.2.6 oldman-server==0.2.4 uvloop==0.22.1
+python probes/site_comparison/run.py build/site.jsonl --place place --services ours=oldman_server,stock=sanic,compat=sanic \
+    --workers 4 --server 4,5,6,7 --client 0,1,2,3 --sibling 8 --connections 64 --waiting 256 --rounds 3   # CPU numbers of the Ryzen
+python probes/site_comparison/run.py build/site.jsonl --place place --services ours=oldman_server,stock=sanic,compat=sanic \
+    --workers 4 --server 4,5,6,7 --client 0,1,2,3 --sibling 8 --cases orders --connections 128 --label filled --rounds 3   # the page of orders in the tables
+python probes/site_comparison/run.py --report build/site.jsonl --old stock
+```
+
+For the measurements of 0.1.3, first prepare the development environment as in [Development](development.md#development-environment) (`bash scripts/bootstrap.sh`, then `source scripts/env.sh`), and extract the archive in `upstream/sanic.json` to `build/sanic-upstream/`. The published numbers use an extension built like the wheels, with the `scripts/build_profiled.sh` command in [Development](development.md#development-environment). Before each set it is best to wait until the machine is quiet (desktop programs take cores):
 
 ```sh
 python probes/sanic_comparison/run.py --python-only --wide-client --out build/gate-single                              # single process, 3 cores

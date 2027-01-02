@@ -20,10 +20,10 @@ It is the server and the core of the [oldman](https://github.com/alexliyu7352/ol
 
 ## Features
 
-- **A million requests per second on one server**: 36 workers on 18 cores of an Intel Xeon Gold 6138 answer 1.29 million small JSON requests per second, against 0.41 million for stock Sanic. Throughput grows with the number of cores.
+- **A million requests per second on one server**: 36 workers on 18 cores of an Intel Xeon Gold 6138 answer 1.28 million small JSON requests per second, against 0.41 million for stock Sanic; 40 workers on 20 cores answer 1.39 million. Throughput grows with the number of cores.
 - **High performance**: 195,000 requests per second on 2 CPUs and 387,000 on 4, the highest of the 14 frameworks measured in both cases, ahead of Django-Bolt, wred, oxapy, Emmett (Granian) and Robyn with their Rust servers.
 - **Dynamic URLs at the same speed**: when every request has a different URL (`/user/<id>`), the CPU time per request is the same as for a fixed URL, and throughput is 3.3 times that of stock Sanic.
-- **Low latency**: with 4 workers returning small JSON, the p99 latency is 1.0 ms, against 5.1 ms for stock Sanic.
+- **Low latency**: with 4 workers returning small JSON, the p99 latency is 1.2 ms, against 4.4 ms for stock Sanic.
 - **C++ core**: network I/O, HTTP parsing, route lookup, multipart form parsing and file reads are done in C++.
 - **io_uring support**: `NATIVE_REACTOR_BACKEND` selects epoll (the default) or io_uring. Where the system does not support io_uring, epoll is used.
 - **Smooth migration from Sanic**: routes, blueprints, middleware, signals, listeners, WebSocket and streaming responses work the same way as in Sanic.
@@ -108,22 +108,34 @@ The three routes of [web-frameworks-benchmark](https://web-frameworks-benchmark.
 | Litestar | uvicorn | 35,011 | 57.5 µs |
 | FastAPI | uvicorn | 25,885 | 78.3 µs |
 
-Throughput relative to stock Sanic 25.12.1 on the same CPUs:
+Requests per second of oldman-server 0.2.4 on three machines, and in brackets how many times those of stock Sanic 25.12.1 on the same CPUs. Measured on 2027-01-01.
 
-| Scenario | Single process | 4 workers |
-|---|---:|---:|
-| Small JSON | 2.23 | 3.17 |
-| Echo a 1 KiB request body | 2.09 | 3.29 |
-| Handler waits 1 ms | 1.49 | 1.97 |
+| Request | Ryzen 7 3800X: 4 workers, 4 cores | Two Xeon Gold 6138: 36 workers, 18 cores | Xeon E5-1650 v4: 4 workers, 2 cores |
+|---|---:|---:|---:|
+| Small JSON | 348,167 (3.13×) | 1,284,500 (3.14×) | 219,293 (4.16×) |
+| Echo a 1 KiB body | 340,783 (3.39×) | 1,266,802 (3.41×) | 220,717 (4.58×) |
+| A different URL in every request | 352,706 (3.33×) | 1,274,258 (3.20×) | 231,044 (4.49×) |
+| Chinese page, 3 KB | 295,873 (3.30×) | 976,176 (3.23×) | 176,578 (4.21×) |
+| Signed-in visitor, JSON | 230,121 (3.49×) | 715,723 (3.02×) | 104,056 (3.34×) |
+| Signed-in visitor, page of orders | 77,747 (1.59×) | 236,258 (1.52×) | 35,640 (1.70×) |
+| Static file, 4 KiB | 35,302 (4.74×) | 114,989 (4.32×) | 15,983 (2.87×) |
+| Handler waits 1 ms | 223,953 (1.98×) | 734,892 (2.10×) | 142,555 (2.89×) |
 
-Requests per second for small JSON on a server with two Xeon Gold 6138, one core per worker (with 36 workers, one hardware thread each):
+The requests of the signed-in visitor have a browser's headers and cookies and pass through two middleware. A Sanic program that only installs [oldman-sanic](https://pypi.org/project/oldman-sanic/) in place of Sanic gets the same throughput within 4%.
 
-| Workers | oldman-server | Sanic | Ratio |
-|---:|---:|---:|---:|
-| 1 | 54,023 | 13,607 | 3.97 |
-| 2 | 107,512 | 27,531 | 3.91 |
-| 18 | 834,561 | 245,323 | 3.40 |
-| 36 | 1,287,701 | 406,630 | 3.17 |
+Requests per second for small JSON on the server with two Xeon Gold 6138, one core for each worker (with 36 workers, one hardware thread each). The client, wrk, fits on the server's own CPU for 1 and 2 workers. More workers need it on the other CPU, where every request costs both frameworks 3 to 4 µs more:
+
+| Workers | wrk runs on | oldman-server | Sanic | Ratio |
+|---|---|---:|---:|---:|
+| 1 | the same CPU | 55,183 | 14,055 | 3.93 |
+| 2 | the same CPU | 109,963 | 28,155 | 3.91 |
+| 1 | the other CPU | 46,438 | 13,461 | 3.45 |
+| 2 | the other CPU | 91,995 | 26,867 | 3.42 |
+| 4 | the other CPU | 185,042 | 53,686 | 3.45 |
+| 8 | the other CPU | 372,131 | 108,740 | 3.42 |
+| 12 | the other CPU | 558,128 | 163,085 | 3.42 |
+| 18 | the other CPU | 838,162 | 247,139 | 3.39 |
+| 36 | the other CPU | 1,284,500 | 409,396 | 3.14 |
 
 Methods, latency, io_uring, static files and the commands to reproduce the figures are in [Benchmarks](https://github.com/alexliyu7352/oldman-server/blob/main/docs/en/benchmarks.md).
 
